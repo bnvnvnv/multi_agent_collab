@@ -1,0 +1,104 @@
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import request from 'supertest';
+import type { Express } from 'express';
+import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/setup.js';
+import { registerMember, createRequirement, type Actor } from '../../test/helpers.js';
+
+let app: Express;
+let projectId: string;
+let repositoryId: string;
+let reviewer: Actor;
+
+beforeAll(async () => {
+  app = await createTestApp();
+  const seed = await seedIds();
+  projectId = seed.projectId;
+  repositoryId = seed.repositoryId;
+  reviewer = await registerMember(app, projectId, 'req-reviewer');
+});
+afterAll(destroyTestApp);
+
+describe('需求：CRUD、版本与评审链路', () => {
+  it('创建 → 列表 → 详情（含仓库关联）', async () => {
+    const created = await request(app)
+      .post('/api/v1/requirements')
+      .set(DEV_AUTH)
+      .send({ projectId, title: '优惠券支付', markdown: '# 优惠券支付', repositoryIds: [repositoryId] });
+    expect(created.status).toBe(201);
+    expect(created.body.status).toBe('draft');
+    expect(created.body.version).toBe(1);
+
+    const list = await request(app).get('/api/v1/requirements').query({ projectId }).set(DEV_AUTH);
+    expect(list.status).toBe(200);
+    expect(list.body.items.some((r: { id: string }) => r.id === created.body.id)).toBe(true);
+
+    const detail = await request(app).get(`/api/v1/requirements/${created.body.id}`).set(DEV_AUTH);
+    expect(detail.status).toBe(200);
+    expect(detail.body.repositoryIds).toEqual([repositoryId]);
+  });
+
+  it('PATCH 乐观锁：版本+1 写版本表，错误 expectedVersion 返回 409 VERSION_CONFLICT', async () => {
+    const r = await createRequirement(app, projectId, '需版本管理的需求');
+    const ok = await request(app)
+      .patch(`/api/v1/requirements/${r.id}`)
+      .set(DEV_AUTH)
+      .send({ expectedVersion: 1, markdown: '# v2 内容', repositoryIds: [] });
+    expect(ok.status).toBe(200);
+    expect(ok.body.version).toBe(2);
+    expect(ok.body.repositoryIds).toEqual([]);
+
+    const stale = await request(app)
+      .patch(`/api/v1/requirements/${r.id}`)
+      .set(DEV_AUTH)
+      .send({ expectedVersion: 1, markdown: '# 并发写' });
+    expect(stale.status).toBe(409);
+    expect(stale.body.code).toBe('VERSION_CONFLICT');
+  });
+
+  it('submit-review → approve（他人评审）→ ready_for_design；自评审 403', async () => {
+    const r = await createRequirement(app, projectId, '待评审需求');
+    const submitted = await request(app).post(`/api/v1/requirements/${r.id}/submit-review`).set(DEV_AUTH);
+    expect(submitted.status).toBe(200);
+    expect(submitted.body.status).toBe('submitted_for_review');
+
+    // 提交人自己 approve → SELF_REVIEW_FORBIDDEN
+    const selfApprove = await request(app).post(`/api/v1/requirements/${r.id}/approve`).set(DEV_AUTH);
+    expect(selfApprove.status).toBe(403);
+    expect(selfApprove.body.code).toBe('SELF_REVIEW_FORBIDDEN');
+
+    const approved = await request(app).post(`/api/v1/requirements/${r.id}/approve`).set(reviewer.auth);
+    expect(approved.status).toBe(200);
+    expect(approved.body.status).toBe('ready_for_design');
+  });
+
+  it('非法状态转移返回 409 INVALID_STATE（draft 直接 approve）', async () => {
+    const r = await createRequirement(app, projectId, '未提交的需求');
+    const res = await request(app).post(`/api/v1/requirements/${r.id}/approve`).set(reviewer.auth);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('INVALID_STATE');
+    expect(res.body.message).toContain('draft');
+    expect(res.body.details.allowedCommands).toContain('submit_review');
+  });
+
+  it('DELETE 软删后列表与详情不可见', async () => {
+    const r = await createRequirement(app, projectId, '将被删除的需求');
+    const removed = await request(app).delete(`/api/v1/requirements/${r.id}`).set(DEV_AUTH);
+    expect(removed.status).toBe(200);
+    expect(removed.body.deleted).toBe(true);
+
+    const detail = await request(app).get(`/api/v1/requirements/${r.id}`).set(DEV_AUTH);
+    expect(detail.status).toBe(404);
+    const list = await request(app).get('/api/v1/requirements').query({ projectId }).set(DEV_AUTH);
+    expect(list.body.items.some((x: { id: string }) => x.id === r.id)).toBe(false);
+  });
+
+  it('非项目成员写需求返回 403', async () => {
+    const outsider = await request(app).post('/api/v1/accounts').send({ displayName: 'req-outsider' });
+    const res = await request(app)
+      .post('/api/v1/requirements')
+      .set('Authorization', `Bearer ${outsider.body.apiKey.rawKey}`)
+      .send({ projectId, title: '越权需求', markdown: '# x' });
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('FORBIDDEN');
+  });
+});

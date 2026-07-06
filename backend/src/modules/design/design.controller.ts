@@ -1,0 +1,304 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import type pg from 'pg';
+import { getPool, withTransaction } from '../../database/db.js';
+import { requireScope, assertProjectRole, type AuthContext } from '../../common/auth.js';
+import { Errors } from '../../common/errors.js';
+import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
+import { withIdempotency, writeTimeline } from '../../common/infra.js';
+import { assertTransition } from '../../common/state-machine.js';
+import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
+
+export const designRouter = Router();
+
+/** 内容可直接编辑的状态；frozen 必须走 Change Request（07 §4），评审中不允许改。 */
+const EDITABLE_STATUSES = ['draft', 'changes_requested', 'change_pending'];
+
+async function loadDesignDoc(db: pg.Pool | pg.PoolClient, id: string, forUpdate = false) {
+  const row = (
+    await db.query(`SELECT * FROM design_docs WHERE id = $1 AND deleted_at IS NULL${forUpdate ? ' FOR UPDATE' : ''}`, [id])
+  ).rows[0];
+  if (!row) throw Errors.notFound('设计文档', id);
+  return row;
+}
+
+async function writeVersionSnapshot(
+  client: pg.PoolClient,
+  row: Record<string, unknown>,
+  auth: AuthContext,
+  changeSummary: string | null,
+  sourceVersions: unknown[] = [],
+) {
+  await client.query(
+    `INSERT INTO design_versions (design_doc_id, version, markdown_snapshot, structured_json_snapshot,
+       source_versions, change_summary, created_by_account_id, created_by_api_key_id, created_by_agent_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [
+      row.id, row.version, row.markdown, JSON.stringify(row.structured_json ?? {}),
+      JSON.stringify(sourceVersions), changeSummary,
+      auth.accountId, auth.apiKeyId, auth.agentId,
+    ],
+  );
+}
+
+function toDesignDoc(r: Record<string, unknown>) {
+  return {
+    id: r.id, projectId: r.project_id, title: r.title, summary: r.summary,
+    markdown: r.markdown, structuredJson: r.structured_json, status: r.status,
+    version: r.version, createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+}
+
+designRouter.post(
+  '/design-docs',
+  h(async (req, res) => {
+    requireScope(req.auth, 'design', 'create');
+    const body = parseBody(
+      z.object({
+        projectId: z.string().uuid(),
+        title: z.string().min(1).max(300),
+        summary: z.string().optional(),
+        markdown: z.string().min(1),
+        structuredJson: z.record(z.unknown()).default({}),
+        featureIds: z.array(z.string().uuid()).min(1),
+      }),
+      req.body,
+    );
+    await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
+    const { result } = await withIdempotency(req, 'design:create', () =>
+      withTransaction(async (client) => {
+        const features = await client.query(
+          `SELECT id, version FROM features WHERE project_id = $1 AND deleted_at IS NULL AND id = ANY($2::uuid[])`,
+          [body.projectId, body.featureIds],
+        );
+        if (features.rows.length !== new Set(body.featureIds).size) {
+          throw Errors.notFound('功能点（部分 featureIds 不属于该项目）');
+        }
+        const row = (
+          await client.query(
+            `INSERT INTO design_docs (project_id, title, summary, markdown, structured_json,
+               created_by_account_id, created_by_api_key_id, created_by_agent_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+            [
+              body.projectId, body.title, body.summary ?? null, body.markdown,
+              JSON.stringify(body.structuredJson),
+              req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
+            ],
+          )
+        ).rows[0];
+        await writeVersionSnapshot(
+          client, row, req.auth, '创建设计文档',
+          features.rows.map((f) => ({ featureId: f.id, version: f.version })),
+        );
+        for (const featureId of new Set(body.featureIds)) {
+          await client.query(`INSERT INTO feature_design_docs (feature_id, design_doc_id) VALUES ($1,$2)`, [
+            featureId,
+            row.id,
+          ]);
+        }
+        await writeTimeline(client, req.auth, {
+          projectId: body.projectId,
+          eventType: 'design.created',
+          targetType: 'design_doc',
+          targetId: row.id,
+          summary: `创建设计文档「${row.title}」`,
+        });
+        // 设计创建 → 功能点 ready_for_design → designing，需求 → designing
+        await recomputeUpstreamStatus(client, req.auth, { designDocId: row.id });
+        return { ...toDesignDoc(row), featureIds: body.featureIds };
+      }),
+    );
+    res.status(201).json(result);
+  }),
+);
+
+designRouter.get(
+  '/design-docs',
+  h(async (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
+    if (!projectId) throw Errors.validation('缺少 projectId 查询参数');
+    await assertProjectRole(getPool(), req.auth, projectId, 'read');
+    const status = typeof req.query.status === 'string' ? req.query.status : null;
+    const featureId = typeof req.query.featureId === 'string' ? req.query.featureId : null;
+    const p = parsePagination(req);
+    const params: unknown[] = [projectId];
+    let where = `d.project_id = $1 AND d.deleted_at IS NULL`;
+    if (status) {
+      params.push(status);
+      where += ` AND d.status = $${params.length}`;
+    }
+    if (featureId) {
+      params.push(featureId);
+      where += ` AND EXISTS (SELECT 1 FROM feature_design_docs fd
+                   WHERE fd.design_doc_id = d.id AND fd.feature_id = $${params.length} AND fd.deleted_at IS NULL)`;
+    }
+    const total = (await getPool().query(`SELECT count(*)::int AS n FROM design_docs d WHERE ${where}`, params)).rows[0].n;
+    const rows = await getPool().query(
+      `SELECT d.* FROM design_docs d WHERE ${where} ORDER BY d.created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, p.pageSize, p.offset],
+    );
+    res.json(listResponse(rows.rows.map(toDesignDoc), total, p));
+  }),
+);
+
+designRouter.get(
+  '/design-docs/:designDocId',
+  h(async (req, res) => {
+    const row = await loadDesignDoc(getPool(), pathParam(req, 'designDocId'));
+    await assertProjectRole(getPool(), req.auth, row.project_id, 'read');
+    const features = await getPool().query(
+      `SELECT feature_id FROM feature_design_docs WHERE design_doc_id = $1 AND deleted_at IS NULL`,
+      [row.id],
+    );
+    res.json({ ...toDesignDoc(row), featureIds: features.rows.map((r) => r.feature_id) });
+  }),
+);
+
+designRouter.patch(
+  '/design-docs/:designDocId',
+  h(async (req, res) => {
+    requireScope(req.auth, 'design', 'update');
+    const body = parseBody(
+      z
+        .object({
+          expectedVersion: z.number().int().positive().optional(),
+          version: z.number().int().positive().optional(),
+          title: z.string().min(1).max(300).optional(),
+          summary: z.string().optional(),
+          markdown: z.string().optional(),
+          structuredJson: z.record(z.unknown()).optional(),
+          changeSummary: z.string().optional(),
+        })
+        .refine((b) => b.expectedVersion !== undefined || b.version !== undefined, {
+          message: '缺少乐观锁版本号 expectedVersion',
+        }),
+      req.body,
+    );
+    const result = await withTransaction(async (client) => {
+      const row = await loadDesignDoc(client, pathParam(req, 'designDocId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      if (!EDITABLE_STATUSES.includes(row.status)) {
+        throw Errors.invalidState(
+          `设计文档当前状态为 ${row.status}，不允许直接编辑（frozen 需走 Change Request）`,
+          { currentStatus: row.status },
+        );
+      }
+      const expected = body.expectedVersion ?? body.version!;
+      if (expected !== row.version) throw Errors.versionConflict(expected, row.version);
+      // 评审打回后修改 → 回到 draft（04_STATUS_MACHINES §3）
+      const nextStatus =
+        row.status === 'changes_requested' ? assertTransition('design_doc', row.status, 'revise') : row.status;
+      const updated = (
+        await client.query(
+          `UPDATE design_docs SET title = $2, summary = $3, markdown = $4, structured_json = $5,
+             status = $6, version = version + 1, updated_by_account_id = $7, updated_at = now()
+           WHERE id = $1 RETURNING *`,
+          [
+            row.id,
+            body.title ?? row.title,
+            body.summary ?? row.summary,
+            body.markdown ?? row.markdown,
+            JSON.stringify(body.structuredJson ?? row.structured_json ?? {}),
+            nextStatus,
+            req.auth.accountId,
+          ],
+        )
+      ).rows[0];
+      await writeVersionSnapshot(client, updated, req.auth, body.changeSummary ?? '更新设计文档');
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'design.updated',
+        targetType: 'design_doc',
+        targetId: row.id,
+        summary: `更新设计文档「${updated.title}」至 v${updated.version}`,
+        payload: { version: updated.version },
+      });
+      await recomputeUpstreamStatus(client, req.auth, { designDocId: row.id });
+      return toDesignDoc(updated);
+    });
+    res.json(result);
+  }),
+);
+
+designRouter.post(
+  '/design-docs/:designDocId/submit-review',
+  h(async (req, res) => {
+    requireScope(req.auth, 'design', 'submit');
+    const result = await withTransaction(async (client) => {
+      const row = await loadDesignDoc(client, pathParam(req, 'designDocId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      const target = assertTransition('design_doc', row.status, 'submit_review');
+      const updated = (
+        await client.query(
+          `UPDATE design_docs SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'design.submitted_for_review',
+        targetType: 'design_doc',
+        targetId: row.id,
+        summary: `设计文档「${row.title}」提交评审`,
+        payload: { fromStatus: row.status, toStatus: target },
+      });
+      // 功能点 designing → design_reviewing
+      await recomputeUpstreamStatus(client, req.auth, { designDocId: row.id });
+      return toDesignDoc(updated);
+    });
+    res.json(result);
+  }),
+);
+
+designRouter.post(
+  '/design-docs/:designDocId/approve',
+  h(async (req, res) => {
+    requireScope(req.auth, 'design', 'approve');
+    const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
+    const result = await withTransaction(async (client) => {
+      const row = await loadDesignDoc(client, pathParam(req, 'designDocId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      // 评审人不能是提交人（SELF_REVIEW_FORBIDDEN）
+      if (row.updated_by_account_id && row.updated_by_account_id === req.auth.accountId) {
+        throw Errors.selfReviewForbidden();
+      }
+      const target = assertTransition('design_doc', row.status, 'approve');
+      const updated = (
+        await client.query(
+          `UPDATE design_docs SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'design.approved',
+        targetType: 'design_doc',
+        targetId: row.id,
+        summary: `设计文档「${row.title}」评审通过`,
+        payload: { fromStatus: row.status, toStatus: target, note },
+      });
+      // 级联：设计评审通过视为其下契约评审通过（draft→reviewing→approved 合并执行，
+      // 之后契约方可 freeze——07 §4 设计冻结规则）
+      const contracts = await client.query(
+        `UPDATE contracts SET status = 'approved', updated_at = now()
+         WHERE design_doc_id = $1 AND deleted_at IS NULL AND status IN ('draft','reviewing')
+         RETURNING id, name`,
+        [row.id],
+      );
+      for (const c of contracts.rows) {
+        await writeTimeline(client, req.auth, {
+          projectId: row.project_id,
+          eventType: 'contract.approved',
+          targetType: 'contract',
+          targetId: c.id,
+          summary: `契约「${c.name}」随设计评审通过`,
+          payload: { reason: 'design_approved' },
+        });
+      }
+      // 功能点 design_reviewing → design_approved
+      await recomputeUpstreamStatus(client, req.auth, { designDocId: row.id });
+      return toDesignDoc(updated);
+    });
+    res.json(result);
+  }),
+);

@@ -2,6 +2,11 @@ import type { Express } from 'express';
 import { authMiddleware } from '../common/auth.js';
 import { publicAuthRouter, authRouter } from './auth/auth.controller.js';
 import { projectRouter } from './project/project.controller.js';
+import { requirementRouter } from './requirement/requirement.controller.js';
+import { featureRouter } from './feature/feature.controller.js';
+import { designRouter } from './design/design.controller.js';
+import { contractRouter } from './contract/contract.controller.js';
+import { taskRouter } from './task/task.controller.js';
 
 const BASE = '/api/v1';
 
@@ -12,6 +17,11 @@ export function registerModules(app: Express): void {
   app.use(BASE, authRouter);
   app.use(BASE, projectRouter);
   // Phase 3: requirements/features/designs/contracts/tasks/workflow
+  app.use(BASE, requirementRouter);
+  app.use(BASE, featureRouter);
+  app.use(BASE, designRouter);
+  app.use(BASE, contractRouter);
+  app.use(BASE, taskRouter);
   // Phase 4: changesets/tests/reviews/issues/change-requests/conflicts
   // Phase 5: graph/canvas/timeline/agent-context/events/splitting/test-env
 }
