@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+coverage/
+*.log
+.env
+.env.local
+backend/.pgdata/
+backend/.embedded-postgres/
+frontend/dist/
+.vite/
+__pycache__/
+*.pyc
+.pytest_cache/

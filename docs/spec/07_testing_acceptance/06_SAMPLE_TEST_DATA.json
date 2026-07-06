@@ -1,0 +1,77 @@
+{
+  "project": {
+    "id": "project_coupon_demo",
+    "name": "订单系统 Agent 协作 Demo"
+  },
+  "repositories": [
+    {
+      "id": "repo_order_service",
+      "name": "order-service",
+      "gitUrl": "git@example.com:team/order-service.git",
+      "defaultBranch": "main"
+    }
+  ],
+  "requirement": {
+    "title": "订单支付支持优惠券抵扣",
+    "summary": "用户支付订单时可以选择可用优惠券，系统自动计算实际支付金额。",
+    "acceptanceCriteria": [
+      {
+        "id": "REQ-AC-001",
+        "description": "用户可以在支付页选择可用优惠券"
+      },
+      {
+        "id": "REQ-AC-002",
+        "description": "支付金额应等于订单金额减去优惠券金额"
+      },
+      {
+        "id": "REQ-AC-003",
+        "description": "优惠券核销后不可重复使用"
+      }
+    ]
+  },
+  "feature": {
+    "title": "支付接口支持 couponId",
+    "acceptanceCriteriaIds": [
+      "REQ-AC-002",
+      "REQ-AC-003"
+    ]
+  },
+  "apiContract": {
+    "method": "POST",
+    "path": "/api/orders/{orderId}/pay",
+    "requestSchema": {
+      "couponId": {
+        "type": "string",
+        "required": false
+      }
+    },
+    "responseSchema": {
+      "payAmount": {
+        "type": "decimal"
+      },
+      "discountAmount": {
+        "type": "decimal"
+      }
+    },
+    "errorCodes": [
+      "COUPON_NOT_FOUND",
+      "COUPON_EXPIRED",
+      "COUPON_USED"
+    ]
+  },
+  "task": {
+    "title": "改造订单支付接口",
+    "impactAreas": [
+      "api:POST:/api/orders/{orderId}/pay",
+      "class:OrderPayController",
+      "class:OrderPayService",
+      "table:order_payment"
+    ],
+    "completionCriteria": [
+      "接口支持 couponId",
+      "有效优惠券可以抵扣",
+      "异常优惠券返回正确错误码",
+      "原支付流程不受影响"
+    ]
+  }
+}

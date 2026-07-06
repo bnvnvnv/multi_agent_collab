@@ -1,0 +1,4822 @@
+openapi: 3.0.3
+info:
+  title: Multi-Agent Collaboration System API
+  version: 0.2.0
+  description: |
+    多 Agent 协作开发系统 API（文档版本 v0.2）。
+    覆盖需求、功能点、设计、契约、任务、变更集、测试、评审、Issue、变更请求、画布、时间线与 Agent 上下文。
+    鉴权：API Key 仅通过 Authorization: Bearer 请求头传递；
+    浏览器端 SSE 订阅需先调用 POST /events/stream-token 换取一次性 token；
+    服务端记录 actor（account_id + api_key_id + agent_identity_id），响应只返回展示身份，不返回裸 key。
+servers:
+  - url: http://localhost:3000/api/v1
+security:
+  - bearerAuth: []
+tags:
+  - name: Accounts
+  - name: ApiKeys
+  - name: Projects
+  - name: Members
+  - name: Repositories
+  - name: Requirements
+  - name: Features
+  - name: Designs
+  - name: Contracts
+  - name: Tasks
+  - name: TaskSplitting
+  - name: ChangeSets
+  - name: Tests
+  - name: TestData
+  - name: Reviews
+  - name: Issues
+  - name: ChangeRequests
+  - name: Agent
+  - name: Graph
+  - name: Canvas
+  - name: Timeline
+  - name: Events
+paths:
+  /accounts:
+    post:
+      tags: [Accounts]
+      summary: 创建账户
+      operationId: createAccount
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAccountRequest'
+      responses:
+        '201':
+          description: 账户已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /accounts/me:
+    get:
+      tags: [Accounts]
+      summary: 获取当前账户（含展示身份，不返回裸 key）
+      operationId: getCurrentAccount
+      responses:
+        '200':
+          description: 当前账户
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api-keys:
+    post:
+      tags: [ApiKeys]
+      summary: 创建 API Key（明文 key 仅创建时返回一次）
+      operationId: createApiKey
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateApiKeyRequest'
+      responses:
+        '201':
+          description: API Key 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateApiKeyResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [ApiKeys]
+      summary: 列出当前账户的 API Key（不含裸 key）
+      operationId: listApiKeys
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: API Key 列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKeyListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api-keys/{apiKeyId}:
+    delete:
+      tags: [ApiKeys]
+      summary: 吊销 API Key
+      operationId: revokeApiKey
+      parameters:
+        - $ref: '#/components/parameters/ApiKeyId'
+      responses:
+        '200':
+          description: 已吊销
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /projects:
+    post:
+      tags: [Projects]
+      summary: Create project
+      operationId: createProject
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProjectRequest'
+      responses:
+        '201':
+          description: 项目已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Projects]
+      summary: List projects
+      operationId: listProjects
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Projects
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /projects/{projectId}/members:
+    get:
+      tags: [Members]
+      summary: 列出项目成员
+      operationId: listProjectMembers
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 成员列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    post:
+      tags: [Members]
+      summary: 添加项目成员
+      operationId: addProjectMember
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddProjectMemberRequest'
+      responses:
+        '201':
+          description: 成员已添加
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /projects/{projectId}/members/{accountId}:
+    delete:
+      tags: [Members]
+      summary: 移除项目成员
+      operationId: removeProjectMember
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '200':
+          description: 成员已移除
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /repositories:
+    post:
+      tags: [Repositories]
+      summary: Create repository
+      operationId: createRepository
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRepositoryRequest'
+      responses:
+        '201':
+          description: 仓库已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Repositories]
+      summary: List repositories
+      operationId: listRepositories
+      parameters:
+        - in: query
+          name: projectId
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Repositories
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /requirements:
+    post:
+      tags: [Requirements]
+      summary: Create requirement
+      operationId: createRequirement
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRequirementRequest'
+      responses:
+        '201':
+          description: 需求已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Requirements]
+      summary: List requirements
+      operationId: listRequirements
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/RequirementStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Requirement list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /requirements/{requirementId}:
+    get:
+      tags: [Requirements]
+      summary: Get requirement
+      operationId: getRequirement
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+      responses:
+        '200':
+          description: Requirement
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    patch:
+      tags: [Requirements]
+      summary: Update requirement
+      operationId: updateRequirement
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateRequirementRequest'
+      responses:
+        '200':
+          description: Requirement updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /requirements/{requirementId}/submit-review:
+    post:
+      tags: [Requirements]
+      summary: Submit requirement for review
+      operationId: submitRequirementReview
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+      responses:
+        '200':
+          description: Submitted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /requirements/{requirementId}/approve:
+    post:
+      tags: [Requirements]
+      summary: 审批通过需求（submitted_for_review -> ready_for_design）
+      operationId: approveRequirement
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string }
+      responses:
+        '200':
+          description: 需求已审批通过
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features:
+    post:
+      tags: [Features]
+      summary: Create feature
+      operationId: createFeature
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateFeatureRequest'
+      responses:
+        '201':
+          description: 功能点已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeatureResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Features]
+      summary: List features
+      operationId: listFeatures
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: requirementId
+          schema:
+            type: string
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/FeatureStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Feature list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeatureListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features/{featureId}:
+    get:
+      tags: [Features]
+      summary: 获取功能点
+      operationId: getFeature
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+      responses:
+        '200':
+          description: 功能点
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeatureResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    patch:
+      tags: [Features]
+      summary: 更新功能点（乐观锁，需传 version）
+      operationId: updateFeature
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateFeatureRequest'
+      responses:
+        '200':
+          description: 功能点已更新
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeatureResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features/{featureId}/dependency-graph:
+    get:
+      tags: [TaskSplitting]
+      summary: 获取功能点任务依赖图（节点、边、关键路径、可并行分组）
+      operationId: getFeatureDependencyGraph
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+      responses:
+        '200':
+          description: 任务依赖图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DependencyGraphResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features/{featureId}/validate-split:
+    post:
+      tags: [TaskSplitting]
+      summary: 校验功能点任务拆分质量（too_large、missing_dependency 等检查）
+      operationId: validateFeatureSplit
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+      responses:
+        '200':
+          description: 拆分质量检查结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidateSplitResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /design-docs:
+    post:
+      tags: [Designs]
+      summary: Create design doc
+      operationId: createDesignDoc
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDesignDocRequest'
+      responses:
+        '201':
+          description: 设计文档已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DesignDocResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Designs]
+      summary: 列出设计文档
+      operationId: listDesignDocs
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: featureId
+          schema:
+            type: string
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/DesignDocStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 设计文档列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DesignDocListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /design-docs/{designDocId}:
+    get:
+      tags: [Designs]
+      summary: 获取设计文档
+      operationId: getDesignDoc
+      parameters:
+        - $ref: '#/components/parameters/DesignDocId'
+      responses:
+        '200':
+          description: 设计文档
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DesignDocResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    patch:
+      tags: [Designs]
+      summary: 更新设计文档（frozen 状态禁止直接更新，需走 Change Request）
+      operationId: updateDesignDoc
+      parameters:
+        - $ref: '#/components/parameters/DesignDocId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateDesignDocRequest'
+      responses:
+        '200':
+          description: 设计文档已更新
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DesignDocResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /design-docs/{designDocId}/submit-review:
+    post:
+      tags: [Designs]
+      summary: Submit design doc for review
+      operationId: submitDesignDocReview
+      parameters:
+        - $ref: '#/components/parameters/DesignDocId'
+      responses:
+        '200':
+          description: Submitted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DesignDocResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /design-docs/{designDocId}/approve:
+    post:
+      tags: [Designs]
+      summary: 审批通过设计文档（submitted_for_review -> approved）
+      operationId: approveDesignDoc
+      parameters:
+        - $ref: '#/components/parameters/DesignDocId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string }
+      responses:
+        '200':
+          description: 设计文档已审批通过
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DesignDocResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /design-docs/{designDocId}/suggest-split:
+    post:
+      tags: [TaskSplitting]
+      summary: 生成任务拆分建议（任务草案含 goal、boundary、completionCriteria，可直接创建任务契约）
+      operationId: suggestDesignDocSplit
+      parameters:
+        - $ref: '#/components/parameters/DesignDocId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SuggestSplitRequest'
+      responses:
+        '200':
+          description: 拆分建议已生成（按策略分组并给出推荐策略）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuggestSplitResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /contracts:
+    post:
+      tags: [Contracts]
+      summary: Create contract
+      operationId: createContract
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateContractRequest'
+      responses:
+        '201':
+          description: 契约已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Contracts]
+      summary: 列出契约
+      operationId: listContracts
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: designDocId
+          schema:
+            type: string
+        - in: query
+          name: contractType
+          schema:
+            type: string
+            enum: [api, data, page, job, integration]
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/ContractStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 契约列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /contracts/{contractId}:
+    get:
+      tags: [Contracts]
+      summary: 获取契约
+      operationId: getContract
+      parameters:
+        - $ref: '#/components/parameters/ContractId'
+      responses:
+        '200':
+          description: 契约
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /contracts/{contractId}/freeze:
+    post:
+      tags: [Contracts]
+      summary: Freeze contract
+      operationId: freezeContract
+      parameters:
+        - $ref: '#/components/parameters/ContractId'
+      responses:
+        '200':
+          description: Contract frozen
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks:
+    post:
+      tags: [Tasks]
+      summary: Create task contract
+      operationId: createTask
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTaskRequest'
+      responses:
+        '201':
+          description: 任务已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Tasks]
+      summary: List tasks
+      operationId: listTasks
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: requirementId
+          schema:
+            type: string
+        - in: query
+          name: featureId
+          schema:
+            type: string
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/TaskStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Tasks
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}:
+    get:
+      tags: [Tasks]
+      summary: Get task
+      operationId: getTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: Task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    patch:
+      tags: [Tasks]
+      summary: Update task contract
+      operationId: updateTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTaskRequest'
+      responses:
+        '200':
+          description: Task updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/submit-review:
+    post:
+      tags: [Tasks]
+      summary: Submit task for review
+      operationId: submitTaskReview
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: Submitted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/approve:
+    post:
+      tags: [Tasks]
+      summary: 审批通过任务契约（submitted_for_review -> ready）
+      operationId: approveTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string }
+      responses:
+        '200':
+          description: 任务契约已审批通过
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/claim:
+    post:
+      tags: [Tasks]
+      summary: Claim task
+      operationId: claimTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimTaskRequest'
+      responses:
+        '200':
+          description: Claimed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClaimTaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/start:
+    post:
+      tags: [Tasks]
+      summary: 开始开发（claimed -> in_progress）
+      operationId: startTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: 已开始开发
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/release:
+    post:
+      tags: [Tasks]
+      summary: 释放任务（解除租约，回到 ready）
+      operationId: releaseTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        '200':
+          description: 任务已释放
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/reopen:
+    post:
+      tags: [Tasks]
+      summary: 重新打开任务（done -> ready，需重新 claim）
+      operationId: reopenTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        '200':
+          description: 任务已重新打开
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/lease/heartbeat:
+    post:
+      tags: [Tasks]
+      summary: 租约心跳（续期，避免 LEASE_EXPIRED）
+      operationId: heartbeatTaskLease
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: 租约已续期
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/dependencies:
+    post:
+      tags: [Tasks]
+      summary: 添加任务依赖
+      operationId: addTaskDependency
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddTaskDependencyRequest'
+      responses:
+        '201':
+          description: 依赖已添加
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskDependencyResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/changesets:
+    post:
+      tags: [ChangeSets]
+      summary: Submit changeset for task（changeset 提交的唯一入口）
+      operationId: createTaskChangeSet
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateChangeSetRequest'
+      responses:
+        '201':
+          description: ChangeSet 已提交（旧的未定稿 ChangeSet 置为 superseded）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeSetResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [ChangeSets]
+      summary: 列出任务的 ChangeSet
+      operationId: listTaskChangeSets
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/ChangeSetStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: ChangeSet 列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeSetListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/complete:
+    post:
+      tags: [Tasks]
+      summary: Complete task after server-side checks
+      operationId: completeTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: Completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/assess-complexity:
+    post:
+      tags: [TaskSplitting]
+      summary: 评估任务复杂度（支持尚未创建任务的草稿评估）
+      operationId: assessTaskComplexity
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssessComplexityRequest'
+      responses:
+        '200':
+          description: 复杂度评估结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplexityAssessmentResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/prioritize:
+    post:
+      tags: [TaskSplitting]
+      summary: 批量计算任务优先级并排序（归一化加权得分，返回可并行分组）
+      operationId: prioritizeTasks
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrioritizeTasksRequest'
+      responses:
+        '200':
+          description: 优先级排序结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrioritizeTasksResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/from-template:
+    post:
+      tags: [TaskSplitting]
+      summary: 基于模板创建任务（按变量替换占位符，自动生成描述与影响范围）
+      operationId: createTaskFromTemplate
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTaskFromTemplateRequest'
+      responses:
+        '201':
+          description: 任务已基于模板创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /task-templates:
+    get:
+      tags: [TaskSplitting]
+      summary: 列出任务模板库
+      operationId: listTaskTemplates
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 任务模板列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskTemplateListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/test-cases:
+    post:
+      tags: [Tests]
+      summary: Create test case
+      operationId: createTestCase
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTestCaseRequest'
+      responses:
+        '201':
+          description: 测试用例已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestCaseResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/test-runs:
+    post:
+      tags: [Tests]
+      summary: Submit test run
+      operationId: createTestRun
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTestRunRequest'
+      responses:
+        '201':
+          description: 测试执行已提交
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestRunResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Tests]
+      summary: 列出任务的测试执行（status=failed 可查失败用例）
+      operationId: listTaskTestRuns
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/TestRunStatus'
+        - in: query
+          name: changesetId
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 测试执行列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestRunListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-runs/{testRunId}/evidences:
+    post:
+      tags: [Tests]
+      summary: 提交测试证据（日志、截图、文件、链接）
+      operationId: createTestRunEvidence
+      parameters:
+        - $ref: '#/components/parameters/TestRunId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTestEvidenceRequest'
+      responses:
+        '201':
+          description: 测试证据已提交
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestEvidenceResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-cases/{testCaseId}/data-snapshots:
+    post:
+      tags: [TestData]
+      summary: 创建测试数据快照（数据集、Mock、环境配置、前置条件）
+      operationId: createTestDataSnapshot
+      parameters:
+        - $ref: '#/components/parameters/TestCaseId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTestDataSnapshotRequest'
+      responses:
+        '201':
+          description: 数据快照已创建（版本号由服务端递增）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestDataSnapshotResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [TestData]
+      summary: 列出测试用例的数据快照
+      operationId: listTestDataSnapshots
+      parameters:
+        - $ref: '#/components/parameters/TestCaseId'
+        - in: query
+          name: taskId
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 数据快照列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestDataSnapshotListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-data/generate:
+    post:
+      tags: [TestData]
+      summary: 批量生成测试数据（按规则生成，可保存为快照）
+      operationId: generateTestData
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenerateTestDataRequest'
+      responses:
+        '201':
+          description: 测试数据已生成（saveAsSnapshot 时返回快照 id）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateTestDataResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-environments:
+    get:
+      tags: [TestData]
+      summary: 列出测试环境（连接信息不含凭证）
+      operationId: listTestEnvironments
+      parameters:
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/TestEnvironmentStatus'
+        - in: query
+          name: type
+          schema:
+            $ref: '#/components/schemas/TestEnvironmentType'
+        - in: query
+          name: tag
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 测试环境列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestEnvironmentListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-environments/claim:
+    post:
+      tags: [TestData]
+      summary: 领取测试环境（available -> in_use；领取者由 Authorization 头识别，请求体不携带 key；响应不含凭证）
+      operationId: claimTestEnvironment
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimTestEnvironmentRequest'
+      responses:
+        '200':
+          description: 环境已领取（凭证需另行调用 credentials 一次性获取）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClaimTestEnvironmentResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-environments/{environmentId}/apply-snapshot:
+    post:
+      tags: [TestData]
+      summary: 向测试环境应用数据快照（可先按测试上下文标记清理，可应用后校验）
+      operationId: applyTestEnvironmentSnapshot
+      parameters:
+        - $ref: '#/components/parameters/TestEnvironmentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApplySnapshotRequest'
+      responses:
+        '200':
+          description: 快照已应用
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplySnapshotResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-environments/{environmentId}/credentials:
+    get:
+      tags: [TestData]
+      summary: 一次性获取环境凭证（仅当前租约持有者可调用；每租约周期仅一次，重复调用返回 409；环境释放或租约过期立即轮换失效；调用写入审计日志）
+      operationId: getTestEnvironmentCredentials
+      parameters:
+        - $ref: '#/components/parameters/TestEnvironmentId'
+      responses:
+        '200':
+          description: 凭证（本租约周期首次且唯一一次下发）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestEnvironmentCredentialsResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-environments/{environmentId}/release:
+    post:
+      tags: [TestData]
+      summary: 释放测试环境（in_use -> recycling 清理后回到 available；凭证立即轮换失效）
+      operationId: releaseTestEnvironment
+      parameters:
+        - $ref: '#/components/parameters/TestEnvironmentId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReleaseTestEnvironmentRequest'
+      responses:
+        '200':
+          description: 环境已释放
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestEnvironmentResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-environments/{environmentId}/lease/heartbeat:
+    post:
+      tags: [TestData]
+      summary: 环境租约心跳（续期，避免租约过期触发 in_use -> recycling 自动回收）
+      operationId: heartbeatTestEnvironmentLease
+      parameters:
+        - $ref: '#/components/parameters/TestEnvironmentId'
+      responses:
+        '200':
+          description: 环境租约已续期
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestEnvironmentLeaseResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-runs/{testRunId}/reproduction-package:
+    post:
+      tags: [TestData]
+      summary: 为测试执行生成复现包（失败测试可自动触发，含用例、数据快照、环境配置、失败信息）
+      operationId: createTestRunReproductionPackage
+      parameters:
+        - $ref: '#/components/parameters/TestRunId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: 复现包已生成
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReproductionPackageResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [TestData]
+      summary: 获取测试执行的复现包
+      operationId: getTestRunReproductionPackage
+      parameters:
+        - $ref: '#/components/parameters/TestRunId'
+      responses:
+        '200':
+          description: 复现包
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReproductionPackageResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /test-runs/reproduce:
+    post:
+      tags: [TestData]
+      summary: 使用复现包在指定环境重放测试（生成新的测试执行并对比差异）
+      operationId: reproduceTestRun
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReproduceTestRunRequest'
+      responses:
+        '201':
+          description: 重放测试执行已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReproduceTestRunResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /reviews:
+    post:
+      tags: [Reviews]
+      summary: Submit review（禁止自评，违反返回 SELF_REVIEW_FORBIDDEN）
+      operationId: createReview
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateReviewRequest'
+      responses:
+        '201':
+          description: 评审已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /issues:
+    post:
+      tags: [Issues]
+      summary: 创建 Issue
+      operationId: createIssue
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateIssueRequest'
+      responses:
+        '201':
+          description: Issue 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Issues]
+      summary: List issues
+      operationId: listIssues
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/IssueStatus'
+        - in: query
+          name: severity
+          schema:
+            type: string
+            enum: [low, medium, high, critical]
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Issues
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /issues/{issueId}:
+    get:
+      tags: [Issues]
+      summary: 获取 Issue
+      operationId: getIssue
+      parameters:
+        - $ref: '#/components/parameters/IssueId'
+      responses:
+        '200':
+          description: Issue
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /issues/{issueId}/resolve:
+    post:
+      tags: [Issues]
+      summary: Resolve issue（fixing/open -> resolved）
+      operationId: resolveIssue
+      parameters:
+        - $ref: '#/components/parameters/IssueId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveIssueRequest'
+      responses:
+        '200':
+          description: Issue resolved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /issues/{issueId}/verify:
+    post:
+      tags: [Issues]
+      summary: 验证 Issue 修复（passed=true -> verified；passed=false 服务端置回 open）
+      operationId: verifyIssue
+      parameters:
+        - $ref: '#/components/parameters/IssueId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyIssueRequest'
+      responses:
+        '200':
+          description: 验证结果已记录
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /issues/{issueId}/close:
+    post:
+      tags: [Issues]
+      summary: 关闭 Issue（verified -> closed）
+      operationId: closeIssue
+      parameters:
+        - $ref: '#/components/parameters/IssueId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string }
+      responses:
+        '200':
+          description: Issue 已关闭
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /change-requests:
+    post:
+      tags: [ChangeRequests]
+      summary: 创建变更请求（冻结对象修改的唯一通道）
+      operationId: createChangeRequest
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateChangeRequestRequest'
+      responses:
+        '201':
+          description: 变更请求已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeRequestResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [ChangeRequests]
+      summary: 列出变更请求
+      operationId: listChangeRequests
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/ChangeRequestStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 变更请求列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeRequestListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /change-requests/{changeRequestId}:
+    get:
+      tags: [ChangeRequests]
+      summary: 获取变更请求
+      operationId: getChangeRequest
+      parameters:
+        - $ref: '#/components/parameters/ChangeRequestId'
+      responses:
+        '200':
+          description: 变更请求
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeRequestResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /change-requests/{changeRequestId}/analyze:
+    post:
+      tags: [ChangeRequests]
+      summary: 分析变更影响（created -> analyzing，产出 impactAnalysis）
+      operationId: analyzeChangeRequest
+      parameters:
+        - $ref: '#/components/parameters/ChangeRequestId'
+      responses:
+        '200':
+          description: 影响分析已生成
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeRequestResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /change-requests/{changeRequestId}/accept:
+    post:
+      tags: [ChangeRequests]
+      summary: 接受变更请求（相关任务上下文标记 stale）
+      operationId: acceptChangeRequest
+      parameters:
+        - $ref: '#/components/parameters/ChangeRequestId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string }
+      responses:
+        '200':
+          description: 变更请求已接受
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeRequestResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /change-requests/{changeRequestId}/reject:
+    post:
+      tags: [ChangeRequests]
+      summary: 拒绝变更请求
+      operationId: rejectChangeRequest
+      parameters:
+        - $ref: '#/components/parameters/ChangeRequestId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        '200':
+          description: 变更请求已拒绝
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeRequestResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /change-requests/{changeRequestId}/implement:
+    post:
+      tags: [ChangeRequests]
+      summary: 开始实施变更（accepted -> implementing/implemented）
+      operationId: implementChangeRequest
+      parameters:
+        - $ref: '#/components/parameters/ChangeRequestId'
+      responses:
+        '200':
+          description: 变更实施状态已更新
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeRequestResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /change-requests/{changeRequestId}/close:
+    post:
+      tags: [ChangeRequests]
+      summary: 关闭变更请求
+      operationId: closeChangeRequest
+      parameters:
+        - $ref: '#/components/parameters/ChangeRequestId'
+      responses:
+        '200':
+          description: 变更请求已关闭
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeRequestResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent/tasks/claimable:
+    get:
+      tags: [Agent]
+      summary: List claimable tasks for agent
+      operationId: listClaimableTasks
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Claimable tasks
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent/tasks/{taskId}/context-package:
+    get:
+      tags: [Agent]
+      summary: Get full context package for task
+      operationId: getTaskContextPackage
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: Context package
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContextPackageResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent/tasks/{taskId}/next-actions:
+    get:
+      tags: [Agent]
+      summary: Get recommended next actions for task
+      operationId: getTaskNextActions
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: Next actions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NextActionsResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent/requirements/{requirementId}/context:
+    get:
+      tags: [Agent]
+      summary: 获取需求级上下文包（供设计/拆分 Agent 使用）
+      operationId: getRequirementContext
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+      responses:
+        '200':
+          description: 需求级上下文包
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequirementContextResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent/issues/open:
+    get:
+      tags: [Agent]
+      summary: 列出待处理的 open Issue（供修复 Agent 认领）
+      operationId: listOpenIssuesForAgent
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: severity
+          schema:
+            type: string
+            enum: [low, medium, high, critical]
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: open Issue 列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent/recommended-tasks:
+    get:
+      tags: [TaskSplitting]
+      summary: 推荐当前 Agent 可领取的任务（按技能、复杂度、历史表现匹配；身份由鉴权头解析）
+      operationId: listRecommendedTasks
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 推荐任务列表（含匹配得分与理由）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecommendedTaskListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /graph/requirements/{requirementId}:
+    get:
+      tags: [Graph]
+      summary: Get collaboration graph for requirement
+      operationId: getRequirementGraph
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+      responses:
+        '200':
+          description: Graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /graph/tasks/{taskId}:
+    get:
+      tags: [Graph]
+      summary: 获取任务局部图谱（依赖、冲突、上下游）
+      operationId: getTaskGraph
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: 任务图谱
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /graph/projects/{projectId}/conflicts:
+    get:
+      tags: [Graph]
+      summary: 列出项目当前冲突（读取 conflicts 表）
+      operationId: listProjectConflicts
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [open, acknowledged, resolved]
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 冲突列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConflictListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /canvas:
+    get:
+      tags: [Canvas]
+      summary: Get canvas for project or requirement
+      operationId: getCanvas
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: requirementId
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Canvas graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CanvasResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /canvas/views:
+    get:
+      tags: [Canvas]
+      summary: 列出画布视图
+      operationId: listCanvasViews
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: 画布视图列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CanvasViewListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    post:
+      tags: [Canvas]
+      summary: 创建画布视图
+      operationId: createCanvasView
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCanvasViewRequest'
+      responses:
+        '201':
+          description: 画布视图已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CanvasViewResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /canvas/views/{canvasViewId}/layout:
+    patch:
+      tags: [Canvas]
+      summary: 更新画布视图布局（布局类型与批量节点位置）
+      operationId: updateCanvasViewLayout
+      parameters:
+        - $ref: '#/components/parameters/CanvasViewId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCanvasLayoutRequest'
+      responses:
+        '200':
+          description: 布局已更新
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CanvasViewResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /canvas/nodes/{canvasNodeId}:
+    patch:
+      tags: [Canvas]
+      summary: 更新画布节点（保存位置、尺寸、折叠状态）
+      operationId: updateCanvasNode
+      parameters:
+        - $ref: '#/components/parameters/CanvasNodeId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCanvasNodeRequest'
+      responses:
+        '200':
+          description: 节点已更新
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CanvasNodeResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /timeline:
+    get:
+      tags: [Timeline]
+      summary: Get timeline
+      operationId: getTimeline
+      parameters:
+        - in: query
+          name: targetType
+          schema:
+            type: string
+        - in: query
+          name: targetId
+          schema:
+            type: string
+        - in: query
+          name: projectId
+          schema:
+            type: string
+        - in: query
+          name: actorAccountId
+          schema:
+            type: string
+        - in: query
+          name: actorApiKeyId
+          schema:
+            type: string
+        - in: query
+          name: from
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: to
+          schema:
+            type: string
+            format: date-time
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Timeline
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TimelineResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /events/stream-token:
+    post:
+      tags: [Events]
+      summary: 换取一次性 SSE 订阅 token（浏览器端 EventSource 无法携带 Authorization 头）
+      operationId: createEventStreamToken
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                projectId: { type: string }
+                topics:
+                  type: array
+                  items: { type: string }
+      responses:
+        '201':
+          description: 一次性 token 已签发（短有效期，仅可使用一次）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamTokenResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: API Key 仅通过 Authorization Bearer 头传递；SSE 浏览器端使用 POST /events/stream-token 换取的一次性 token。
+  parameters:
+    IdempotencyKey:
+      in: header
+      name: Idempotency-Key
+      required: false
+      schema:
+        type: string
+    Page:
+      in: query
+      name: page
+      required: false
+      description: 页码，从 1 开始
+      schema:
+        type: integer
+        default: 1
+        minimum: 1
+    PageSize:
+      in: query
+      name: pageSize
+      required: false
+      description: 每页条数
+      schema:
+        type: integer
+        default: 20
+        minimum: 1
+        maximum: 200
+    Sort:
+      in: query
+      name: sort
+      required: false
+      description: 排序，如 createdAt:desc
+      schema:
+        type: string
+    ProjectId:
+      in: path
+      name: projectId
+      required: true
+      schema:
+        type: string
+    AccountId:
+      in: path
+      name: accountId
+      required: true
+      schema:
+        type: string
+    ApiKeyId:
+      in: path
+      name: apiKeyId
+      required: true
+      schema:
+        type: string
+    RequirementId:
+      in: path
+      name: requirementId
+      required: true
+      schema:
+        type: string
+    FeatureId:
+      in: path
+      name: featureId
+      required: true
+      schema:
+        type: string
+    DesignDocId:
+      in: path
+      name: designDocId
+      required: true
+      schema:
+        type: string
+    ContractId:
+      in: path
+      name: contractId
+      required: true
+      schema:
+        type: string
+    TaskId:
+      in: path
+      name: taskId
+      required: true
+      schema:
+        type: string
+    IssueId:
+      in: path
+      name: issueId
+      required: true
+      schema:
+        type: string
+    ChangeRequestId:
+      in: path
+      name: changeRequestId
+      required: true
+      schema:
+        type: string
+    TestRunId:
+      in: path
+      name: testRunId
+      required: true
+      schema:
+        type: string
+    TestCaseId:
+      in: path
+      name: testCaseId
+      required: true
+      schema:
+        type: string
+    TestEnvironmentId:
+      in: path
+      name: environmentId
+      required: true
+      schema:
+        type: string
+    CanvasViewId:
+      in: path
+      name: canvasViewId
+      required: true
+      schema:
+        type: string
+    CanvasNodeId:
+      in: path
+      name: canvasNodeId
+      required: true
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: 请求参数错误（VALIDATION_ERROR 等）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: 未认证（UNAUTHORIZED）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: 无权限（FORBIDDEN、SELF_REVIEW_FORBIDDEN 等）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: 对象不存在（NOT_FOUND）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: 状态或版本冲突（VERSION_CONFLICT、INVALID_STATE_TRANSITION、TASK_ALREADY_CLAIMED、LEASE_EXPIRED、CONTEXT_STALE、CONFLICT_DETECTED 等）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+  schemas:
+    ApiResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        data:
+          nullable: true
+        error:
+          nullable: true
+        requestId:
+          type: string
+    ErrorResponse:
+      type: object
+      required: [success, error]
+      properties:
+        success:
+          type: boolean
+          example: false
+        data:
+          nullable: true
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: 错误码，如 VALIDATION_ERROR、TASK_ALREADY_CLAIMED、LEASE_EXPIRED、CONTEXT_STALE、SELF_REVIEW_FORBIDDEN
+            message:
+              type: string
+            details:
+              type: object
+        requestId:
+          type: string
+    RequirementStatus:
+      type: string
+      description: 需求状态（canonical 枚举）
+      enum: [draft, clarifying, submitted_for_review, changes_requested, ready_for_design, designing, ready_for_dev, developing, verifying, done, problem, blocked, archived]
+    FeatureStatus:
+      type: string
+      description: 功能点状态（canonical 枚举）
+      enum: [draft, ready_for_design, designing, design_reviewing, design_approved, task_splitting, developing, verifying, done, problem, blocked, deprecated]
+    DesignDocStatus:
+      type: string
+      description: 设计文档状态（canonical 枚举）
+      enum: [draft, submitted_for_review, changes_requested, approved, frozen, change_pending, deprecated]
+    ContractStatus:
+      type: string
+      description: 契约状态（canonical 枚举）
+      enum: [draft, reviewing, changes_requested, approved, frozen, change_pending, deprecated]
+    TaskStatus:
+      type: string
+      description: 任务状态（canonical 枚举）
+      enum: [draft, submitted_for_review, changes_requested, ready, claimed, in_progress, changeset_submitted, ci_running, code_reviewing, testing, test_failed, review_failed, passed, done, blocked, context_stale]
+    ChangeSetStatus:
+      type: string
+      description: ChangeSet 状态（canonical 枚举）
+      enum: [created, submitted, ci_running, ci_failed, ci_passed, code_reviewing, changes_requested, approved, superseded]
+    ChangeSetReviewStatus:
+      type: string
+      description: ChangeSet 评审状态
+      enum: [pending, commented, approved, changes_requested, rejected]
+    TestRunStatus:
+      type: string
+      description: 测试执行状态
+      enum: [passed, failed, blocked, skipped]
+    ReviewStatus:
+      type: string
+      description: 评审结论
+      enum: [commented, approved, changes_requested, rejected]
+    IssueStatus:
+      type: string
+      description: Issue 状态（canonical 枚举）
+      enum: [open, fixing, resolved, verified, closed, wont_fix, duplicate, invalid]
+    ChangeRequestStatus:
+      type: string
+      description: 变更请求状态
+      enum: [created, analyzing, accepted, rejected, implementing, implemented, closed]
+    CreateAccountRequest:
+      type: object
+      required: [displayName]
+      properties:
+        displayName: { type: string }
+        email: { type: string }
+        password: { type: string }
+    Account:
+      type: object
+      properties:
+        id: { type: string }
+        displayName: { type: string }
+        email: { type: string }
+        status: { type: string }
+        agentIdentity:
+          type: object
+          description: 当前请求使用的 Agent 展示身份（如有）
+          properties:
+            id: { type: string }
+            name: { type: string }
+            role: { type: string }
+        apiKeyId:
+          type: string
+          description: 当前请求使用的 API Key id（不返回裸 key）
+    AccountResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Account'
+    CreateApiKeyRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        scopes:
+          type: array
+          items: { type: string }
+        expiresAt:
+          type: string
+          format: date-time
+    ApiKey:
+      type: object
+      properties:
+        id: { type: string }
+        accountId: { type: string }
+        name: { type: string }
+        scopes:
+          type: array
+          items: { type: string }
+        status: { type: string }
+        expiresAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+    CreateApiKeyResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                apiKey:
+                  $ref: '#/components/schemas/ApiKey'
+                plainKey:
+                  type: string
+                  description: 明文 key，仅创建时返回一次，服务端只保存哈希
+    ApiKeyListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ApiKey'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    AddProjectMemberRequest:
+      type: object
+      required: [accountId, role]
+      properties:
+        accountId: { type: string }
+        role:
+          type: string
+          enum: [owner, admin, editor, agent, viewer]
+    ProjectMember:
+      type: object
+      properties:
+        projectId: { type: string }
+        accountId: { type: string }
+        displayName: { type: string }
+        role: { type: string }
+        createdAt: { type: string, format: date-time }
+    MemberResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/ProjectMember'
+    MemberListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ProjectMember'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateProjectRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+    Project:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        status: { type: string }
+    ProjectResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Project'
+    ProjectListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Project'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateRepositoryRequest:
+      type: object
+      required: [projectId, name, gitUrl]
+      properties:
+        projectId: { type: string }
+        name: { type: string }
+        gitUrl: { type: string }
+        defaultBranch: { type: string, default: main }
+        description: { type: string }
+    Repository:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        name: { type: string }
+        gitUrl: { type: string }
+        defaultBranch: { type: string }
+        codeMap: { type: object }
+    RepositoryResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Repository'
+    RepositoryListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Repository'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateRequirementRequest:
+      type: object
+      required: [projectId, title, markdown]
+      properties:
+        projectId: { type: string }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        repositoryIds:
+          type: array
+          items: { type: string }
+    UpdateRequirementRequest:
+      type: object
+      required: [version]
+      properties:
+        version: { type: integer }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        priority:
+          type: string
+          enum: [low, medium, high, critical]
+        repositoryIds:
+          type: array
+          items: { type: string }
+    Requirement:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        status:
+          $ref: '#/components/schemas/RequirementStatus'
+        priority:
+          type: string
+          enum: [low, medium, high, critical]
+        version: { type: integer }
+    RequirementResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Requirement'
+    RequirementListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Requirement'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateFeatureRequest:
+      type: object
+      required: [projectId, title, requirementIds]
+      properties:
+        projectId: { type: string }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        requirementIds:
+          type: array
+          items: { type: string }
+        acceptanceCriteriaIds:
+          type: array
+          items: { type: string }
+    Feature:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        status:
+          $ref: '#/components/schemas/FeatureStatus'
+        version: { type: integer }
+    UpdateFeatureRequest:
+      type: object
+      required: [version]
+      properties:
+        version: { type: integer }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        acceptanceCriteriaIds:
+          type: array
+          items: { type: string }
+    FeatureResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Feature'
+    FeatureListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Feature'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateDesignDocRequest:
+      type: object
+      required: [projectId, title, markdown, featureIds]
+      properties:
+        projectId: { type: string }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        featureIds:
+          type: array
+          items: { type: string }
+    DesignDoc:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        status:
+          $ref: '#/components/schemas/DesignDocStatus'
+        version: { type: integer }
+    UpdateDesignDocRequest:
+      type: object
+      required: [version]
+      properties:
+        version: { type: integer }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+    DesignDocResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/DesignDoc'
+    DesignDocListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/DesignDoc'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateContractRequest:
+      type: object
+      required: [projectId, contractType, name, schemaJson]
+      properties:
+        projectId: { type: string }
+        designDocId: { type: string }
+        contractType:
+          type: string
+          enum: [api, data, page, job, integration]
+        name: { type: string }
+        markdown: { type: string }
+        schemaJson: { type: object }
+    Contract:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        designDocId: { type: string }
+        contractType:
+          type: string
+          enum: [api, data, page, job, integration]
+        name: { type: string }
+        status:
+          $ref: '#/components/schemas/ContractStatus'
+        version: { type: integer }
+        schemaJson: { type: object }
+    ContractResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Contract'
+    ContractListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Contract'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateTaskRequest:
+      type: object
+      required: [projectId, title, featureIds, goal, boundary, impactAreas, completionCriteria]
+      properties:
+        projectId: { type: string }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        requirementIds:
+          type: array
+          items: { type: string }
+        featureIds:
+          type: array
+          items: { type: string }
+        designDocIds:
+          type: array
+          items: { type: string }
+        contractLinks:
+          type: array
+          items:
+            type: object
+            properties:
+              contractId: { type: string }
+              contractVersion: { type: integer }
+              relationType: { type: string }
+        goal: { type: string }
+        boundary: { type: object }
+        impactAreas:
+          type: array
+          items:
+            $ref: '#/components/schemas/ImpactAreaInput'
+        completionCriteria:
+          type: array
+          items: { type: string }
+        dependencies:
+          type: array
+          description: 任务依赖声明
+          items:
+            type: object
+            required: [dependsOnTaskId, dependencyType]
+            properties:
+              dependsOnTaskId: { type: string }
+              dependencyType:
+                type: string
+                enum: [blocks, prefers, shares_resource, data_flow]
+        testRequirements:
+          type: array
+          description: 测试要求（必测点）
+          items: { type: string }
+        deliverables:
+          type: array
+          description: 交付物清单
+          items: { type: string }
+        priority:
+          type: string
+          enum: [low, medium, high, critical]
+    UpdateTaskRequest:
+      type: object
+      required: [version]
+      properties:
+        version: { type: integer }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        boundary: { type: object }
+        completionCriteria:
+          type: array
+          items: { type: string }
+    Task:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        title: { type: string }
+        summary: { type: string }
+        markdown: { type: string }
+        structuredJson: { type: object }
+        goal: { type: string }
+        boundary: { type: object }
+        completionCriteria:
+          type: array
+          items: { type: string }
+        testRequirements:
+          type: array
+          items: { type: string }
+        deliverables:
+          type: array
+          items: { type: string }
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        previousStatus:
+          allOf:
+            - $ref: '#/components/schemas/TaskStatus'
+          description: 进入 blocked/context_stale 前的状态，解除后用于恢复
+          nullable: true
+        priority:
+          type: string
+          enum: [low, medium, high, critical]
+        assigneeAccountId: { type: string, nullable: true }
+        assigneeApiKeyId: { type: string, nullable: true }
+        assigneeAgentId: { type: string, nullable: true }
+        version: { type: integer }
+    ImpactAreaInput:
+      type: object
+      required: [areaType, areaKey, changeType]
+      properties:
+        areaType:
+          type: string
+          enum: [api, class, table, page, job, config, path]
+        areaKey: { type: string }
+        changeType:
+          type: string
+          enum: [create, modify, delete, read]
+        description: { type: string }
+    TaskResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Task'
+    TaskListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Task'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    AddTaskDependencyRequest:
+      type: object
+      required: [dependsOnTaskId, dependencyType]
+      properties:
+        dependsOnTaskId: { type: string }
+        dependencyType:
+          type: string
+          enum: [blocks, prefers, shares_resource, data_flow]
+        description: { type: string }
+    TaskDependencyResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                id: { type: string }
+                taskId: { type: string }
+                dependsOnTaskId: { type: string }
+                dependencyType: { type: string }
+    LeaseResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                leaseId: { type: string }
+                taskId: { type: string }
+                heartbeatAt: { type: string, format: date-time }
+                expiresAt: { type: string, format: date-time }
+    ClaimTaskRequest:
+      type: object
+      properties:
+        note: { type: string }
+        leaseMinutes:
+          type: integer
+          default: 120
+    ClaimTaskResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                task:
+                  $ref: '#/components/schemas/Task'
+                leaseId:
+                  type: string
+                contextSnapshotId:
+                  type: string
+    CreateChangeSetRequest:
+      type: object
+      required: [contextSnapshotId, repositoryId, branch, commits, diffSummary]
+      properties:
+        contextSnapshotId: { type: string }
+        repositoryId: { type: string }
+        branch: { type: string }
+        commits:
+          type: array
+          items:
+            type: object
+            required: [sha]
+            properties:
+              sha: { type: string }
+              message: { type: string }
+              authorName: { type: string }
+              committedAt: { type: string, format: date-time }
+        pullRequest:
+          type: object
+          properties:
+            provider: { type: string }
+            url: { type: string }
+            title: { type: string }
+        diffSummary: { type: string }
+        changedFiles:
+          type: array
+          description: 本次变更涉及的文件路径列表，用于超范围检查
+          items: { type: string }
+        changedAreas:
+          type: array
+          description: 本次变更涉及的影响范围（格式 {areaType}:{areaKey}），用于超范围检查
+          items: { type: string }
+        ciStatus: { type: string }
+    ChangeSet:
+      type: object
+      properties:
+        id: { type: string }
+        taskId: { type: string }
+        repositoryId: { type: string }
+        contextSnapshotId: { type: string }
+        branch: { type: string }
+        commits:
+          type: array
+          items: { type: object }
+        diffSummary: { type: string }
+        changedFiles:
+          type: array
+          items: { type: string }
+        changedAreas:
+          type: array
+          items: { type: string }
+        status:
+          $ref: '#/components/schemas/ChangeSetStatus'
+        ciStatus: { type: string }
+        reviewStatus:
+          $ref: '#/components/schemas/ChangeSetReviewStatus'
+    ChangeSetResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/ChangeSet'
+    ChangeSetListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ChangeSet'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateTestCaseRequest:
+      type: object
+      required: [title, steps, expectedResult]
+      properties:
+        requirementId: { type: string }
+        featureId: { type: string }
+        acceptanceCriteriaId: { type: string }
+        title: { type: string }
+        description: { type: string }
+        preconditions: { type: string }
+        steps:
+          type: array
+          items: { type: string }
+        expectedResult: { type: string }
+        isRequired:
+          type: boolean
+          default: true
+    TestCase:
+      type: object
+      properties:
+        id: { type: string }
+        taskId: { type: string }
+        title: { type: string }
+        stepsJson:
+          type: array
+          description: 步骤列表（结构化）
+          items: { type: string }
+        expectedResult: { type: string }
+        priority:
+          type: string
+          enum: [low, medium, high, critical]
+        isRequired: { type: boolean }
+    TestCaseResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/TestCase'
+    CreateTestRunRequest:
+      type: object
+      required: [testCaseId, changesetId, status]
+      properties:
+        testCaseId: { type: string }
+        changesetId: { type: string }
+        status:
+          type: string
+          enum: [passed, failed, blocked, skipped]
+        actualResult: { type: string }
+        failureReason: { type: string }
+        reproduceCommand: { type: string }
+        environment: { type: string }
+        logs: { type: string }
+    TestRun:
+      type: object
+      properties:
+        id: { type: string }
+        testCaseId: { type: string }
+        taskId: { type: string }
+        changesetId: { type: string }
+        status:
+          $ref: '#/components/schemas/TestRunStatus'
+        actualResult: { type: string }
+        failureReason: { type: string }
+    TestRunResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/TestRun'
+    TestRunListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/TestRun'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateTestEvidenceRequest:
+      type: object
+      required: [evidenceType]
+      properties:
+        evidenceType:
+          type: string
+          enum: [log, screenshot, file, url]
+        uri: { type: string }
+        contentText: { type: string }
+        metadata: { type: object }
+    TestEvidence:
+      type: object
+      properties:
+        id: { type: string }
+        testRunId: { type: string }
+        evidenceType: { type: string }
+        uri: { type: string }
+        contentText: { type: string }
+    TestEvidenceResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/TestEvidence'
+    CreateReviewRequest:
+      type: object
+      required: [targetType, targetId, targetVersion, status]
+      properties:
+        targetType: { type: string }
+        targetId: { type: string }
+        targetVersion:
+          type: integer
+          description: 评审必须绑定目标版本
+        status:
+          $ref: '#/components/schemas/ReviewStatus'
+        comments: { type: string }
+        commentsJson: { type: object }
+    Review:
+      type: object
+      properties:
+        id: { type: string }
+        targetType: { type: string }
+        targetId: { type: string }
+        targetVersion: { type: integer }
+        status:
+          $ref: '#/components/schemas/ReviewStatus'
+        comments: { type: string }
+    ReviewResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Review'
+    Issue:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        title: { type: string }
+        description: { type: string }
+        severity: { type: string }
+        status:
+          $ref: '#/components/schemas/IssueStatus'
+        sourceType: { type: string }
+        sourceId: { type: string }
+        ownerAccountId: { type: string, nullable: true }
+        ownerAgentId: { type: string, nullable: true }
+    CreateIssueRequest:
+      type: object
+      required: [projectId, title, severity]
+      properties:
+        projectId: { type: string }
+        title: { type: string }
+        description: { type: string }
+        severity:
+          type: string
+          enum: [low, medium, high, critical]
+        sourceType:
+          type: string
+          enum: [test_run, review, conflict, manual]
+        sourceId: { type: string }
+        links:
+          type: array
+          items:
+            type: object
+            properties:
+              targetType: { type: string }
+              targetId: { type: string }
+              relationType: { type: string }
+    ResolveIssueRequest:
+      type: object
+      required: [resolution]
+      properties:
+        resolution:
+          type: string
+          description: 修复说明（如何解决、涉及的 ChangeSet 等）
+    VerifyIssueRequest:
+      type: object
+      required: [passed]
+      properties:
+        passed:
+          type: boolean
+          description: 验证是否通过；false 时服务端将 Issue 置回 open
+        note: { type: string }
+    IssueResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Issue'
+    IssueListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Issue'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateChangeRequestRequest:
+      type: object
+      required: [projectId, title, description]
+      properties:
+        projectId: { type: string }
+        title: { type: string }
+        description: { type: string }
+        reason: { type: string }
+        targets:
+          type: array
+          description: 受影响对象
+          items:
+            type: object
+            required: [targetType, targetId]
+            properties:
+              targetType: { type: string }
+              targetId: { type: string }
+    ChangeRequest:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        title: { type: string }
+        description: { type: string }
+        reason: { type: string }
+        impactAnalysis: { type: object }
+        status:
+          $ref: '#/components/schemas/ChangeRequestStatus'
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    ChangeRequestResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/ChangeRequest'
+    ChangeRequestListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ChangeRequest'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    ContextPackageResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                contextSnapshotId: { type: string }
+                task: { $ref: '#/components/schemas/Task' }
+                requirements:
+                  type: array
+                  items: { $ref: '#/components/schemas/Requirement' }
+                features:
+                  type: array
+                  items: { $ref: '#/components/schemas/Feature' }
+                designDocs:
+                  type: array
+                  items: { $ref: '#/components/schemas/DesignDoc' }
+                contracts:
+                  type: array
+                  items: { $ref: '#/components/schemas/Contract' }
+                repositories:
+                  type: array
+                  items: { $ref: '#/components/schemas/Repository' }
+                dependencies:
+                  type: array
+                  items: { type: object }
+                blockedBy:
+                  type: array
+                  description: 当前阻塞本任务的对象（任务、Issue、冲突）
+                  items: { type: object }
+                impactAreas:
+                  type: array
+                  items: { type: object }
+                relatedTasks:
+                  type: array
+                  description: 相关任务（共享影响范围或同功能点）
+                  items: { $ref: '#/components/schemas/Task' }
+                changesets:
+                  type: array
+                  items: { $ref: '#/components/schemas/ChangeSet' }
+                testCases:
+                  type: array
+                  items: { $ref: '#/components/schemas/TestCase' }
+                testRuns:
+                  type: array
+                  items: { $ref: '#/components/schemas/TestRun' }
+                reviews:
+                  type: array
+                  items: { $ref: '#/components/schemas/Review' }
+                issues:
+                  type: array
+                  items: { $ref: '#/components/schemas/Issue' }
+                changeRequests:
+                  type: array
+                  items: { $ref: '#/components/schemas/ChangeRequest' }
+                decisions:
+                  type: array
+                  description: 相关决策记录
+                  items: { type: object }
+                timeline:
+                  type: array
+                  description: 关键时间线事件
+                  items: { type: object }
+                constraints:
+                  type: object
+                  description: 约束（字段名与 06_AGENT_CONTEXT_API.md 对齐）
+                  properties:
+                    allowedImpactAreas:
+                      type: array
+                      items: { type: string }
+                    forbiddenChanges:
+                      type: array
+                      items: { type: string }
+                    mustPassChecks:
+                      type: array
+                      items: { type: string }
+                    contextVersions:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          entityType: { type: string }
+                          entityId: { type: string }
+                          version: { type: integer }
+    RequirementContextResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              description: 需求级上下文包，供设计/拆分 Agent 使用
+              properties:
+                requirement:
+                  $ref: '#/components/schemas/Requirement'
+                repositories:
+                  type: array
+                  items: { $ref: '#/components/schemas/Repository' }
+                features:
+                  type: array
+                  items: { $ref: '#/components/schemas/Feature' }
+                designDocs:
+                  type: array
+                  items: { $ref: '#/components/schemas/DesignDoc' }
+                contracts:
+                  type: array
+                  items: { $ref: '#/components/schemas/Contract' }
+                tasks:
+                  type: array
+                  items: { $ref: '#/components/schemas/Task' }
+                openIssues:
+                  type: array
+                  items: { $ref: '#/components/schemas/Issue' }
+                changeRequests:
+                  type: array
+                  items: { $ref: '#/components/schemas/ChangeRequest' }
+                decisions:
+                  type: array
+                  items: { type: object }
+                timeline:
+                  type: array
+                  items: { type: object }
+    NextActionsResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                taskId: { type: string }
+                currentStatus: { type: string }
+                allowedActions:
+                  type: array
+                  items: { type: string }
+                recommendedAction: { type: string }
+                reasons:
+                  type: array
+                  items: { type: string }
+    GraphResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                nodes:
+                  type: array
+                  items: { type: object }
+                edges:
+                  type: array
+                  items: { type: object }
+    CanvasResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                nodes:
+                  type: array
+                  items: { type: object }
+                edges:
+                  type: array
+                  items: { type: object }
+    TimelineResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items: { type: object }
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    Conflict:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        conflictType:
+          type: string
+          enum: [same_api_modify, same_table_modify, same_class_modify, same_page_modify, contract_changed, dependency_not_done, migration_conflict, broad_path_overlap]
+        areaType: { type: string }
+        areaIdentifier: { type: string }
+        taskIds:
+          type: array
+          items: { type: string }
+        severity:
+          type: string
+          enum: [low, medium, high, critical]
+        status:
+          type: string
+          enum: [open, acknowledged, resolved]
+        detectedAt: { type: string, format: date-time }
+    ConflictListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Conflict'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateCanvasViewRequest:
+      type: object
+      required: [projectId, name]
+      properties:
+        projectId: { type: string }
+        name: { type: string }
+        viewType: { type: string }
+        rootEntityType: { type: string }
+        rootEntityId: { type: string }
+        layoutType: { type: string }
+    CanvasView:
+      type: object
+      properties:
+        id: { type: string }
+        projectId: { type: string }
+        name: { type: string }
+        viewType: { type: string }
+        rootEntityType: { type: string }
+        rootEntityId: { type: string }
+        layoutType: { type: string }
+    CanvasViewResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/CanvasView'
+    CanvasViewListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/CanvasView'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    UpdateCanvasLayoutRequest:
+      type: object
+      properties:
+        layoutType: { type: string }
+        nodes:
+          type: array
+          description: 批量更新节点位置
+          items:
+            type: object
+            required: [nodeId]
+            properties:
+              nodeId: { type: string }
+              x: { type: number }
+              y: { type: number }
+    UpdateCanvasNodeRequest:
+      type: object
+      properties:
+        x: { type: number }
+        y: { type: number }
+        width: { type: number }
+        height: { type: number }
+        collapsed: { type: boolean }
+        zIndex: { type: integer }
+    CanvasNode:
+      type: object
+      properties:
+        id: { type: string }
+        canvasViewId: { type: string }
+        entityType: { type: string }
+        entityId: { type: string }
+        x: { type: number }
+        y: { type: number }
+        width: { type: number }
+        height: { type: number }
+        collapsed: { type: boolean }
+        visualStatus: { type: string }
+        zIndex: { type: integer }
+    CanvasNodeResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/CanvasNode'
+    StreamTokenResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                token:
+                  type: string
+                  description: 一次性 SSE 订阅 token
+                expiresAt:
+                  type: string
+                  format: date-time
+                streamUrl:
+                  type: string
+                  description: 携带 token 的 SSE 订阅地址
+    SplitStrategyType:
+      type: string
+      description: 任务拆分策略
+      enum: [auto, by_api, by_data, by_page, by_layer, by_feature]
+    EstimatedComplexity:
+      type: string
+      description: 任务预估复杂度
+      enum: [simple, medium, complex]
+    SuggestSplitRequest:
+      type: object
+      properties:
+        strategy:
+          $ref: '#/components/schemas/SplitStrategyType'
+        maxTaskComplexity:
+          $ref: '#/components/schemas/EstimatedComplexity'
+        preferParallel:
+          type: boolean
+          default: true
+    TaskBoundary:
+      type: object
+      description: 任务边界（与任务契约模型对齐）
+      required: [inScope, outOfScope]
+      properties:
+        inScope:
+          type: array
+          items: { type: string }
+        outOfScope:
+          type: array
+          items: { type: string }
+    TaskDraft:
+      type: object
+      description: 拆分建议中的任务草案，goal、boundary、completionCriteria 为任务契约必填字段，可直接用于 POST /tasks
+      required: [taskName, description, goal, boundary, completionCriteria]
+      properties:
+        taskName: { type: string }
+        description: { type: string }
+        goal: { type: string }
+        boundary:
+          $ref: '#/components/schemas/TaskBoundary'
+        completionCriteria:
+          type: array
+          items: { type: string }
+        estimatedComplexity:
+          $ref: '#/components/schemas/EstimatedComplexity'
+        impactAreas:
+          type: array
+          items:
+            $ref: '#/components/schemas/ImpactAreaInput'
+        dependencies:
+          type: array
+          description: 依赖的其他任务草案名称或已存在任务 id
+          items: { type: string }
+        reasoning: { type: string }
+    SplitStrategySuggestion:
+      type: object
+      properties:
+        strategy:
+          $ref: '#/components/schemas/SplitStrategyType'
+        confidence:
+          type: number
+          description: 置信度 0-1
+        taskCount: { type: integer }
+        parallelizable: { type: boolean }
+        suggestions:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaskDraft'
+    SuggestSplitResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                designDocId: { type: string }
+                designVersion: { type: integer }
+                strategies:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/SplitStrategySuggestion'
+                recommended:
+                  $ref: '#/components/schemas/SplitStrategyType'
+    AssessComplexityRequest:
+      type: object
+      required: [description]
+      properties:
+        description: { type: string }
+        impactAreas:
+          type: array
+          items:
+            $ref: '#/components/schemas/ImpactAreaInput'
+        designDocId: { type: string }
+    ComplexityAssessment:
+      type: object
+      properties:
+        overall:
+          type: string
+          description: 综合复杂度（epic 表示需进一步拆分，不建议单个 Agent 完成）
+          enum: [simple, medium, complex, epic]
+        score:
+          type: integer
+          description: 复杂度得分 0-100
+        dimensions:
+          type: object
+          properties:
+            codeLines: { type: integer }
+            apiCount: { type: integer }
+            tableCount: { type: integer }
+            integrationCount: { type: integer }
+            businessRuleCount: { type: integer }
+            testCaseCount: { type: integer }
+        estimatedHours: { type: number }
+        recommendedAgentType:
+          type: string
+          enum: [junior, senior, specialist]
+        risks:
+          type: array
+          items: { type: string }
+    ComplexityAssessmentResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/ComplexityAssessment'
+    PrioritizeTasksRequest:
+      type: object
+      required: [taskIds]
+      properties:
+        taskIds:
+          type: array
+          items: { type: string }
+        context:
+          type: object
+          properties:
+            deadline:
+              type: string
+              format: date
+            availableAgents: { type: integer }
+            preferParallel: { type: boolean }
+    PriorityFactors:
+      type: object
+      description: 优先级因子（businessValue、urgency、riskLevel 为 1-10 打分）
+      properties:
+        businessValue: { type: integer }
+        urgency: { type: integer }
+        riskLevel: { type: integer }
+        blockingOthers: { type: boolean }
+        dependencyCount: { type: integer }
+        estimatedCost:
+          type: number
+          description: 预估成本（工时）
+    TaskPriority:
+      type: object
+      properties:
+        score:
+          type: integer
+          description: 综合得分 0-100（各因子归一化后加权求和）
+        level:
+          type: string
+          enum: [critical, high, medium, low]
+        factors:
+          $ref: '#/components/schemas/PriorityFactors'
+        reasoning: { type: string }
+        suggestedOrder: { type: integer }
+    PrioritizeTasksResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                prioritized:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      taskId: { type: string }
+                      title: { type: string }
+                      priority:
+                        $ref: '#/components/schemas/TaskPriority'
+                parallelGroups:
+                  type: array
+                  description: 可并行执行的任务 id 分组
+                  items:
+                    type: array
+                    items: { type: string }
+    DependencyGraphResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                nodes:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      title: { type: string }
+                      status:
+                        $ref: '#/components/schemas/TaskStatus'
+                      complexity:
+                        $ref: '#/components/schemas/EstimatedComplexity'
+                edges:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      from: { type: string }
+                      to: { type: string }
+                      type:
+                        type: string
+                        description: 依赖类型（协作图谱 task_depends_on_task 边的 dependency_type 属性）
+                        enum: [blocks, prefers, shares_resource, data_flow]
+                      reason: { type: string }
+                criticalPath:
+                  type: array
+                  items: { type: string }
+                parallelizable:
+                  type: array
+                  description: 可并行执行的任务 id 分组
+                  items:
+                    type: array
+                    items: { type: string }
+    TaskTemplate:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        impactAreaTemplate:
+          type: array
+          description: 影响范围模板（areaKey 可含 {endpoint}、{entity} 等占位符）
+          items:
+            $ref: '#/components/schemas/ImpactAreaInput'
+        testCaseTemplate:
+          type: array
+          items: { type: string }
+        estimatedComplexity:
+          $ref: '#/components/schemas/EstimatedComplexity'
+        estimatedHours: { type: number }
+    TaskTemplateListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/TaskTemplate'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    CreateTaskFromTemplateRequest:
+      type: object
+      required: [templateId, featureId]
+      properties:
+        templateId: { type: string }
+        featureId: { type: string }
+        variables:
+          type: object
+          description: 模板变量（如 endpoint、entity），用于替换模板中的占位符
+          additionalProperties: { type: string }
+    SplitQualityIssue:
+      type: object
+      properties:
+        type:
+          type: string
+          enum: [too_large, too_small, unclear_boundary, missing_dependency, duplicate_impact]
+        taskId: { type: string }
+        severity:
+          type: string
+          enum: [error, warning, info]
+        message: { type: string }
+        suggestion: { type: string }
+    ValidateSplitResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                overallQuality:
+                  type: string
+                  enum: [good, acceptable, poor]
+                issues:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/SplitQualityIssue'
+                metrics:
+                  type: object
+                  properties:
+                    avgTaskSize:
+                      type: number
+                      description: 平均任务大小（工时）
+                    maxTaskSize:
+                      type: number
+                      description: 最大任务大小（工时）
+                    parallelizableRatio: { type: number }
+    RecommendedTask:
+      type: object
+      properties:
+        taskId: { type: string }
+        title: { type: string }
+        matchScore: { type: number }
+        matchReasons:
+          type: array
+          items: { type: string }
+        estimatedTime: { type: string }
+        priority:
+          type: string
+          enum: [low, medium, high, critical]
+    RecommendedTaskListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/RecommendedTask'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    TestEnvironmentStatus:
+      type: string
+      description: 测试环境状态（canonical 枚举，与 10 号文档 v0.2 状态机一致）
+      enum: [available, in_use, recycling, maintenance, error]
+    TestEnvironmentType:
+      type: string
+      description: 测试环境类型
+      enum: [local, docker, k8s, cloud]
+    SnapshotDataset:
+      type: object
+      required: [table, format, data]
+      properties:
+        table: { type: string }
+        format:
+          type: string
+          enum: [sql, json, csv]
+        data:
+          type: string
+          description: SQL INSERT 语句、JSON 数组或 CSV 文本
+        rowCount: { type: integer }
+    SnapshotMock:
+      type: object
+      required: [service, endpoint, method]
+      properties:
+        service: { type: string }
+        endpoint: { type: string }
+        method: { type: string }
+        mockResponse: { type: object }
+    CreateTestDataSnapshotRequest:
+      type: object
+      required: [datasets]
+      properties:
+        description: { type: string }
+        datasets:
+          type: array
+          items:
+            $ref: '#/components/schemas/SnapshotDataset'
+        mocks:
+          type: array
+          items:
+            $ref: '#/components/schemas/SnapshotMock'
+        environmentConfig:
+          type: object
+          additionalProperties: { type: string }
+        preconditions:
+          type: array
+          items: { type: string }
+        dependencies:
+          type: array
+          description: 依赖的其他快照 id
+          items: { type: string }
+    TestDataSnapshot:
+      type: object
+      properties:
+        id: { type: string }
+        testCaseId: { type: string }
+        taskId: { type: string }
+        version: { type: integer }
+        description: { type: string }
+        datasets:
+          type: array
+          items:
+            $ref: '#/components/schemas/SnapshotDataset'
+        mocks:
+          type: array
+          items:
+            $ref: '#/components/schemas/SnapshotMock'
+        environmentConfig:
+          type: object
+          additionalProperties: { type: string }
+        preconditions:
+          type: array
+          items: { type: string }
+        dependencies:
+          type: array
+          items: { type: string }
+        sizeBytes: { type: integer }
+        downloadUrl: { type: string }
+        createdBy:
+          type: string
+          description: 创建者展示身份（由鉴权头解析，不返回裸 key）
+        createdAt: { type: string, format: date-time }
+    TestDataSnapshotResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/TestDataSnapshot'
+    TestDataSnapshotListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/TestDataSnapshot'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    ApplySnapshotRequest:
+      type: object
+      required: [snapshotId]
+      properties:
+        snapshotId: { type: string }
+        cleanBeforeApply:
+          type: boolean
+          default: true
+          description: 应用前按测试上下文标记清理现有数据
+        validateAfterApply:
+          type: boolean
+          default: true
+    ApplySnapshotResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                environmentId: { type: string }
+                snapshotId: { type: string }
+                appliedAt: { type: string, format: date-time }
+                validated: { type: boolean }
+    DataGeneratorRule:
+      type: object
+      required: [column, type]
+      properties:
+        column: { type: string }
+        type:
+          type: string
+          enum: [sequence, random, faker, reference, fixed]
+        config: { type: object }
+    DataGenerator:
+      type: object
+      required: [table, count, rules]
+      properties:
+        table: { type: string }
+        count: { type: integer }
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/DataGeneratorRule'
+    GenerateTestDataRequest:
+      type: object
+      required: [generators]
+      properties:
+        generators:
+          type: array
+          items:
+            $ref: '#/components/schemas/DataGenerator'
+        saveAsSnapshot:
+          type: boolean
+          default: false
+        snapshotName: { type: string }
+        testCaseId:
+          type: string
+          description: saveAsSnapshot 为 true 时用于关联测试用例
+    GenerateTestDataResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                generated:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      table: { type: string }
+                      rowCount: { type: integer }
+                snapshotId:
+                  type: string
+                  nullable: true
+                  description: saveAsSnapshot 为 true 时返回的快照 id
+    TestEnvironmentConnection:
+      type: object
+      description: 环境连接信息（不含用户名、密码等凭证，凭证经一次性接口获取）
+      properties:
+        database:
+          type: object
+          properties:
+            host: { type: string }
+            port: { type: integer }
+            database: { type: string }
+        redis:
+          type: object
+          properties:
+            host: { type: string }
+            port: { type: integer }
+        apiBaseUrl: { type: string }
+    TestEnvironment:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        type:
+          $ref: '#/components/schemas/TestEnvironmentType'
+        status:
+          $ref: '#/components/schemas/TestEnvironmentStatus'
+        connection:
+          $ref: '#/components/schemas/TestEnvironmentConnection'
+        resources:
+          type: object
+          properties:
+            cpu: { type: string }
+            memory: { type: string }
+            storage: { type: string }
+        claimedBy:
+          type: string
+          nullable: true
+          description: 当前租约持有者展示身份（不返回裸 key）
+        claimedAt: { type: string, format: date-time, nullable: true }
+        leaseExpiresAt: { type: string, format: date-time, nullable: true }
+        currentSnapshotId: { type: string, nullable: true }
+        dataVersion: { type: integer }
+        tags:
+          type: array
+          items: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    TestEnvironmentResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/TestEnvironment'
+    TestEnvironmentListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/TestEnvironment'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    ClaimTestEnvironmentRequest:
+      type: object
+      description: 领取者身份由 Authorization Bearer 头识别，请求体不携带任何 key
+      required: [taskId]
+      properties:
+        taskId: { type: string }
+        testCaseId: { type: string }
+        leaseDuration:
+          type: integer
+          description: 租约时长（秒）
+          default: 3600
+        requiredSnapshotId:
+          type: string
+          description: 领取后自动应用的数据快照 id
+        tags:
+          type: array
+          items: { type: string }
+    ClaimTestEnvironmentResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              description: 不包含明文密码，也不返回掩码密码
+              properties:
+                environmentId: { type: string }
+                connection:
+                  $ref: '#/components/schemas/TestEnvironmentConnection'
+                credentialsEndpoint:
+                  type: string
+                  description: 一次性凭证获取地址（GET /test-environments/{environmentId}/credentials）
+                leaseExpiresAt: { type: string, format: date-time }
+                snapshotApplied: { type: boolean }
+    TestEnvironmentCredentialsResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              description: 一次性凭证，每个租约周期仅可获取一次，环境释放或租约过期立即轮换失效
+              properties:
+                database:
+                  type: object
+                  properties:
+                    username: { type: string }
+                    password: { type: string }
+                issuedAt: { type: string, format: date-time }
+                leaseExpiresAt: { type: string, format: date-time }
+    ReleaseTestEnvironmentRequest:
+      type: object
+      properties:
+        cleanupData:
+          type: boolean
+          default: true
+        testResult:
+          type: object
+          properties:
+            testRunId: { type: string }
+            passed: { type: boolean }
+            preserveDataForDebug:
+              type: boolean
+              description: 失败测试可保留数据用于排障
+    TestEnvironmentLeaseResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                environmentId: { type: string }
+                taskId: { type: string }
+                heartbeatAt: { type: string, format: date-time }
+                leaseExpiresAt: { type: string, format: date-time }
+    ReproductionPackage:
+      type: object
+      properties:
+        id: { type: string }
+        testRunId: { type: string }
+        taskId: { type: string }
+        testCase:
+          type: object
+          properties:
+            id: { type: string }
+            code: { type: string }
+            version: { type: integer }
+        dataSnapshot:
+          type: object
+          properties:
+            id: { type: string }
+            downloadUrl: { type: string }
+        environment:
+          type: object
+          properties:
+            type: { type: string }
+            version: { type: string }
+            config: { type: object }
+        executionParams:
+          type: object
+          properties:
+            concurrency: { type: integer }
+            timeout: { type: integer }
+            env:
+              type: object
+              additionalProperties: { type: string }
+        failure:
+          type: object
+          nullable: true
+          properties:
+            errorMessage: { type: string }
+            stackTrace: { type: string }
+            logs: { type: string }
+            screenshots:
+              type: array
+              items: { type: string }
+        reproductionSteps:
+          type: array
+          items: { type: string }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        downloadCount: { type: integer }
+    ReproductionPackageResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/ReproductionPackage'
+    ReproduceTestRunRequest:
+      type: object
+      required: [reproductionPackageId, environmentId]
+      properties:
+        reproductionPackageId: { type: string }
+        environmentId:
+          type: string
+          description: 用于重放的测试环境（需先领取）
+    ReproduceTestRunResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                reproduced:
+                  type: boolean
+                  description: 是否复现出与原失败一致的结果
+                newTestRunId: { type: string }
+                differences:
+                  type: object
+                  description: 与原失败信息的差异对比

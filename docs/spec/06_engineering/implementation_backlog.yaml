@@ -1,0 +1,324 @@
+version: "0.3"
+project: "multi-agent-collaboration-system"
+epics:
+  - id: EPIC-001
+    title: "工程初始化"
+    tasks:
+      - id: TASK-001
+        title: "后端工程初始化"
+        priority: P0
+        dependencies: []
+        acceptance:
+          - "GET /health 返回 OK"
+          - "单元测试命令可运行"
+          - "Docker Compose 可启动"
+      - id: TASK-002
+        title: "前端工程初始化"
+        priority: P0
+        dependencies: []
+        acceptance:
+          - "首页可访问"
+          - "前端可调用 health API"
+      - id: TASK-003
+        title: "数据库迁移初始化"
+        priority: P0
+        dependencies: [TASK-001]
+        acceptance:
+          - "数据库可重建"
+          - "核心表可迁移"
+  - id: EPIC-002
+    title: "身份与权限"
+    tasks:
+      - id: TASK-010
+        title: "Account 和 API Key"
+        priority: P0
+        dependencies: [TASK-001, TASK-003]
+        acceptance:
+          - "API Key 只保存哈希"
+          - "Scope 校验有效"
+          - "无 Key 请求返回 401"
+      - id: TASK-011
+        title: "Agent Identity"
+        priority: P0
+        dependencies: [TASK-010]
+        acceptance:
+          - "请求头可解析 Agent"
+          - "Timeline 记录 Agent 信息"
+  - id: EPIC-003
+    title: "协作事实源"
+    tasks:
+      - id: TASK-020
+        title: "Requirement CRUD + Version"
+        priority: P0
+        dependencies: [TASK-010]
+        acceptance:
+          - "创建需求生成版本"
+          - "更新需求版本递增"
+          - "版本冲突返回 409"
+      - id: TASK-021
+        title: "Feature CRUD + Relations"
+        priority: P0
+        dependencies: [TASK-020]
+        acceptance:
+          - "功能点可关联需求"
+          - "功能点可绑定验收标准"
+  - id: EPIC-004
+    title: "设计和契约"
+    tasks:
+      - id: TASK-030
+        title: "DesignDoc CRUD + Version"
+        priority: P0
+        dependencies: [TASK-021]
+        acceptance:
+          - "设计可关联功能点"
+          - "设计版本可查询"
+      - id: TASK-031
+        title: "Contract CRUD + Freeze"
+        priority: P0
+        dependencies: [TASK-030]
+        acceptance:
+          - "Contract 可冻结"
+          - "冻结后直接修改返回 CONTRACT_FROZEN"
+  - id: EPIC-005
+    title: "任务和工作流"
+    tasks:
+      - id: TASK-040
+        title: "TaskContract CRUD"
+        priority: P0
+        dependencies: [TASK-031]
+        acceptance:
+          - "任务有 goal/boundary/impactAreas/completionCriteria"
+      - id: TASK-041
+        title: "Task Workflow"
+        priority: P0
+        dependencies: [TASK-040]
+        acceptance:
+          - "任务不能直接 done"
+          - "complete 检查测试和评审证据"
+      - id: TASK-042
+        title: "Task Lease"
+        priority: P1
+        dependencies: [TASK-041]
+        acceptance:
+          - "已领取任务不能被其他 Agent 领取"
+          - "租约过期后任务回 ready 并可重新领取"
+  - id: EPIC-006
+    title: "ChangeSet"
+    tasks:
+      - id: TASK-050
+        title: "Submit ChangeSet"
+        priority: P0
+        dependencies: [TASK-070]
+        acceptance:
+          - "ChangeSet 绑定 contextSnapshotId"
+          - "任务未领取不能提交"
+          - "stale context 返回错误或标记"
+          - "提交后任务状态变化"
+  - id: EPIC-007
+    title: "测试和评审"
+    tasks:
+      - id: TASK-060
+        title: "TestCase/TestRun"
+        priority: P0
+        dependencies: [TASK-050]
+        acceptance:
+          - "failed TestRun 自动生成 Issue"
+      - id: TASK-061
+        title: "Review"
+        priority: P0
+        dependencies: [TASK-050]
+        acceptance:
+          - "Review 绑定 target version"
+          - "changes_requested 自动生成 Issue"
+  - id: EPIC-008
+    title: "Agent Context"
+    tasks:
+      - id: TASK-070
+        title: "Context Package"
+        priority: P0
+        dependencies: [TASK-041]
+        acceptance:
+          - "返回任务完整上下文"
+          - "创建 ContextSnapshot"
+      - id: TASK-071
+        title: "Next Actions"
+        priority: P1
+        dependencies: [TASK-070]
+        acceptance:
+          - "根据任务状态返回 allowedActions"
+          - "test_failed 时推荐 get_failed_tests / submit_changeset"
+  - id: EPIC-009
+    title: "画布"
+    tasks:
+      - id: TASK-080
+        title: "Canvas Data API"
+        priority: P0
+        dependencies: [TASK-060, TASK-061]
+        acceptance:
+          - "单需求图谱可返回 nodes/edges"
+      - id: TASK-081
+        title: "Canvas UI"
+        priority: P0
+        dependencies: [TASK-080, TASK-002]
+        acceptance:
+          - "红色节点可查看失败 Issue"
+  - id: EPIC-010
+    title: "冲突和变更"
+    tasks:
+      - id: TASK-090
+        title: "ImpactArea Conflict Detection"
+        priority: P1
+        dependencies: [TASK-041, TASK-050]
+        acceptance:
+          - "创建/领取/提交时检测 impact area 冲突"
+          - "冲突自动生成 Issue 或 warning"
+      - id: TASK-091
+        title: "Change Request"
+        priority: P1
+        dependencies: [TASK-031]
+        acceptance:
+          - "冻结对象变更必须通过 Change Request"
+          - "接受变更后标记受影响任务和过期上下文"
+  - id: EPIC-011
+    title: "工程验收"
+    tasks:
+      - id: TASK-100
+        title: "API Test Suite"
+        priority: P0
+        dependencies: [TASK-061]
+        acceptance:
+          - "P0 API 测试用例全部通过"
+      - id: TASK-101
+        title: "State Machine Test Suite"
+        priority: P0
+        dependencies: [TASK-041]
+        acceptance:
+          - "状态机流转测试通过（含 test_failed/review_failed 回流和 done→reopen→ready）"
+      - id: TASK-102
+        title: "E2E Acceptance Suite"
+        priority: P0
+        dependencies: [TASK-081, TASK-090]
+        acceptance:
+          - "8 条 E2E 场景全部通过"
+      - id: TASK-103
+        title: "Acceptance Report"
+        priority: P0
+        dependencies: [TASK-100, TASK-101, TASK-102]
+        acceptance:
+          - "验收报告按模板生成"
+  - id: EPIC-012
+    title: "Q 版动画与实时协作"
+    tasks:
+      - id: TASK-110
+        title: "Q 版小人四态动画"
+        priority: P1
+        dependencies: [TASK-081]
+        acceptance:
+          - "idle/busy/error/celebrate 四态随节点/任务状态正确切换"
+          - "视口外动画暂停"
+      - id: TASK-111
+        title: "SSE stream token 与实时事件通道"
+        priority: P1
+        dependencies: [TASK-010, TASK-002]
+        acceptance:
+          - "浏览器经 POST /events/stream-token 换取一次性 token 后可订阅事件流"
+          - "API Key/会话凭证不出现在 SSE URL 中"
+      - id: TASK-112
+        title: "在线列表与编辑软锁"
+        priority: P1
+        dependencies: [TASK-111]
+        acceptance:
+          - "在线用户/Agent 列表实时更新"
+          - "他人编辑文档时节点显示编辑者徽标，软锁到期后消失"
+      - id: TASK-113
+        title: "画布拖拽同步"
+        priority: P1
+        dependencies: [TASK-111, TASK-081]
+        acceptance:
+          - "canvas.node.moved 节流广播"
+          - "多人拖拽同一节点按 last-write-wins 收敛到一致位置"
+  - id: EPIC-013
+    title: "任务拆分建议引擎"
+    tasks:
+      - id: TASK-120
+        title: "拆分建议 API"
+        priority: P1
+        dependencies: [TASK-030, TASK-040]
+        acceptance:
+          - "POST /design-docs/{designId}/suggest-split 返回 by_api/by_data/by_layer 策略建议"
+          - "建议包含 impactAreas、依赖与理由"
+      - id: TASK-121
+        title: "复杂度评估与优先级排序"
+        priority: P1
+        dependencies: [TASK-040]
+        acceptance:
+          - "assess-complexity 与 prioritize 得分按归一化公式计算且落在 0-100"
+          - "level 阈值判定正确"
+      - id: TASK-122
+        title: "依赖分析与拆分质量检查"
+        priority: P1
+        dependencies: [TASK-120]
+        acceptance:
+          - "dependency-graph 返回节点、边、关键路径与可并行组"
+          - "validate-split 可检出 too_large/missing_dependency/duplicate_impact"
+      - id: TASK-123
+        title: "任务模板与智能推荐"
+        priority: P1
+        dependencies: [TASK-040]
+        acceptance:
+          - "from-template 自动生成任务描述与影响范围"
+          - "recommended-tasks 按匹配得分排序返回"
+  - id: EPIC-014
+    title: "测试数据与环境子系统"
+    tasks:
+      - id: TASK-130
+        title: "测试数据快照与生成器"
+        priority: P1
+        dependencies: [TASK-060]
+        acceptance:
+          - "快照可创建并在环境上重复应用"
+          - "应用后校验通过，批量数据生成可保存为快照"
+      - id: TASK-131
+        title: "测试环境池与租用"
+        priority: P1
+        dependencies: [TASK-130]
+        acceptance:
+          - "已租用环境不能被他人租用"
+          - "租约过期自动回收并回到 available"
+      - id: TASK-132
+        title: "一次性凭证"
+        priority: P1
+        dependencies: [TASK-131]
+        acceptance:
+          - "每个租约周期凭证只能成功获取一次，再次调用返回 409 CREDENTIALS_ALREADY_ISSUED"
+          - "环境释放或租约过期后凭证立即轮换失效并写入审计"
+      - id: TASK-133
+        title: "测试复现包"
+        priority: P1
+        dependencies: [TASK-130, TASK-131]
+        acceptance:
+          - "失败 TestRun 自动生成复现包"
+          - "POST /test-runs/reproduce 可在新环境复现并对比差异"
+  - id: EPIC-015
+    title: "Agent RBAC 中间件"
+    tasks:
+      - id: TASK-140
+        title: "三层判定链中间件"
+        priority: P0
+        dependencies: [TASK-010, TASK-011]
+        acceptance:
+          - "API Key scope → ProjectMember → AgentRole 任一层拒绝即返回 403"
+          - "跨项目读取被拒绝"
+      - id: TASK-141
+        title: "AgentRole 业务规则"
+        priority: P1
+        dependencies: [TASK-140]
+        acceptance:
+          - "未授权角色调用 approve/freeze 端点被拒绝"
+          - "SELF_REVIEW_FORBIDDEN 规则生效"
+      - id: TASK-142
+        title: "权限审计"
+        priority: P1
+        dependencies: [TASK-140]
+        acceptance:
+          - "被拒绝请求在 AuditLog 中可查到判定层级与原因"
