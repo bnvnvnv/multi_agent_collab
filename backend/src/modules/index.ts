@@ -1,8 +1,16 @@
 import type { Express } from 'express';
+import { authMiddleware } from '../common/auth.js';
+import { publicAuthRouter, authRouter } from './auth/auth.controller.js';
+import { projectRouter } from './project/project.controller.js';
 
-/** 各业务模块在此挂载（Phase 2+ 逐个加入）。 */
-export function registerModules(_app: Express): void {
-  // Phase 2: auth/accounts/api-keys/projects
+const BASE = '/api/v1';
+
+/** 各业务模块挂载。/accounts 注册无需鉴权，其余全部经 authMiddleware。 */
+export function registerModules(app: Express): void {
+  app.use(BASE, publicAuthRouter);
+  app.use(BASE, authMiddleware);
+  app.use(BASE, authRouter);
+  app.use(BASE, projectRouter);
   // Phase 3: requirements/features/designs/contracts/tasks/workflow
   // Phase 4: changesets/tests/reviews/issues/change-requests/conflicts
   // Phase 5: graph/canvas/timeline/agent-context/events/splitting/test-env

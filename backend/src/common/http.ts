@@ -40,3 +40,9 @@ export function h(fn: (req: Request, res: Response) => Promise<void>): RequestHa
     fn(req, res).catch(next);
   };
 }
+
+/** Express 5 路径参数可能是 string | string[]，统一取 string。 */
+export function pathParam(req: Request, name: string): string {
+  const v = (req.params as Record<string, string | string[]>)[name];
+  return Array.isArray(v) ? v[0] : v;
+}
