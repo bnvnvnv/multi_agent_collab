@@ -7,7 +7,14 @@ import { Errors } from './errors.js';
  * 每个对象类型定义 { 当前状态: { 命令: 目标状态 } } 转移表；
  * assertTransition 返回目标状态，非法转移抛 INVALID_STATE（消息含当前状态与允许的命令）。
  */
-export type StateObjectType = 'requirement' | 'feature' | 'design_doc' | 'contract' | 'task';
+export type StateObjectType =
+  | 'requirement'
+  | 'feature'
+  | 'design_doc'
+  | 'contract'
+  | 'task'
+  | 'issue'
+  | 'change_request';
 
 /**
  * 特殊目标状态：恢复 previous_status。
@@ -132,12 +139,36 @@ const taskTable: TransitionTable = withInterrupts(
   { block: 'blocked', mark_context_stale: 'context_stale' },
 );
 
+/** Issue 状态机（04_STATUS_MACHINES §9）；resolve 允许 open/fixing 直达 resolved（07 §11）。 */
+const issueTable: TransitionTable = {
+  open: { start_fixing: 'fixing', resolve: 'resolved', wont_fix: 'wont_fix', duplicate: 'duplicate', invalid: 'invalid' },
+  fixing: { resolve: 'resolved', wont_fix: 'wont_fix', duplicate: 'duplicate', invalid: 'invalid' },
+  resolved: { verify_pass: 'verified', verify_fail: 'open' },
+  verified: { close: 'closed' },
+  closed: {},
+  wont_fix: {},
+  duplicate: {},
+  invalid: {},
+};
+
+/** 变更请求状态机（04_STATUS_MACHINES §10 / 07 §14.8）；implement 同步完成，一步到 implemented。 */
+const changeRequestTable: TransitionTable = {
+  created: { analyze: 'analyzing', reject: 'rejected' },
+  analyzing: { accept: 'accepted', reject: 'rejected' },
+  accepted: { implement: 'implemented' },
+  implemented: { close: 'closed' },
+  rejected: {},
+  closed: {},
+};
+
 const MACHINES: Record<StateObjectType, TransitionTable> = {
   requirement: requirementTable,
   feature: featureTable,
   design_doc: designDocTable,
   contract: contractTable,
   task: taskTable,
+  issue: issueTable,
+  change_request: changeRequestTable,
 };
 
 /** 查询某状态下允许的全部命令。 */

@@ -7,6 +7,12 @@ import { featureRouter } from './feature/feature.controller.js';
 import { designRouter } from './design/design.controller.js';
 import { contractRouter } from './contract/contract.controller.js';
 import { taskRouter } from './task/task.controller.js';
+import { changesetRouter } from './changeset/changeset.controller.js';
+import { testingRouter } from './testing/testing.controller.js';
+import { reviewRouter } from './review/review.controller.js';
+import { issueRouter } from './issue/issue.controller.js';
+import { changeRequestRouter } from './change-request/change-request.controller.js';
+import { conflictRouter } from './conflict/conflict.controller.js';
 
 const BASE = '/api/v1';
 
@@ -23,5 +29,11 @@ export function registerModules(app: Express): void {
   app.use(BASE, contractRouter);
   app.use(BASE, taskRouter);
   // Phase 4: changesets/tests/reviews/issues/change-requests/conflicts
+  app.use(BASE, changesetRouter);
+  app.use(BASE, testingRouter);
+  app.use(BASE, reviewRouter);
+  app.use(BASE, issueRouter);
+  app.use(BASE, changeRequestRouter);
+  app.use(BASE, conflictRouter);
   // Phase 5: graph/canvas/timeline/agent-context/events/splitting/test-env
 }

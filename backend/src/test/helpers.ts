@@ -127,3 +127,84 @@ export async function approveTask(app: Express, reviewer: Actor, taskId: string)
   if (approved.status !== 200) throw new Error(`任务评审通过失败: ${JSON.stringify(approved.body)}`);
   return approved.body;
 }
+
+/**
+ * Phase 4 交付链路工具：需求→功能点→任务→approve→claim→start，
+ * 返回 in_progress 的任务与领取时生成的 contextSnapshotId（提交 ChangeSet 必需）。
+ */
+export async function prepareInProgressTask(
+  app: Express,
+  projectId: string,
+  reviewer: Actor,
+  title = '交付',
+  overrides: Record<string, unknown> = {},
+) {
+  const requirement = await createRequirement(app, projectId, `${title}-需求`);
+  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
+  await approveRequirement(app, reviewer, requirement.id);
+  const task = await createTask(app, projectId, [feature.id], {
+    requirementIds: [requirement.id],
+    title: `${title}-任务`,
+    ...overrides,
+  });
+  await approveTask(app, reviewer, task.id);
+  const claimed = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH).send({});
+  if (claimed.status !== 200) throw new Error(`领取任务失败: ${JSON.stringify(claimed.body)}`);
+  const started = await request(app).post(`/api/v1/tasks/${task.id}/start`).set(DEV_AUTH);
+  if (started.status !== 200) throw new Error(`开始任务失败: ${JSON.stringify(started.body)}`);
+  return {
+    requirement,
+    feature,
+    task,
+    contextSnapshotId: claimed.body.contextSnapshotId as string,
+    leaseId: claimed.body.leaseId as string,
+  };
+}
+
+/** 标准 ChangeSet 请求体（changedAreas 与 taskPayload 默认 impactAreas 匹配）。 */
+export function changesetPayload(contextSnapshotId: string, overrides: Record<string, unknown> = {}) {
+  return {
+    contextSnapshotId,
+    branch: 'feature/pay',
+    diffSummary: '实现支付接口与优惠券校验',
+    commits: [{ sha: `sha-${Math.random().toString(36).slice(2, 10)}`, message: 'feat: pay', authorName: 'dev' }],
+    changedFiles: ['src/modules/payment/pay.ts'],
+    changedAreas: ['api:POST:/api/orders/{orderId}/pay'],
+    ...overrides,
+  };
+}
+
+/** 提交 ChangeSet（默认 DEV_AUTH，即租约持有者）。 */
+export async function submitChangeset(
+  app: Express,
+  taskId: string,
+  contextSnapshotId: string,
+  overrides: Record<string, unknown> = {},
+) {
+  const res = await request(app)
+    .post(`/api/v1/tasks/${taskId}/changesets`)
+    .set(DEV_AUTH)
+    .send(changesetPayload(contextSnapshotId, overrides));
+  if (res.status !== 201) throw new Error(`提交 ChangeSet 失败: ${JSON.stringify(res.body)}`);
+  return res.body;
+}
+
+/** 创建测试用例（默认 required）。 */
+export async function createTestCase(
+  app: Express,
+  actor: Actor | null,
+  taskId: string,
+  overrides: Record<string, unknown> = {},
+) {
+  const res = await request(app)
+    .post(`/api/v1/tasks/${taskId}/test-cases`)
+    .set(actor ? actor.auth : DEV_AUTH)
+    .send({
+      title: '支付成功用例',
+      steps: ['创建订单', '发起支付'],
+      expectedResult: '支付成功且状态回写',
+      ...overrides,
+    });
+  if (res.status !== 201) throw new Error(`创建测试用例失败: ${JSON.stringify(res.body)}`);
+  return res.body;
+}

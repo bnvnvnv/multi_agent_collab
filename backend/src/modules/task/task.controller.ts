@@ -8,6 +8,7 @@ import { h, parseBody, parsePagination, listResponse, pathParam } from '../../co
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
+import { detectConflicts } from '../conflict/conflict.controller.js';
 
 export const taskRouter = Router();
 
@@ -225,6 +226,8 @@ taskRouter.post(
         });
         // 功能点 design_approved → task_splitting
         await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
+        // 影响范围冲突检测（08_CONFLICT_DETECTION §5：创建任务时机）
+        await detectConflicts(client, req.auth, row.id);
         return {
           ...toTask(row),
           featureIds: body.featureIds,
@@ -363,6 +366,8 @@ taskRouter.patch(
         summary: `更新任务「${updated.title}」至 v${updated.version}`,
         payload: { version: updated.version },
       });
+      // 影响范围冲突检测（08_CONFLICT_DETECTION §5：修改任务时机）
+      await detectConflicts(client, req.auth, row.id);
       return toTask(updated);
     });
     res.json(result);
