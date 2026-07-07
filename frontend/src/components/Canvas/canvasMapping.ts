@@ -69,7 +69,7 @@ export function toFlowNodes(nodes: CanvasNodeDto[]): EntityFlowNode[] {
 }
 
 /**
- * edgeType → 连线样式（02_CANVAS_INTERACTION_SPEC §5）：
+ * relationType → 连线样式（02_CANVAS_INTERACTION_SPEC §5）：
  * 冲突=橙虚线；依赖=灰虚线；阻塞/失败=红；跨需求=紫；历史/废弃=浅灰；归属=默认实线。
  */
 function edgeVisual(edgeType: string): { stroke: string; dash?: string } {
@@ -82,14 +82,14 @@ function edgeVisual(edgeType: string): { stroke: string; dash?: string } {
   return { stroke: '#C2C8D0' }; // 归属关系：默认灰实线
 }
 
-/** 后端边 → React Flow 边（默认贝塞尔曲线 + 箭头） */
+/** 后端边 → React Flow 边（默认贝塞尔曲线 + 箭头）。字段名以后端返回为准（R2 P0-4）。 */
 export function toFlowEdges(edges: CanvasEdgeDto[]): Edge[] {
   return edges.map((e) => {
-    const v = edgeVisual(e.edgeType ?? '');
+    const v = edgeVisual(e.relationType ?? '');
     return {
       id: e.id,
-      source: e.source,
-      target: e.target,
+      source: e.sourceNodeId,
+      target: e.targetNodeId,
       type: 'default', // 贝塞尔
       style: { stroke: v.stroke, strokeWidth: 1.6, strokeDasharray: v.dash },
       markerEnd: { type: MarkerType.ArrowClosed, color: v.stroke, width: 16, height: 16 },

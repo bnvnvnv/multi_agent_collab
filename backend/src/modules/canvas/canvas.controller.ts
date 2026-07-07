@@ -52,8 +52,10 @@ async function ensureDefaultView(client: pg.PoolClient, projectId: string): Prom
 }
 
 /**
- * 画布为空时从业务对象自动生成默认投影并落库：
- * 需求居中、功能点环绕（半径 320）、任务外圈（半径 640），简单径向坐标。
+ * 增量投影（R2 P0-5）：从业务对象生成默认投影，把**尚未上图**的需求/功能点/任务补为
+ * 画布节点与归属边。此前仅空画布投影一次，首投之后新建的实体永远不上图。
+ * - 已有节点保留用户拖拽后的坐标，只补缺失节点（径向布局：需求居中、功能点 320、任务 640）；
+ * - 幂等：节点靠 (view, entity) 唯一索引兜底，边按 (source, target, relation) 三元组去重。
  */
 async function projectDefaultCanvas(client: pg.PoolClient, projectId: string, viewId: string): Promise<void> {
   const entities = await loadProjectEntities(client, projectId);
@@ -89,9 +91,14 @@ async function projectDefaultCanvas(client: pg.PoolClient, projectId: string, vi
     reqIndex += 1;
   }
 
-  const nodeIdByEntity = new Map<string, string>();
+  // 已上图实体保留原节点（含用户拖拽后的坐标），只补缺失的
+  const nodeIdByEntity = new Map<string, string>(
+    (
+      await client.query(`SELECT id, entity_id FROM canvas_nodes WHERE project_id = $1`, [projectId])
+    ).rows.map((n: Record<string, unknown>) => [n.entity_id as string, n.id as string]),
+  );
   for (const d of drafts) {
-    if (nodeIdByEntity.has(d.entityId)) continue; // 同一实体只投影一次（如任务挂多个功能点）
+    if (nodeIdByEntity.has(d.entityId)) continue; // 已上图或同一实体多归属（如任务挂多个功能点）
     const inserted = (
       await client.query(
         `INSERT INTO canvas_nodes (project_id, canvas_view_id, entity_type, entity_id, x, y, visual_status)
@@ -103,10 +110,21 @@ async function projectDefaultCanvas(client: pg.PoolClient, projectId: string, vi
     ).rows[0];
     nodeIdByEntity.set(d.entityId, inserted.id);
   }
+  const existingEdges = new Set(
+    (
+      await client.query(
+        `SELECT source_node_id, target_node_id, relation_type FROM canvas_edges WHERE project_id = $1`,
+        [projectId],
+      )
+    ).rows.map((e: Record<string, unknown>) => `${e.source_node_id}|${e.target_node_id}|${e.relation_type}`),
+  );
   for (const e of edgeDrafts) {
     const sourceNodeId = nodeIdByEntity.get(e.sourceEntityId);
     const targetNodeId = nodeIdByEntity.get(e.targetEntityId);
     if (!sourceNodeId || !targetNodeId) continue;
+    const key = `${sourceNodeId}|${targetNodeId}|${e.relationType}`;
+    if (existingEdges.has(key)) continue;
+    existingEdges.add(key);
     await client.query(
       `INSERT INTO canvas_edges (project_id, canvas_view_id, source_node_id, target_node_id, relation_type)
        VALUES ($1,$2,$3,$4,$5)`,
@@ -123,13 +141,10 @@ canvasRouter.get(
     await assertProjectRole(getPool(), req.auth, projectId, 'read');
     const requirementId = typeof req.query.requirementId === 'string' ? req.query.requirementId : null;
 
-    // 空画布 → 自动投影落库（幂等：唯一索引 + 只在空时生成）
+    // 增量投影（R2 P0-5）：每次读取都把未上图的实体补进画布；已有节点/边不动，幂等
     const view = await withTransaction(async (client) => {
       const v = await ensureDefaultView(client, projectId);
-      const count = (
-        await client.query(`SELECT count(*)::int AS n FROM canvas_nodes WHERE project_id = $1`, [projectId])
-      ).rows[0].n;
-      if (count === 0) await projectDefaultCanvas(client, projectId, v.id as string);
+      await projectDefaultCanvas(client, projectId, v.id as string);
       return v;
     });
 
@@ -220,8 +235,7 @@ canvasRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
-    const { result } = await withIdempotency(req, 'canvas:view:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'canvas:view:create', async (client) => {
         const row = (
           await client.query(
             `INSERT INTO canvas_views (project_id, name, view_type, root_entity_type, root_entity_id, layout_type)
@@ -230,7 +244,7 @@ canvasRouter.post(
           )
         ).rows[0];
         return toCanvasView(row);
-      }),
+      },
     );
     res.status(201).json(result);
   }),

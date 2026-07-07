@@ -75,6 +75,26 @@ export async function recomputeDeliveryStatus(
   if (!task || !DELIVERY_STATES.includes(task.status)) return task;
   const next = await computeDeliveryStatus(client, taskId);
   if (!next || next === task.status) return task;
+  // 防"补跑洗白"（对抗审核 T4）：任务已 test_failed/review_failed 时，仅靠对当前 ChangeSet
+  // 补一条 passed run / 补一条 approved 评审不足以翻绿——还需其来源 Issue 已了结
+  //（open/fixing 状态的关联 Issue 存在即维持失败态）；提交新 ChangeSet（resume）不受此限，
+  // 因为那时任务已离开失败态。
+  if (
+    ['test_failed', 'review_failed'].includes(task.status) &&
+    !['test_failed', 'review_failed'].includes(next)
+  ) {
+    const sourceType = task.status === 'test_failed' ? 'test_run' : 'review';
+    const unresolved = (
+      await client.query(
+        `SELECT count(*)::int AS n FROM issues i
+         JOIN issue_links l ON l.issue_id = i.id AND l.deleted_at IS NULL
+         WHERE l.target_type = 'task' AND l.target_id = $1
+           AND i.source_type = $2 AND i.status IN ('open','fixing')`,
+        [taskId, sourceType],
+      )
+    ).rows[0].n;
+    if (unresolved > 0) return task;
+  }
   const updated = (
     await client.query(`UPDATE tasks SET status = $2, updated_at = now() WHERE id = $1 RETURNING *`, [taskId, next])
   ).rows[0];

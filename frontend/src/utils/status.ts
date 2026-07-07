@@ -6,14 +6,24 @@
 
 export type StatusTone = 'red' | 'yellow' | 'green' | 'gray' | 'orange' | 'purple';
 
-/** 六色状态 token（03_NODE_VISUAL_SPEC §2.1） */
+/** 六色状态 token（对抗审核视觉修正：暖色降饱和，红/橙/黄换新值） */
 export const STATUS_COLORS: Record<StatusTone, string> = {
-  red: '#F0564A', // 失败 / 问题
-  yellow: '#F5B940', // 进行中
+  red: '#E5484D', // 失败 / 问题
+  yellow: '#D9A514', // 进行中（amber，可直接作文字色）
   green: '#4CAF7D', // 完成 / 通过
   gray: '#9AA3AF', // 草稿
-  orange: '#F08A3C', // 冲突 / 阻塞 / 过期
+  orange: '#E8863A', // 冲突 / 阻塞 / 过期
   purple: '#8B6FC9', // 跨需求引用
+};
+
+/** 状态文字色：暖色加深约 25% 的变体（保证浅色背景上的可读性），与 CSS --c-*-text 一致 */
+export const STATUS_TEXT_COLORS: Record<StatusTone, string> = {
+  red: '#B0383C',
+  yellow: '#8A6A0D',
+  green: '#3A8560',
+  gray: '#6B7280',
+  orange: '#AE6329',
+  purple: '#6C55A0',
 };
 
 /** 绿色：完成 / 通过 / 冻结类 */
@@ -61,14 +71,18 @@ export function statusTone(status: string | undefined | null): StatusTone {
   return 'gray';
 }
 
-/** 聚合档位（后端上卷结果 danger/conflict/in_progress/draft/done）→ 色调 */
+/**
+ * 聚合档位 → 色调。后端上卷类别就是五色枚举 red/orange/yellow/gray/green
+ * （backend graph/status-color.ts，优先级 红>橙>黄>灰>绿）——直接透传；
+ * 未识别值回退到节点自身状态。R2 P0-4：此前前端只认 danger/conflict/… 词汇，聚合色永远失效。
+ */
 export function aggregatedTone(agg: string | undefined | null, fallback: string): StatusTone {
   switch ((agg ?? '').toLowerCase()) {
-    case 'danger': return 'red';
-    case 'conflict': return 'orange';
-    case 'in_progress': return 'yellow';
-    case 'draft': return 'gray';
-    case 'done': return 'green';
+    case 'red': return 'red';
+    case 'orange': return 'orange';
+    case 'yellow': return 'yellow';
+    case 'gray': return 'gray';
+    case 'green': return 'green';
     default: return statusTone(fallback);
   }
 }
@@ -120,4 +134,60 @@ export function avatarStateFor(status: string | undefined | null): AvatarState {
   if (BUSY.has(s)) return 'busy';
   if (ERROR.has(s)) return 'error';
   return 'idle';
+}
+
+/* --------------------------- 时间线事件类型中文映射 --------------------------- */
+
+/** eventType → 中文文案（时间线展示；未收录的类型按 "对象中文名 + 动作" 兜底） */
+const EVENT_TYPE_LABELS: Record<string, string> = {
+  'requirement.created': '需求已创建', 'requirement.updated': '需求已更新',
+  'requirement.submitted_for_review': '需求提交评审', 'requirement.approved': '需求评审通过',
+  'requirement.deleted': '需求已删除',
+  'feature.created': '功能点已创建', 'feature.updated': '功能点已更新',
+  'design.created': '设计已创建', 'design.updated': '设计已更新',
+  'design.submitted_for_review': '设计提交评审', 'design.approved': '设计评审通过',
+  'design.frozen': '设计已冻结',
+  'task.created': '任务已创建', 'task.updated': '任务已更新',
+  'task.submitted_for_review': '任务提交评审', 'task.approved': '任务评审通过',
+  'task.claimed': '任务已认领', 'task.started': '任务开始开发',
+  'task.released': '任务已释放', 'task.reopened': '任务已重开',
+  'task.blocked': '任务被阻塞', 'task.unblocked': '任务解除阻塞',
+  'task.completed': '任务已完成', 'task.lease_expired': '任务租约过期',
+  'task.context_stale': '任务上下文过期', 'task.context_refreshed': '任务上下文已刷新',
+  'task.status_recomputed': '任务状态重算',
+  'changeset.submitted': '变更集已提交', 'changeset.superseded': '变更集被取代',
+  'test_case.created': '测试用例已创建',
+  'test_run.submitted': '测试执行已提交', 'test_run.passed': '测试通过', 'test_run.failed': '测试失败',
+  'review.submitted': '评审已提交', 'review.approved': '评审通过',
+  'review.changes_requested': '评审打回', 'review.commented': '评审已评论',
+  'issue.created': '问题已创建', 'issue.resolved': '问题已解决',
+  'issue.verified': '问题验证通过', 'issue.verify_failed': '问题验证未通过',
+  'issue.reopened': '问题已重开', 'issue.closed': '问题已关闭',
+  'conflict.detected': '检测到冲突', 'conflict.resolved': '冲突已解决',
+  'change_request.created': '变更请求已创建', 'change_request.accepted': '变更请求已接受',
+  'change_request.rejected': '变更请求已拒绝', 'change_request.implemented': '变更请求已实施',
+  'contract.frozen': '契约已冻结', 'contract.created': '契约已创建',
+  'agent.online': 'Agent 上线', 'agent.offline': 'Agent 下线',
+  'project.created': '项目已创建',
+};
+
+/** 常见对象前缀中文名（兜底拼装用） */
+const EVENT_PREFIX_LABELS: Record<string, string> = {
+  requirement: '需求', feature: '功能点', design: '设计', design_doc: '设计',
+  task: '任务', changeset: '变更集', test_case: '测试用例', test_run: '测试执行',
+  review: '评审', issue: '问题', conflict: '冲突', contract: '契约',
+  change_request: '变更请求', agent: 'Agent', project: '项目',
+};
+
+/** 时间线事件类型 → 中文（收录表优先，否则用 前缀中文.动作 兜底，最后原样返回） */
+export function eventTypeLabel(eventType: string | undefined | null): string {
+  const t = (eventType ?? '').toLowerCase();
+  if (!t) return '事件';
+  if (EVENT_TYPE_LABELS[t]) return EVENT_TYPE_LABELS[t];
+  const dot = t.indexOf('.');
+  if (dot > 0) {
+    const prefix = EVENT_PREFIX_LABELS[t.slice(0, dot)];
+    if (prefix) return `${prefix}·${t.slice(dot + 1)}`;
+  }
+  return eventType ?? '事件';
 }

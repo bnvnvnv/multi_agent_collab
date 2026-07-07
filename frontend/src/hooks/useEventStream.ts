@@ -1,8 +1,10 @@
 /**
  * SSE 实时事件流 hook：
  * 1. POST /events/stream-token 换一次性 token → new EventSource 连接；
- * 2. onmessage 解析 JSON 事件并分发：失效 canvas/timeline 查询、task 状态事件局部更新画布节点、
- *    agent.online/offline 维护在线列表；
+ * 2. 后端以"无名事件 + data 信封（含 eventType）"发送（events.controller deliver）——
+ *    onmessage 只接收无名事件，这是双端契约：后端不得写 event: 字段，否则前端整层收不到（R2 P0-3）；
+ *    onmessage 解析信封并分发：失效 canvas/timeline 查询、task 状态事件局部更新画布节点、
+ *    agent.online/offline 维护在线列表、resync 全量重拉；
  * 3. 断线重连：指数退避（1s→30s 封顶），token 一次性所以每次重连重新换取，
  *    并通过 query 参数携带 Last-Event-ID 请求事件补偿。
  */
@@ -113,7 +115,14 @@ export function useEventStream(projectId: string | null | undefined): void {
         es.onmessage = (ev: MessageEvent<string>) => {
           if (ev.lastEventId) lastEventId = ev.lastEventId; // 记录用于断线补偿
           try {
-            handleEvent(JSON.parse(ev.data) as RealtimeEvent);
+            const parsed = JSON.parse(ev.data) as RealtimeEvent;
+            if (parsed.eventType === 'resync') {
+              // 超出服务端补发窗口：放弃补偿基点，全量重拉所有查询
+              lastEventId = '';
+              queryClient.invalidateQueries();
+              return;
+            }
+            handleEvent(parsed);
           } catch {
             /* 心跳/非 JSON 数据忽略 */
           }

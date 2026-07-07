@@ -144,16 +144,15 @@ export async function detectConflicts(client: pg.PoolClient, auth: AuthContext, 
  * ChangeSet 超范围检查（08 §10）：changedAreas 与任务声明的 impact_areas 比对，
  * 超出部分不阻断提交，返回 undeclaredAreas 供响应 warning，并写 out_of_scope 冲突 + timeline。
  */
-export async function checkOutOfScopeAreas(
+/** 计算 ChangeSet 超出任务声明范围的部分（纯计算，不写库），供默认阻断预检使用。 */
+export async function computeUndeclaredAreas(
   client: pg.PoolClient,
-  auth: AuthContext,
-  task: { id: string; project_id: string; title: string },
-  changesetId: string,
+  taskId: string,
   changedAreas: string[],
 ): Promise<string[]> {
   if (!changedAreas.length) return [];
   const declared = (
-    await client.query(`SELECT area_type, area_key FROM impact_areas WHERE task_id = $1`, [task.id])
+    await client.query(`SELECT area_type, area_key FROM impact_areas WHERE task_id = $1`, [taskId])
   ).rows;
   const undeclared: string[] = [];
   for (const raw of changedAreas) {
@@ -161,6 +160,17 @@ export async function checkOutOfScopeAreas(
     const matched = declared.some((d) => d.area_type === areaType && areaOverlaps(areaType, areaKey, d.area_key));
     if (!matched) undeclared.push(raw);
   }
+  return undeclared;
+}
+
+export async function checkOutOfScopeAreas(
+  client: pg.PoolClient,
+  auth: AuthContext,
+  task: { id: string; project_id: string; title: string },
+  changesetId: string,
+  changedAreas: string[],
+): Promise<string[]> {
+  const undeclared = await computeUndeclaredAreas(client, task.id, changedAreas);
   for (const raw of undeclared) {
     const { areaType, areaKey } = parseAreaString(raw);
     // 去重：同任务同范围只保留一条 open 的 out_of_scope 记录

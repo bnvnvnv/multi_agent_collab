@@ -738,8 +738,7 @@ splittingRouter.post(
       }),
       req.body,
     );
-    const { result } = await withIdempotency(req, 'task:from-template', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'task:from-template', async (client) => {
         // templateId 兼容 uuid 与模板 key
         const template = (
           await client.query(
@@ -814,7 +813,7 @@ splittingRouter.post(
           impactAreas, featureIds: [feature.id],
           version: row.version, createdAt: row.created_at,
         };
-      }),
+      },
     );
     res.status(201).json(result);
   }),

@@ -1,5 +1,6 @@
 import express, { type Express, type Request, type Response, type NextFunction } from 'express';
 import { AppError } from './common/errors.js';
+import { writeAudit } from './common/infra.js';
 
 /**
  * Express 应用工厂。各业务模块在 Phase 2+ 通过 registerModules 挂载到 /api/v1。
@@ -28,8 +29,16 @@ export function registerErrorHandler(app: Express): void {
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ code: 'NOT_FOUND', message: '接口不存在', details: {} });
   });
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AppError) {
+      // 鉴权/授权失败落审计（对抗审核 P1）：403 时已有 auth 上下文，记录被拒动作
+      if (err.httpStatus === 403 && req.auth) {
+        writeAudit(req.auth, {
+          action: `${req.method} ${req.baseUrl}${req.path}`,
+          success: false,
+          errorCode: err.code,
+        }).catch(() => undefined);
+      }
       res.status(err.httpStatus).json({ code: err.code, message: err.message, details: err.details });
       return;
     }

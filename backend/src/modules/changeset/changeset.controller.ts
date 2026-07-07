@@ -8,7 +8,8 @@ import { h, parseBody, parsePagination, listResponse, pathParam } from '../../co
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
-import { checkOutOfScopeAreas } from '../conflict/conflict.controller.js';
+import { checkOutOfScopeAreas, computeUndeclaredAreas } from '../conflict/conflict.controller.js';
+import { escalateAndBlockTask, ESCALATION_LIMIT } from '../issue/escalation.js';
 import { getActiveChangeset, requiredCaseLatestRuns, recomputeDeliveryStatus } from './delivery-status.js';
 
 export const changesetRouter = Router();
@@ -83,11 +84,12 @@ changesetRouter.post(
         changedFiles: z.array(z.string()).default([]),
         changedAreas: z.array(z.string()).default([]),
         ciStatus: z.string().optional(),
+        // 超范围默认阻断（对抗审核 P1）：显式声明才放行，放行时仍写 warning + conflict
+        overrideOutOfScope: z.boolean().default(false),
       }),
       req.body,
     );
-    const { result } = await withIdempotency(req, 'changeset:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'changeset:create', async (client) => {
         const task = await loadTask(client, pathParam(req, 'taskId'), true);
         await assertProjectRole(client, req.auth, task.project_id, 'write');
         // 仅租约持有者可提交
@@ -118,6 +120,20 @@ changesetRouter.post(
         if (!snapshot || snapshot.is_stale || !latest || latest.id !== snapshot.id) {
           throw Errors.contextStale(task.id);
         }
+        // 快照中的上游版本必须与当前一致（对抗审核 P1：基于旧版上游的产出不得提交）
+        const snapJson = (snapshot.snapshot_json ?? {}) as Record<string, Record<string, number>>;
+        for (const [table, key] of [
+          ['requirements', 'requirementVersions'],
+          ['design_docs', 'designVersions'],
+          ['contracts', 'contractVersions'],
+        ] as const) {
+          for (const [id, version] of Object.entries(snapJson[key] ?? {})) {
+            const current = (
+              await client.query(`SELECT version FROM ${table} WHERE id = $1 AND deleted_at IS NULL`, [id])
+            ).rows[0];
+            if (!current || current.version !== version) throw Errors.contextStale(task.id);
+          }
+        }
         if (body.repositoryId) {
           const repo = (
             await client.query(`SELECT id FROM repositories WHERE id = $1 AND project_id = $2`, [
@@ -126,6 +142,15 @@ changesetRouter.post(
             ])
           ).rows[0];
           if (!repo) throw Errors.notFound('仓库', body.repositoryId);
+        }
+        // 超范围默认阻断（对抗审核 P1）：changedAreas 超出任务声明的影响范围 → 409 OUT_OF_SCOPE，
+        // 显式 overrideOutOfScope=true 放行（放行时保留原告警行为：timeline warning + out_of_scope 冲突）
+        const undeclaredPreview = await computeUndeclaredAreas(client, task.id, body.changedAreas);
+        if (undeclaredPreview.length && !body.overrideOutOfScope) {
+          throw Errors.conflict('OUT_OF_SCOPE', 'ChangeSet 修改了任务边界外的影响范围，如确需修改请传 overrideOutOfScope=true', {
+            taskId: task.id,
+            undeclaredAreas: undeclaredPreview,
+          });
         }
         // 同任务旧的活跃 ChangeSet 置 superseded（04 §6：失败/打回不回流，新提交替代）
         await client.query(
@@ -164,7 +189,7 @@ changesetRouter.post(
             [cs.id, body.pullRequest.provider ?? null, body.pullRequest.url, body.pullRequest.title ?? null],
           );
         }
-        // 超范围检查（08 §10）：不阻断，写 warning + out_of_scope 冲突 + timeline
+        // 超范围 override 放行：写 warning + out_of_scope 冲突 + timeline（08 §10 原告警行为）
         const undeclaredAreas = await checkOutOfScopeAreas(client, req.auth, task, cs.id, body.changedAreas);
         await client.query(`UPDATE tasks SET status = $2, updated_at = now() WHERE id = $1`, [task.id, target]);
         await writeTimeline(client, req.auth, {
@@ -184,15 +209,34 @@ changesetRouter.post(
           payload: { fromStatus: task.status, toStatus: target, changesetId: cs.id },
         });
         // 按 07 §8 推导展示状态（初始无测试无评审 → code_reviewing）并联动上游
-        const updatedTask = await recomputeDeliveryStatus(client, req.auth, task.id);
+        let updatedTask = await recomputeDeliveryStatus(client, req.auth, task.id);
+        // 打回循环上限（对抗审核 P1）：同一任务 supersede 次数达上限 → 自动 blocked + critical 升级 Issue
+        const supersededCount = (
+          await client.query(
+            `SELECT count(*)::int AS n FROM changesets WHERE task_id = $1 AND status = 'superseded'`,
+            [task.id],
+          )
+        ).rows[0].n;
+        let escalationIssueId: string | null = null;
+        if (supersededCount >= ESCALATION_LIMIT) {
+          const fresh = (await client.query(`SELECT * FROM tasks WHERE id = $1 FOR UPDATE`, [task.id])).rows[0];
+          const escalated = await escalateAndBlockTask(
+            client, req.auth, fresh,
+            `任务 ChangeSet 已被替换 ${supersededCount} 次，疑似打回循环`,
+            { supersededCount, changesetId: cs.id },
+          );
+          escalationIssueId = escalated.issueId;
+          updatedTask = (await client.query(`SELECT * FROM tasks WHERE id = $1`, [task.id])).rows[0];
+        }
         return {
           ...toChangeSet(cs, commits),
           taskStatus: updatedTask.status,
+          escalationIssueId,
           warnings: undeclaredAreas.length
             ? [{ code: 'OUT_OF_SCOPE', message: 'ChangeSet 修改了任务边界外的影响范围', undeclaredAreas }]
             : [],
         };
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -240,6 +284,18 @@ changesetRouter.post(
     const result = await withTransaction(async (client) => {
       let task = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, task.project_id, 'write');
+      // complete 仅限当前 assignee（租约持有者）或项目 maintainer/owner（对抗审核 T6）
+      if (task.assignee_account_id !== req.auth.accountId) {
+        const member = (
+          await client.query(`SELECT role FROM project_members WHERE project_id = $1 AND account_id = $2`, [
+            task.project_id,
+            req.auth.accountId,
+          ])
+        ).rows[0];
+        if (!member || !['maintainer', 'owner'].includes(member.role)) {
+          throw Errors.forbidden('只有任务当前负责人或项目 maintainer/owner 可以完成任务', { taskId: task.id });
+        }
+      }
       // 先按最新证据重算展示状态，再做 complete 裁决（07 §10 / §11）
       task = await recomputeDeliveryStatus(client, req.auth, task.id);
       const missingConditions: string[] = [];
@@ -250,7 +306,25 @@ changesetRouter.post(
         if (cs.review_status !== 'approved') missingConditions.push('code_review_approved');
         const cases = await requiredCaseLatestRuns(client, task.id, cs.id);
         if (!cases.every((c) => c.latest_status === 'passed')) missingConditions.push('required_tests_passed');
+        // 空集不放行（对抗审核 T4）：最新活跃 ChangeSet 上必须至少存在一条 passed TestRun
+        const passedRuns = (
+          await client.query(
+            `SELECT count(*)::int AS n FROM test_runs WHERE changeset_id = $1 AND status = 'passed'`,
+            [cs.id],
+          )
+        ).rows[0].n;
+        if (passedRuns === 0 && !missingConditions.includes('required_tests_passed')) {
+          missingConditions.push('required_tests_passed');
+        }
       }
+      // depends_on/blocks 硬依赖任务必须全部 done（对抗审核 T6）
+      const blockingDeps = await client.query(
+        `SELECT d.target_task_id, t.status FROM task_dependencies d
+         JOIN tasks t ON t.id = d.target_task_id AND t.deleted_at IS NULL
+         WHERE d.source_task_id = $1 AND d.relation_type = ANY($2) AND t.status <> 'done'`,
+        [task.id, ['blocks', 'depends_on']],
+      );
+      if (blockingDeps.rows.length) missingConditions.push('hard_dependencies_done');
       const openIssues = (
         await client.query(
           `SELECT count(*)::int AS n FROM issues i

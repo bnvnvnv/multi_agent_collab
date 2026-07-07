@@ -85,6 +85,39 @@ describe('GET /canvas（自动投影）', () => {
     expect(filteredIds).toContain(featureId);
     expect(filteredIds).toContain(taskId);
   });
+
+  it('首投之后新建的实体在下次读取时增量补投影，旧节点坐标不动（R2 P0-5 回归）', async () => {
+    const before = await request(app).get('/api/v1/canvas').query({ projectId }).set(DEV_AUTH);
+    const beforeNodes = before.body.nodes as CanvasNode[];
+
+    const requirement = await createRequirement(app, projectId, 'canvas-后建需求');
+    const feature = await createFeature(app, projectId, [requirement.id], 'canvas-后建功能点');
+    const task = await createTask(app, projectId, [feature.id], {
+      title: 'canvas-后建任务',
+      impactAreas: [{ areaType: 'api', areaKey: 'POST:/api/canvas/y', changeType: 'create' }],
+    });
+
+    const after = await request(app).get('/api/v1/canvas').query({ projectId }).set(DEV_AUTH);
+    const nodes = after.body.nodes as CanvasNode[];
+    const edges = after.body.edges as Array<{ sourceNodeId: string; targetNodeId: string; relationType: string }>;
+    expect(nodes.length).toBe(beforeNodes.length + 3);
+    const newReqNode = nodes.find((n) => n.entityId === requirement.id);
+    const newFeatureNode = nodes.find((n) => n.entityId === feature.id);
+    const newTaskNode = nodes.find((n) => n.entityId === task.id);
+    expect(newReqNode).toBeTruthy();
+    expect(newFeatureNode).toBeTruthy();
+    expect(newTaskNode).toBeTruthy();
+    expect(
+      edges.some((e) => e.sourceNodeId === newReqNode!.id && e.targetNodeId === newFeatureNode!.id),
+    ).toBe(true);
+    expect(
+      edges.some((e) => e.sourceNodeId === newFeatureNode!.id && e.targetNodeId === newTaskNode!.id),
+    ).toBe(true);
+    // 增量投影不得改动已有节点的坐标
+    const oldTaskBefore = beforeNodes.find((n) => n.entityId === taskId)!;
+    const oldTaskAfter = nodes.find((n) => n.entityId === taskId)!;
+    expect(oldTaskAfter.position).toEqual(oldTaskBefore.position);
+  });
 });
 
 describe('画布视图与布局', () => {

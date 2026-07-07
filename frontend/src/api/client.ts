@@ -8,16 +8,20 @@ import type {
   ApiErrorBody,
   ApiKeyInfo,
   CanvasData,
+  ChangeSet,
   DesignDoc,
   EntityDetail,
   Feature,
   GraphData,
+  Issue,
   ListResponse,
   Project,
   RegisterResponse,
   Requirement,
+  Review,
   StreamTokenResponse,
   Task,
+  TestRun,
   TimelineEvent,
 } from './types';
 
@@ -171,7 +175,7 @@ export function getDesignDoc(id: string): Promise<DesignDoc> {
 
 /* --------------------------- 实体详情（按类型） --------------------------- */
 
-/** entityType -> REST 路径段；仅这四类实体有详情/编辑接口 */
+/** entityType -> REST 路径段（有独立详情接口的实体） */
 const ENTITY_PATH: Record<string, string> = {
   requirement: 'requirements',
   feature: 'features',
@@ -179,11 +183,26 @@ const ENTITY_PATH: Record<string, string> = {
   design_doc: 'design-docs',
   designdoc: 'design-docs',
   task: 'tasks',
+  issue: 'issues',
 };
+
+/** 仅这四类实体支持 Markdown 编辑（issue 有详情但不可编辑内容） */
+const EDITABLE_ENTITY = new Set(['requirement', 'feature', 'design', 'design_doc', 'designdoc', 'task']);
 
 /** 该实体类型是否支持详情拉取与 Markdown 编辑 */
 export function isEditableEntity(entityType: string): boolean {
-  return (entityType ?? '').toLowerCase() in ENTITY_PATH;
+  return EDITABLE_ENTITY.has((entityType ?? '').toLowerCase());
+}
+
+/** 规范化实体类型别名（test_run/testrun 等） */
+export function normalizeEntityType(entityType: string): string {
+  const t = (entityType ?? '').toLowerCase();
+  if (t === 'testrun') return 'test_run';
+  if (t === 'testcase') return 'test_case';
+  if (t === 'change_set') return 'changeset';
+  if (t === 'design_doc' || t === 'designdoc') return 'design';
+  if (t === 'changerequest') return 'change_request';
+  return t;
 }
 
 export function getEntityDetail(entityType: string, entityId: string): Promise<EntityDetail> {
@@ -201,9 +220,100 @@ export function updateEntityMarkdown(
   entityId: string,
   input: { expectedVersion: number; markdown: string; title?: string; summary?: string },
 ): Promise<EntityDetail> {
-  const seg = ENTITY_PATH[(entityType ?? '').toLowerCase()];
+  const seg = isEditableEntity(entityType) ? ENTITY_PATH[(entityType ?? '').toLowerCase()] : undefined;
   if (!seg) return Promise.reject(new ApiError('UNSUPPORTED_ENTITY', `暂不支持编辑 ${entityType}`, {}, 0));
   return request(`/${seg}/${encodeURIComponent(entityId)}`, { method: 'PATCH', body: input });
+}
+
+/* -------------------------- 交付链路读接口（为什么红） -------------------------- */
+
+/** Issue 详情（含 links 关联对象） */
+export function getIssue(id: string): Promise<Issue> {
+  return request(`/issues/${encodeURIComponent(id)}`);
+}
+
+/** 项目 Issue 列表（可按 status/severity 过滤） */
+export function listIssues(params: {
+  projectId: string;
+  status?: string;
+  severity?: string;
+  pageSize?: number;
+}): Promise<ListResponse<Issue>> {
+  return request('/issues', { query: { pageSize: 50, ...params } });
+}
+
+/** 任务的测试执行列表（最新在前） */
+export function listTestRuns(taskId: string, pageSize = 20): Promise<ListResponse<TestRun>> {
+  return request(`/tasks/${encodeURIComponent(taskId)}/test-runs`, { query: { pageSize } });
+}
+
+/** 对象的评审列表（最新在前） */
+export function listReviews(targetType: string, targetId: string, pageSize = 20): Promise<ListResponse<Review>> {
+  return request('/reviews', { query: { targetType, targetId, pageSize } });
+}
+
+/** 任务的变更集列表（最新在前） */
+export function listChangesets(taskId: string, pageSize = 20): Promise<ListResponse<ChangeSet>> {
+  return request(`/tasks/${encodeURIComponent(taskId)}/changesets`, { query: { pageSize } });
+}
+
+/* ---------------------------- 状态流转动作（人工干预） ---------------------------- */
+
+/** 提交评审：requirement / design / task 通用（draft → submitted_for_review） */
+export function submitEntityReview(entityType: string, id: string): Promise<unknown> {
+  const seg = ENTITY_PATH[(entityType ?? '').toLowerCase()];
+  if (!seg) return Promise.reject(new ApiError('UNSUPPORTED_ENTITY', `暂不支持提交评审 ${entityType}`, {}, 0));
+  return request(`/${seg}/${encodeURIComponent(id)}/submit-review`, { method: 'POST', body: {} });
+}
+
+/** 评审通过：requirement / design / task 通用（submitted_for_review → 下一状态） */
+export function approveEntity(entityType: string, id: string): Promise<unknown> {
+  const seg = ENTITY_PATH[(entityType ?? '').toLowerCase()];
+  if (!seg) return Promise.reject(new ApiError('UNSUPPORTED_ENTITY', `暂不支持评审通过 ${entityType}`, {}, 0));
+  return request(`/${seg}/${encodeURIComponent(id)}/approve`, { method: 'POST', body: {} });
+}
+
+/** 打回（changes_requested）：走统一评审接口 POST /reviews */
+export function requestChanges(input: {
+  targetType: string;
+  targetId: string;
+  targetVersion: number;
+  comments: string;
+}): Promise<Review> {
+  return request('/reviews', {
+    method: 'POST',
+    body: { ...input, status: 'changes_requested' },
+  });
+}
+
+/** 冻结设计文档（approved → frozen） */
+export function freezeDesignDoc(id: string): Promise<unknown> {
+  return request(`/design-docs/${encodeURIComponent(id)}/freeze`, { method: 'POST', body: {} });
+}
+
+/** 认领任务（ready → claimed，签发租约） */
+export function claimTask(id: string): Promise<unknown> {
+  return request(`/tasks/${encodeURIComponent(id)}/claim`, { method: 'POST', body: {} });
+}
+
+/** 开始开发（claimed → in_progress，需租约持有者） */
+export function startTask(id: string): Promise<unknown> {
+  return request(`/tasks/${encodeURIComponent(id)}/start`, { method: 'POST', body: {} });
+}
+
+/** 标记任务完成（服务端裁决；失败时 details.missingConditions 列出缺失条件） */
+export function completeTask(id: string): Promise<unknown> {
+  return request(`/tasks/${encodeURIComponent(id)}/complete`, { method: 'POST', body: {} });
+}
+
+/** 标记 Issue 已解决（open/fixing → resolved，需 resolution 说明） */
+export function resolveIssue(id: string, resolution: string): Promise<unknown> {
+  return request(`/issues/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: { resolution } });
+}
+
+/** 验证 Issue（resolved → verified / 重开） */
+export function verifyIssue(id: string, passed: boolean, note?: string): Promise<unknown> {
+  return request(`/issues/${encodeURIComponent(id)}/verify`, { method: 'POST', body: { passed, note } });
 }
 
 /* -------------------------------- 画布 -------------------------------- */

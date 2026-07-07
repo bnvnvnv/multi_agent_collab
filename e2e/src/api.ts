@@ -346,6 +346,11 @@ export class SseStream {
           } catch {
             ev.data = dataLines.join('\n');
           }
+          // 后端以无名事件发送（data 信封自带 eventType，见 events.controller deliver）：
+          // 从 data 派生 event 字段，保持 waitFor(e => e.event === '...') 的用法不变
+          if (!ev.event && ev.data && typeof ev.data === 'object' && typeof ev.data.eventType === 'string') {
+            ev.event = ev.data.eventType;
+          }
           this.events.push(ev);
         }
       }

@@ -1,10 +1,13 @@
 /**
- * 应用外壳：轻量 hash 路由 + 顶部栏（项目选择/导航/账户）+ 页面分发。
+ * 应用外壳：轻量 hash 路由 + 顶部栏（项目选择/全局搜索/导航/账户）+ 页面分发。
  * 鉴权守卫：无 apiKey 一律渲染登录页；登录后启动全局 SSE 事件流。
+ * 新建项目走正式 Modal 表单（替换 window.prompt/alert，P1）；全局 Toast 容器挂载于此。
  */
-import { useEffect } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from './api/client';
+import GlobalSearch from './components/Search/GlobalSearch';
+import ToastContainer from './components/Toast/Toast';
 import { useEventStream } from './hooks/useEventStream';
 import { navigate, useHashRoute } from './hooks/useHashRoute';
 import AgentActivityPage from './pages/AgentActivityPage';
@@ -13,6 +16,7 @@ import CanvasPage from './pages/CanvasPage';
 import LoginPage from './pages/LoginPage';
 import RequirementListPage from './pages/RequirementListPage';
 import { useSessionStore } from './state/session';
+import { toast, useUiStore } from './state/ui';
 
 /** 顶部导航项 */
 const NAV_ITEMS: Array<{ path: string; label: string }> = [
@@ -22,12 +26,95 @@ const NAV_ITEMS: Array<{ path: string; label: string }> = [
   { path: '/keys', label: 'Key 管理' },
 ];
 
-/** 顶部栏：项目下拉（支持快捷创建）+ 导航 + 账户信息 */
+/** 新建项目 Modal（顶部栏与空状态共用，经 ui store 打开） */
+function ProjectCreateModal() {
+  const open = useUiStore((s) => s.projectModalOpen);
+  const setOpen = useUiStore((s) => s.setProjectModalOpen);
+  const setProject = useSessionStore((s) => s.setProject);
+  const queryClient = useQueryClient();
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+
+  // 打开时聚焦名称输入框并清空上次表单
+  useEffect(() => {
+    if (open) {
+      setName('');
+      setDescription('');
+      setErrorMsg(null);
+      window.setTimeout(() => nameRef.current?.focus(), 0);
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const submit = async () => {
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const p = await api.createProject(name.trim(), description.trim() || undefined);
+      await queryClient.invalidateQueries({ queryKey: ['projects'] });
+      setProject(p.id);
+      setOpen(false);
+      toast(`项目「${p.name}」创建成功`, 'success');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '创建项目失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="modal-mask" onClick={() => !busy && setOpen(false)}>
+      <div
+        className="modal card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="新建项目"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.key === 'Escape' && !busy && setOpen(false)}
+      >
+        <h3>新建项目</h3>
+        <label className="form-label" htmlFor="proj-name">项目名称 *</label>
+        <input
+          id="proj-name"
+          ref={nameRef}
+          className="input modal__input"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && submit()}
+          placeholder="例如：电商中台重构"
+        />
+        <label className="form-label" htmlFor="proj-desc">项目描述</label>
+        <textarea
+          id="proj-desc"
+          className="input form-textarea modal__textarea"
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          placeholder="一句话说明这个项目要做什么（可选）"
+        />
+        {errorMsg && <div className="form-error">{errorMsg}</div>}
+        <div className="modal__actions">
+          <button className="btn" disabled={busy} onClick={() => setOpen(false)}>取消</button>
+          <button className="btn btn--primary" disabled={busy || !name.trim()} onClick={submit}>
+            {busy ? '创建中…' : '创建项目'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 顶部栏：项目下拉（快捷打开新建 Modal）+ 全局搜索 + 导航 + 账户信息 */
 function TopBar({ currentPath }: { currentPath: string }) {
   const account = useSessionStore((s) => s.account);
   const projectId = useSessionStore((s) => s.projectId);
   const setProject = useSessionStore((s) => s.setProject);
   const logout = useSessionStore((s) => s.logout);
+  const setProjectModalOpen = useUiStore((s) => s.setProjectModalOpen);
 
   const projects = useQuery({ queryKey: ['projects'], queryFn: api.listProjects });
 
@@ -41,17 +128,9 @@ function TopBar({ currentPath }: { currentPath: string }) {
     }
   }, [projects.data, projectId, setProject]);
 
-  const onSelectProject = async (value: string) => {
+  const onSelectProject = (value: string) => {
     if (value === '__create__') {
-      const name = window.prompt('输入新项目名称：');
-      if (!name || !name.trim()) return;
-      try {
-        const p = await api.createProject(name.trim());
-        await projects.refetch();
-        setProject(p.id);
-      } catch (err) {
-        window.alert(err instanceof Error ? `创建项目失败：${err.message}` : '创建项目失败');
-      }
+      setProjectModalOpen(true);
       return;
     }
     setProject(value);
@@ -72,6 +151,8 @@ function TopBar({ currentPath }: { currentPath: string }) {
         {projects.data && projects.data.items.length === 0 && <option value="">（暂无项目）</option>}
         <option value="__create__">＋ 新建项目…</option>
       </select>
+      {/* 全局搜索（Ctrl+K）：过滤当前项目需求+任务并定位画布节点 */}
+      <GlobalSearch />
       <nav className="topbar__nav">
         {NAV_ITEMS.map((item) => (
           <a
@@ -123,7 +204,14 @@ export default function App() {
     if (apiKey && route.path === '/login') navigate('/');
   }, [apiKey, route.path]);
 
-  if (!apiKey) return <LoginPage />;
+  if (!apiKey) {
+    return (
+      <>
+        <LoginPage />
+        <ToastContainer />
+      </>
+    );
+  }
 
   let page: React.ReactNode;
   switch (route.path) {
@@ -144,6 +232,8 @@ export default function App() {
     <div className="app-shell">
       <TopBar currentPath={route.path} />
       <div className="app-body">{page}</div>
+      <ProjectCreateModal />
+      <ToastContainer />
     </div>
   );
 }

@@ -97,8 +97,7 @@ testEnvRouter.post(
       }),
       req.body,
     );
-    const { result } = await withIdempotency(req, 'test-data:snapshot:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'test-data:snapshot:create', async (client) => {
         const testCase = (
           await client.query(`SELECT * FROM test_cases WHERE id = $1`, [pathParam(req, 'testCaseId')])
         ).rows[0];
@@ -122,7 +121,7 @@ testEnvRouter.post(
           details: { testCaseId: testCase.id, datasets: body.datasets.length },
         });
         return toSnapshot(row);
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -399,8 +398,7 @@ testEnvRouter.post(
     await assertProjectRole(getPool(), req.auth, task.project_id, 'write');
     await recycleExpiredEnvironments(task.project_id); // 惰性回收
 
-    const { result } = await withIdempotency(req, 'test-env:claim', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'test-env:claim', async (client) => {
         // 优先匹配 tags 的可用环境，无则任意可用（FOR UPDATE SKIP LOCKED 保证并发领取互斥）
         let env = body.tags.length
           ? (
@@ -462,7 +460,7 @@ testEnvRouter.post(
           leaseExpiresAt: updated.lease_expires_at,
           snapshotApplied,
         };
-      }),
+      },
     );
     res.json(result);
   }),
@@ -666,8 +664,7 @@ testEnvRouter.post(
   '/test-runs/:testRunId/reproduction-package',
   h(async (req, res) => {
     requireScope(req.auth, 'test_data', 'create');
-    const { result, replayed } = await withIdempotency(req, 'test-data:repro:create', () =>
-      withTransaction(async (client) => {
+    const { result, replayed } = await withIdempotency(req, 'test-data:repro:create', async (client) => {
         const run = (
           await client.query(`SELECT * FROM test_runs WHERE id = $1`, [pathParam(req, 'testRunId')])
         ).rows[0];
@@ -732,7 +729,7 @@ testEnvRouter.post(
           details: { testRunId: run.id, reproductionPackageId: row.id },
         });
         return { pkg: toReproductionPackage(row), created: true };
-      }),
+      },
     );
     res.status(replayed || !result.created ? 200 : 201).json(result.pkg);
   }),

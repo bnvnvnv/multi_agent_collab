@@ -7,6 +7,7 @@ import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
+import { markTasksContextStale } from '../../common/context-stale.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 
 export const designRouter = Router();
@@ -65,8 +66,7 @@ designRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
-    const { result } = await withIdempotency(req, 'design:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'design:create', async (client) => {
         const features = await client.query(
           `SELECT id, version FROM features WHERE project_id = $1 AND deleted_at IS NULL AND id = ANY($2::uuid[])`,
           [body.projectId, body.featureIds],
@@ -106,7 +106,7 @@ designRouter.post(
         // 设计创建 → 功能点 ready_for_design → designing，需求 → designing
         await recomputeUpstreamStatus(client, req.auth, { designDocId: row.id });
         return { ...toDesignDoc(row), featureIds: body.featureIds };
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -213,8 +213,21 @@ designRouter.patch(
         summary: `更新设计文档「${updated.title}」至 v${updated.version}`,
         payload: { version: updated.version },
       });
+      // 直接 PATCH 设计同样传播 context_stale（对抗审核 P1：不只 Change Request 流程触发）
+      const downstream = await client.query(
+        `SELECT task_id FROM task_design_docs WHERE design_doc_id = $1 AND deleted_at IS NULL`,
+        [row.id],
+      );
+      const staleTaskIds = await markTasksContextStale(
+        client, req.auth, row.project_id,
+        downstream.rows.map((r) => r.task_id),
+        {
+          summary: (title) => `设计文档「${updated.title}」更新至 v${updated.version}：任务「${title}」上下文过期`,
+          payload: { designDocId: row.id, designVersion: updated.version },
+        },
+      );
       await recomputeUpstreamStatus(client, req.auth, { designDocId: row.id });
-      return toDesignDoc(updated);
+      return { ...toDesignDoc(updated), staleTaskIds };
     });
     res.json(result);
   }),
@@ -296,6 +309,39 @@ designRouter.post(
         });
       }
       // 功能点 design_reviewing → design_approved
+      await recomputeUpstreamStatus(client, req.auth, { designDocId: row.id });
+      return toDesignDoc(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/** 冻结设计文档（04_STATUS_MACHINES §3：approved → frozen；冻结后修改必须走 Change Request）。 */
+designRouter.post(
+  '/design-docs/:designDocId/freeze',
+  h(async (req, res) => {
+    requireScope(req.auth, 'design', 'freeze');
+    const result = await withTransaction(async (client) => {
+      const row = await loadDesignDoc(client, pathParam(req, 'designDocId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      const target = assertTransition('design_doc', row.status, 'freeze');
+      const updated = (
+        await client.query(
+          `UPDATE design_docs SET status = $2, version = version + 1, updated_by_account_id = $3, updated_at = now()
+           WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId],
+        )
+      ).rows[0];
+      // freeze 生成版本快照（07 §4：冻结版本可追溯）
+      await writeVersionSnapshot(client, updated, req.auth, '冻结设计文档');
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'design.frozen',
+        targetType: 'design_doc',
+        targetId: row.id,
+        summary: `冻结设计文档「${row.title}」v${updated.version}`,
+        payload: { fromStatus: row.status, toStatus: target, version: updated.version },
+      });
       await recomputeUpstreamStatus(client, req.auth, { designDocId: row.id });
       return toDesignDoc(updated);
     });

@@ -64,8 +64,7 @@ testingRouter.post(
       }),
       req.body,
     );
-    const { result } = await withIdempotency(req, 'test-case:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'test-case:create', async (client) => {
         const task = await loadTask(client, pathParam(req, 'taskId'));
         await assertProjectRole(client, req.auth, task.project_id, 'write');
         const row = (
@@ -92,7 +91,7 @@ testingRouter.post(
           payload: { taskId: task.id, isRequired: body.isRequired, priority: body.priority },
         });
         return toTestCase(row);
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -134,8 +133,7 @@ testingRouter.post(
       }),
       req.body,
     );
-    const { result } = await withIdempotency(req, 'test-run:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'test-run:create', async (client) => {
         const task = await loadTask(client, pathParam(req, 'taskId'), true);
         await assertProjectRole(client, req.auth, task.project_id, 'write');
         const testCase = (
@@ -223,7 +221,7 @@ testingRouter.post(
           taskStatus = (updated?.status as string) ?? task.status;
         }
         return { ...toTestRun(run), issueId, taskStatus };
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -269,8 +267,7 @@ testingRouter.post(
       }),
       req.body,
     );
-    const { result } = await withIdempotency(req, 'test-evidence:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'test-evidence:create', async (client) => {
         const run = (
           await client.query(`SELECT * FROM test_runs WHERE id = $1`, [pathParam(req, 'testRunId')])
         ).rows[0];
@@ -296,7 +293,7 @@ testingRouter.post(
           uri: row.uri ?? null, contentText: row.content_text ?? null,
           metadata: row.metadata ?? {}, createdAt: row.created_at,
         };
-      }),
+      },
     );
     res.status(201).json(result);
   }),

@@ -63,6 +63,42 @@ async function writeVersionSnapshot(
   );
 }
 
+
+/**
+ * 生成 Context Snapshot 内容：除任务版本外落全部上游版本
+ * requirementVersions/designVersions/contractVersions（对抗审核 P1：答得出"基于哪版开发"；
+ * 提交 ChangeSet 时校验版本一致性，不一致 → CONTEXT_STALE）。
+ */
+export async function buildContextSnapshotJson(
+  client: pg.PoolClient,
+  task: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const collect = async (sql: string): Promise<Record<string, number>> => {
+    const out: Record<string, number> = {};
+    for (const r of (await client.query(sql, [task.id])).rows) out[r.id] = r.version;
+    return out;
+  };
+  return {
+    taskId: task.id,
+    taskVersion: task.version,
+    requirementVersions: await collect(
+      `SELECT r.id, r.version FROM requirements r
+       JOIN task_requirements tr ON tr.requirement_id = r.id AND tr.deleted_at IS NULL
+       WHERE tr.task_id = $1 AND r.deleted_at IS NULL`,
+    ),
+    designVersions: await collect(
+      `SELECT d.id, d.version FROM design_docs d
+       JOIN task_design_docs td ON td.design_doc_id = d.id AND td.deleted_at IS NULL
+       WHERE td.task_id = $1 AND d.deleted_at IS NULL`,
+    ),
+    contractVersions: await collect(
+      `SELECT c.id, c.version FROM contracts c
+       JOIN task_contract_links tcl ON tcl.contract_id = c.id AND tcl.deleted_at IS NULL
+       WHERE tcl.task_id = $1 AND c.deleted_at IS NULL`,
+    ),
+  };
+}
+
 /** 取任务当前活跃租约（先把过期租约置为 expired）。 */
 async function getActiveLease(client: pg.PoolClient, taskId: string) {
   await client.query(
@@ -76,9 +112,16 @@ async function getActiveLease(client: pg.PoolClient, taskId: string) {
 
 /**
  * 惰性回收过期租约（03_E2E_SCENARIOS 场景 8）：租约到期 → lease 置 expired；
- * 任务处于 claimed/in_progress 时自动回到 ready、清空 assignee，并写 task.lease_expired
- * 时间线事件，使任务可被其他 Agent 重新领取。返回是否发生了回收。
+ * 任务处于"推进必须持有活跃租约"的状态时自动回到 ready、清空 assignee，并写
+ * task.lease_expired 时间线事件，使任务可被其他 Agent 重新领取。返回是否发生了回收。
+ *
+ * 可回收状态含 test_failed/review_failed（R2 P0-2）：这两态的返工路径（resume→submit）
+ * 同样要求活跃租约，原持有者死亡后若不回收即成永久孤儿（claim 只认 ready、release/提交
+ * 都要活跃租约、reopen 只认 done）。活跃 ChangeSet 不在此处 supersede——下次提交会自然
+ * 替代，且避免虚增打回计数误触发升级。
  */
+const LEASE_RECOVERABLE_STATUSES = ['claimed', 'in_progress', 'test_failed', 'review_failed'];
+
 async function sweepExpiredLease(client: pg.PoolClient, auth: AuthContext, taskId: string): Promise<boolean> {
   const expired = (
     await client.query(
@@ -91,7 +134,7 @@ async function sweepExpiredLease(client: pg.PoolClient, auth: AuthContext, taskI
   const task = (
     await client.query(`SELECT * FROM tasks WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [taskId])
   ).rows[0];
-  if (!task || !['claimed', 'in_progress'].includes(task.status)) return true;
+  if (!task || !LEASE_RECOVERABLE_STATUSES.includes(task.status)) return true;
   await client.query(
     `UPDATE tasks SET status = 'ready', previous_status = $2, assignee_account_id = NULL,
        assignee_api_key_id = NULL, assignee_agent_id = NULL, updated_at = now() WHERE id = $1`,
@@ -177,8 +220,7 @@ taskRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
-    const { result } = await withIdempotency(req, 'task:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'task:create', async (client) => {
         // 校验各关联对象都在同一项目且未删除
         const checkIds = async (table: string, ids: string[], label: string) => {
           if (!ids.length) return;
@@ -271,7 +313,7 @@ taskRouter.post(
           impactAreas: body.impactAreas,
           dependencies: body.dependencies,
         };
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -509,8 +551,7 @@ taskRouter.post(
       z.object({ leaseMinutes: z.number().int().min(1).max(1440).default(120), note: z.string().optional() }),
       req.body ?? {},
     );
-    const { result } = await withIdempotency(req, 'task:claim', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'task:claim', async (client) => {
         let row = await loadTask(client, pathParam(req, 'taskId'), true);
         await assertProjectRole(client, req.auth, row.project_id, 'write');
         // 惰性回收：过期租约 → 任务回 ready（场景 8：租约到期后可被重新领取）
@@ -550,7 +591,7 @@ taskRouter.post(
              VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
             [
               row.project_id, row.id,
-              JSON.stringify({ taskId: row.id, taskVersion: row.version, claimedAt: new Date().toISOString() }),
+              JSON.stringify({ ...(await buildContextSnapshotJson(client, row)), claimedAt: new Date().toISOString() }),
               req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
             ],
           )
@@ -572,7 +613,7 @@ taskRouter.post(
         });
         await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
         return { task: toTask(updated), leaseId: lease.id, contextSnapshotId: snapshot.id, expiresAt: lease.expires_at };
-      }),
+      },
     );
     res.json(result);
   }),
@@ -654,6 +695,12 @@ taskRouter.post(
       const row = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       const target = assertTransition('task', row.status, 'reopen');
+      // 重新打开：作废旧证据链，活跃 ChangeSet 置 superseded（对抗审核 P1：避免读路径误导协调者）
+      const superseded = await client.query(
+        `UPDATE changesets SET status = 'superseded', updated_at = now()
+         WHERE task_id = $1 AND status <> 'superseded' RETURNING id`,
+        [row.id],
+      );
       // 重新打开：清空 assignee 与 previous_status，必须重新 claim（07 §9.1）
       const updated = (
         await client.query(
@@ -668,7 +715,7 @@ taskRouter.post(
         targetType: 'task',
         targetId: row.id,
         summary: `重新打开任务「${row.title}」`,
-        payload: { fromStatus: row.status, toStatus: target, reason },
+        payload: { fromStatus: row.status, toStatus: target, reason, supersededChangesetIds: superseded.rows.map((r) => r.id) },
       });
       await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
       return toTask(updated);
@@ -733,7 +780,7 @@ taskRouter.post(
            VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
           [
             row.project_id, row.id,
-            JSON.stringify({ taskId: row.id, taskVersion: row.version, refreshedAt: new Date().toISOString() }),
+            JSON.stringify({ ...(await buildContextSnapshotJson(client, row)), refreshedAt: new Date().toISOString() }),
             req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
           ],
         )
@@ -805,8 +852,7 @@ taskRouter.post(
       }),
       req.body,
     );
-    const { result } = await withIdempotency(req, 'task:add-dependency', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'task:add-dependency', async (client) => {
         const row = await loadTask(client, pathParam(req, 'taskId'), true);
         await assertProjectRole(client, req.auth, row.project_id, 'write');
         if (body.dependsOnTaskId === row.id) throw Errors.validation('任务不能依赖自身');
@@ -841,7 +887,7 @@ taskRouter.post(
           dependencyType: inserted.relation_type,
           description: inserted.description,
         };
-      }),
+      },
     );
     res.status(201).json(result);
   }),

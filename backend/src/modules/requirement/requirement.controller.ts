@@ -7,6 +7,7 @@ import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
+import { markTasksContextStale } from '../../common/context-stale.js';
 
 export const requirementRouter = Router();
 
@@ -87,8 +88,7 @@ requirementRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
-    const { result } = await withIdempotency(req, 'requirement:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'requirement:create', async (client) => {
         await assertRepositoriesInProject(client, body.projectId, body.repositoryIds);
         const row = (
           await client.query(
@@ -117,7 +117,7 @@ requirementRouter.post(
           summary: `创建需求「${row.title}」`,
         });
         return { ...toRequirement(row), repositoryIds: body.repositoryIds };
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -228,7 +228,24 @@ requirementRouter.patch(
         summary: `更新需求「${updated.title}」至 v${updated.version}`,
         payload: { version: updated.version },
       });
-      return { ...toRequirement(updated), repositoryIds: await getRepositoryIds(client, row.id) };
+      // 直接 PATCH 需求同样传播 context_stale（对抗审核 P1：不只 Change Request 流程触发）
+      const downstream = await client.query(
+        `SELECT task_id FROM task_requirements WHERE requirement_id = $1 AND deleted_at IS NULL
+         UNION
+         SELECT ft.task_id FROM feature_tasks ft
+         JOIN requirement_features rf ON rf.feature_id = ft.feature_id AND rf.deleted_at IS NULL
+         WHERE rf.requirement_id = $1 AND ft.deleted_at IS NULL`,
+        [row.id],
+      );
+      const staleTaskIds = await markTasksContextStale(
+        client, req.auth, row.project_id,
+        downstream.rows.map((r) => r.task_id),
+        {
+          summary: (title) => `需求「${updated.title}」更新至 v${updated.version}：任务「${title}」上下文过期`,
+          payload: { requirementId: row.id, requirementVersion: updated.version },
+        },
+      );
+      return { ...toRequirement(updated), repositoryIds: await getRepositoryIds(client, row.id), staleTaskIds };
     });
     res.json(result);
   }),
@@ -341,6 +358,36 @@ requirementRouter.post(
           payload: { fromStatus: 'draft', toStatus: 'ready_for_design', reason: 'requirement_approved' },
         });
       }
+      return toRequirement(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/** 归档需求（04_STATUS_MACHINES §1：draft/done → archived；对抗审核 P1 补端点）。 */
+requirementRouter.post(
+  '/requirements/:requirementId/archive',
+  h(async (req, res) => {
+    requireScope(req.auth, 'requirement', 'update');
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+    const result = await withTransaction(async (client) => {
+      const row = await loadRequirement(client, pathParam(req, 'requirementId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      const target = assertTransition('requirement', row.status, 'archive');
+      const updated = (
+        await client.query(
+          `UPDATE requirements SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'requirement.archived',
+        targetType: 'requirement',
+        targetId: row.id,
+        summary: `归档需求「${row.title}」`,
+        payload: { fromStatus: row.status, toStatus: target, reason },
+      });
       return toRequirement(updated);
     });
     res.json(result);

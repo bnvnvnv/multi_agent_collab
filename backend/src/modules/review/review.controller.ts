@@ -95,8 +95,7 @@ reviewRouter.post(
       }),
       req.body,
     );
-    const { result } = await withIdempotency(req, 'review:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'review:create', async (client) => {
         const target = await loadTarget(client, body.targetType, body.targetId, true);
         await assertProjectRole(client, req.auth, target.project_id, 'write');
         // 评审必须绑定目标当前版本
@@ -196,7 +195,7 @@ reviewRouter.post(
           });
         }
         return toReview(review);
-      }),
+      },
     );
     res.status(201).json(result);
   }),

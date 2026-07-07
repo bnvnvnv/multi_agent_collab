@@ -11,6 +11,8 @@ import { h, parseBody } from '../../common/http.js';
  * - POST /events/stream-token：签发一次性短时（60s）stream token（浏览器 EventSource 无法带鉴权头）；
  * - GET  /events/stream：SSE 端点，token 或 Authorization 头鉴权；
  * - 模块内单例 interval 轮询 event_outbox（1s），推送后置 published，按 projectId 过滤广播；
+ * - 事件一律以"无名事件 + data 信封（含 eventType）"发送：浏览器 EventSource 的 onmessage
+ *   只接收无名事件，命名事件需逐类型 addEventListener，极易漏订阅（R2 P0-3）；
  * - Last-Event-ID 头/参数从指定 outbox id 之后补发；心跳注释行每 15s；
  * - 连接/断开写 agent.online / agent.offline 到 outbox（05 号事件清单），不写 timeline。
  */
@@ -121,7 +123,10 @@ function deliver(conn: SseConnection, row: OutboxRow): void {
   if (conn.projectId && eventProject && conn.projectId !== eventProject) return;
   if (conn.delivered.has(row.id)) return;
   conn.delivered.add(row.id);
-  conn.res.write(`id: ${row.id}\nevent: ${row.event_type}\ndata: ${JSON.stringify(row.payload ?? {})}\n\n`);
+  // 无名事件（不写 event: 字段）：EventSource 只把无名事件派发给 onmessage，
+  // 命名事件必须 addEventListener(type) 才收得到——此前前端因此整层收不到事件（R2 P0-3）。
+  // 事件类型统一放在 data 信封的 eventType 字段，消费方按内容分发。
+  conn.res.write(`id: ${row.id}\ndata: ${JSON.stringify({ eventType: row.event_type, ...(row.payload ?? {}) })}\n\n`);
 }
 
 /** 轮询器：pending 事件推给所有活跃连接后置 published（05 §4 Outbox Pattern 的最小实现）。 */
@@ -225,8 +230,8 @@ publicEventsRouter.get(
         ).rows as OutboxRow[];
         for (const row of missed) deliver(conn, row);
       } else {
-        // 超出补发窗口：通知客户端全量重拉（08 §10.2 resync 指令）
-        res.write(`event: resync\ndata: {"reason":"last_event_id_out_of_window"}\n\n`);
+        // 超出补发窗口：通知客户端全量重拉（08 §10.2 resync 指令；同样走无名事件信封）
+        res.write(`data: {"eventType":"resync","reason":"last_event_id_out_of_window"}\n\n`);
       }
     }
 

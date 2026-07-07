@@ -7,6 +7,7 @@ import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition, allowedCommands, type StateObjectType } from '../../common/state-machine.js';
+import { markTasksContextStale } from '../../common/context-stale.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 
 export const changeRequestRouter = Router();
@@ -21,12 +22,6 @@ const TARGET_TABLES: Record<string, string> = {
   contract: 'contracts',
   task: 'tasks',
 };
-
-/** 接受变更后需要标记 context_stale 的任务状态（开发进行中，07 §12）。 */
-const STALE_ELIGIBLE_TASK_STATUSES = [
-  'claimed', 'in_progress', 'changeset_submitted', 'ci_running',
-  'code_reviewing', 'testing', 'test_failed', 'review_failed',
-];
 
 async function loadChangeRequest(db: pg.Pool | pg.PoolClient, id: string, forUpdate = false) {
   const row = (
@@ -130,8 +125,7 @@ changeRequestRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
-    const { result } = await withIdempotency(req, 'change-request:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'change-request:create', async (client) => {
         for (const t of body.targets) {
           const exists = (
             await client.query(
@@ -168,7 +162,7 @@ changeRequestRouter.post(
           payload: { targets: body.targets },
         });
         return toChangeRequest(row, body.targets.map((t) => ({ target_type: t.targetType, target_id: t.targetId, relation_type: 'affects' })));
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -313,30 +307,11 @@ changeRequestRouter.post(
           payload: { fromStatus: obj.status, toStatus: next, changeRequestId: row.id },
         });
       }
-      // 受影响的开发中任务 → context_stale（存 previous_status），上下文快照标记 stale
-      const staleTasks: string[] = [];
-      for (const taskId of affected.taskIds) {
-        const task = (
-          await client.query(`SELECT * FROM tasks WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [taskId])
-        ).rows[0];
-        if (!task || !STALE_ELIGIBLE_TASK_STATUSES.includes(task.status)) continue;
-        const next = assertTransition('task', task.status, 'mark_context_stale');
-        await client.query(
-          `UPDATE tasks SET status = $2, previous_status = $3, updated_at = now() WHERE id = $1`,
-          [task.id, next, task.status],
-        );
-        await client.query(`UPDATE context_snapshots SET is_stale = true WHERE task_id = $1`, [task.id]);
-        await writeTimeline(client, req.auth, {
-          projectId: row.project_id,
-          eventType: 'task.context_stale',
-          targetType: 'task',
-          targetId: task.id,
-          summary: `变更请求接受：任务「${task.title}」上下文过期`,
-          payload: { fromStatus: task.status, toStatus: next, changeRequestId: row.id },
-        });
-        await recomputeUpstreamStatus(client, req.auth, { taskId: task.id });
-        staleTasks.push(task.id);
-      }
+      // 受影响的开发中任务 → context_stale（共享传播逻辑，PATCH 需求/设计同样复用）
+      const staleTasks = await markTasksContextStale(client, req.auth, row.project_id, affected.taskIds, {
+        summary: (title) => `变更请求接受：任务「${title}」上下文过期`,
+        payload: { changeRequestId: row.id },
+      });
       return { ...toChangeRequest(updated), staleTaskIds: staleTasks };
     });
     res.json(result);

@@ -81,11 +81,12 @@ describe('GET /events/stream', () => {
       await createRequirement(app, projectId, 'sse-需求A');
       const buffer = await readSseUntil(
         resp,
-        (b) => b.includes('event: requirement.created') && b.includes('sse-需求A'),
+        (b) => b.includes('"eventType":"requirement.created"') && b.includes('sse-需求A'),
       );
-      // 事件帧格式：id / event / data
-      const frame = /id: ([0-9a-f-]{36})\nevent: requirement\.created\ndata: (\{.*\})\n/.exec(buffer);
+      // 事件帧格式：id / data（无名事件：eventType 在 data 信封内，onmessage 才收得到）
+      const frame = /id: ([0-9a-f-]{36})\ndata: (\{[^\n]*"eventType":"requirement\.created"[^\n]*\})\n/.exec(buffer);
       expect(frame).toBeTruthy();
+      expect(buffer).not.toContain('\nevent: '); // 不得再出现命名事件字段
       const payload = JSON.parse(frame![2]);
       expect(payload.projectId).toBe(projectId);
       expect(payload.eventType).toBe('requirement.created');
@@ -122,9 +123,9 @@ describe('GET /events/stream', () => {
       await createRequirement(app, projectId, 'sse-需求B');
       const buffer = await readSseUntil(
         resp1,
-        (b) => b.includes('event: requirement.created') && b.includes('sse-需求B'),
+        (b) => b.includes('"eventType":"requirement.created"') && b.includes('sse-需求B'),
       );
-      const match = /id: ([0-9a-f-]{36})\nevent: requirement\.created\ndata: [^\n]*sse-需求B/.exec(buffer);
+      const match = /id: ([0-9a-f-]{36})\ndata: [^\n]*sse-需求B/.exec(buffer);
       expect(match).toBeTruthy();
       lastEventId = match![1];
     } finally {
@@ -144,7 +145,7 @@ describe('GET /events/stream', () => {
       });
       const buffer2 = await readSseUntil(
         resp2,
-        (b) => b.includes('event: requirement.created') && b.includes('sse-需求C-断线期间'),
+        (b) => b.includes('"eventType":"requirement.created"') && b.includes('sse-需求C-断线期间'),
       );
       // 补发不应重复包含锚点事件本身
       expect(buffer2).not.toContain(`id: ${lastEventId}\n`);

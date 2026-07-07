@@ -59,8 +59,7 @@ contractRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
-    const { result } = await withIdempotency(req, 'contract:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'contract:create', async (client) => {
         if (body.designDocId) {
           const design = (
             await client.query(
@@ -91,7 +90,7 @@ contractRouter.post(
           summary: `创建${body.contractType}契约「${row.name}」`,
         });
         return toContract(row);
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -160,6 +159,143 @@ contractRouter.post(
         targetId: row.id,
         summary: `冻结契约「${row.name}」v${updated.version}`,
         payload: { fromStatus: row.status, toStatus: target, version: updated.version },
+      });
+      return toContract(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/** 契约内容可直接编辑的状态；frozen 必须走 Change Request（07 §4）。 */
+const EDITABLE_STATUSES = ['draft', 'changes_requested', 'change_pending'];
+
+/**
+ * 修改契约（对抗审核 P0 C2：change_pending/changes_requested 此前无修改端点，
+ * CR implement 后契约无法落地修改）。乐观锁 + contract_versions 版本表快照。
+ */
+contractRouter.patch(
+  '/contracts/:contractId',
+  h(async (req, res) => {
+    requireScope(req.auth, 'contract', 'update');
+    const body = parseBody(
+      z
+        .object({
+          expectedVersion: z.number().int().positive().optional(),
+          version: z.number().int().positive().optional(),
+          name: z.string().min(1).max(300).optional(),
+          markdown: z.string().optional(),
+          schemaJson: z.record(z.unknown()).optional(),
+          changeSummary: z.string().optional(),
+        })
+        .refine((b) => b.expectedVersion !== undefined || b.version !== undefined, {
+          message: '缺少乐观锁版本号 expectedVersion',
+        }),
+      req.body,
+    );
+    const result = await withTransaction(async (client) => {
+      const row = await loadContract(client, pathParam(req, 'contractId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      if (!EDITABLE_STATUSES.includes(row.status)) {
+        throw Errors.invalidState(
+          `契约当前状态为 ${row.status}，不允许直接编辑（frozen 需走 Change Request）`,
+          { currentStatus: row.status },
+        );
+      }
+      const expected = body.expectedVersion ?? body.version!;
+      if (expected !== row.version) throw Errors.versionConflict(expected, row.version);
+      // 评审打回后修改 → 回到 draft（04_STATUS_MACHINES §4）；change_pending 修改后停留原状态等待 submit-review
+      const nextStatus =
+        row.status === 'changes_requested' ? assertTransition('contract', row.status, 'revise') : row.status;
+      const updated = (
+        await client.query(
+          `UPDATE contracts SET name = $2, markdown = $3, schema_json = $4, status = $5,
+             version = version + 1, updated_by_account_id = $6, updated_at = now()
+           WHERE id = $1 RETURNING *`,
+          [
+            row.id,
+            body.name ?? row.name,
+            body.markdown ?? row.markdown,
+            JSON.stringify(body.schemaJson ?? row.schema_json ?? {}),
+            nextStatus,
+            req.auth.accountId,
+          ],
+        )
+      ).rows[0];
+      await writeVersionSnapshot(client, updated, req.auth, body.changeSummary ?? '更新契约');
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'contract.updated',
+        targetType: 'contract',
+        targetId: row.id,
+        summary: `更新契约「${updated.name}」至 v${updated.version}`,
+        payload: { version: updated.version, fromStatus: row.status, toStatus: nextStatus },
+      });
+      return toContract(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/**
+ * 契约提交评审（04_STATUS_MACHINES §4：draft/changes_requested/change_pending → reviewing；
+ * 对抗审核 P0 C1：此前 reviewing 不可达，CR 回环断链）。
+ */
+contractRouter.post(
+  '/contracts/:contractId/submit-review',
+  h(async (req, res) => {
+    requireScope(req.auth, 'contract', 'submit');
+    const result = await withTransaction(async (client) => {
+      const row = await loadContract(client, pathParam(req, 'contractId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      const target = assertTransition('contract', row.status, 'submit_review');
+      // updated_by_account_id 记录提交人，approve 时用于自评审校验
+      const updated = (
+        await client.query(
+          `UPDATE contracts SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'contract.submitted_for_review',
+        targetType: 'contract',
+        targetId: row.id,
+        summary: `契约「${row.title ?? row.name}」提交评审`,
+        payload: { fromStatus: row.status, toStatus: target },
+      });
+      return toContract(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/** 契约评审通过（reviewing → approved，禁止自审）；通过后方可 freeze。 */
+contractRouter.post(
+  '/contracts/:contractId/approve',
+  h(async (req, res) => {
+    requireScope(req.auth, 'contract', 'approve');
+    const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
+    const result = await withTransaction(async (client) => {
+      const row = await loadContract(client, pathParam(req, 'contractId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      // 评审人不能是提交人（SELF_REVIEW_FORBIDDEN）
+      if (row.updated_by_account_id && row.updated_by_account_id === req.auth.accountId) {
+        throw Errors.selfReviewForbidden();
+      }
+      const target = assertTransition('contract', row.status, 'approve');
+      const updated = (
+        await client.query(
+          `UPDATE contracts SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'contract.approved',
+        targetType: 'contract',
+        targetId: row.id,
+        summary: `契约「${row.name}」评审通过`,
+        payload: { fromStatus: row.status, toStatus: target, note },
       });
       return toContract(updated);
     });

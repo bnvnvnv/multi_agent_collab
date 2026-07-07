@@ -1,24 +1,31 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
 import type pg from 'pg';
-import { getPool } from '../database/db.js';
+import { getPool, withTransaction } from '../database/db.js';
 import { Errors } from './errors.js';
 
 /**
  * 创建类操作幂等（API 设计 §幂等）：同一账户 + Idempotency-Key + scope 首次执行后
- * 快照响应，重放直接返回快照；同 key 不同请求体返回 409。
+ * 快照响应，重放直接返回快照；同 key 不同请求（含 method + URL path，防跨资源串台）返回 409。
+ *
+ * execute 在 withIdempotency 自己开启的写事务内执行（收到事务 client），
+ * 幂等记录插入与业务写入同事务提交：业务失败回滚时不会留下幂等快照（对抗审核 I2）。
  */
 export async function withIdempotency<T>(
   req: Request,
   scope: string,
-  execute: () => Promise<T>,
+  execute: (client: pg.PoolClient) => Promise<T>,
 ): Promise<{ result: T; replayed: boolean }> {
   const key = req.headers['idempotency-key'];
   if (typeof key !== 'string' || !key.trim()) {
-    return { result: await execute(), replayed: false };
+    return { result: await withTransaction(execute), replayed: false };
   }
   const pool = getPool();
-  const requestHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+  // request_hash 纳入 method + URL path（对抗审核 I1：同 key 同 body 不同 taskId 不得串台）
+  const requestHash = crypto
+    .createHash('sha256')
+    .update(`${req.method} ${req.baseUrl}${req.path}\n${JSON.stringify(req.body ?? {})}`)
+    .digest('hex');
   const existing = (
     await pool.query(
       `SELECT request_hash, response_snapshot FROM idempotency_records
@@ -32,13 +39,16 @@ export async function withIdempotency<T>(
     }
     return { result: existing.response_snapshot as T, replayed: true };
   }
-  const result = await execute();
-  await pool.query(
-    `INSERT INTO idempotency_records (account_id, idempotency_key, scope, request_hash, response_snapshot, expires_at)
-     VALUES ($1,$2,$3,$4,$5, now() + interval '24 hours')
-     ON CONFLICT (account_id, idempotency_key, scope) DO NOTHING`,
-    [req.auth.accountId, key, scope, requestHash, JSON.stringify(result)],
-  );
+  const result = await withTransaction(async (client) => {
+    const value = await execute(client);
+    await client.query(
+      `INSERT INTO idempotency_records (account_id, idempotency_key, scope, request_hash, response_snapshot, expires_at)
+       VALUES ($1,$2,$3,$4,$5, now() + interval '24 hours')
+       ON CONFLICT (account_id, idempotency_key, scope) DO NOTHING`,
+      [req.auth.accountId, key, scope, requestHash, JSON.stringify(value)],
+    );
+    return value;
+  });
   return { result, replayed: false };
 }
 

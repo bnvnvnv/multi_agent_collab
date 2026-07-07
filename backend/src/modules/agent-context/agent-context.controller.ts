@@ -4,6 +4,7 @@ import { assertProjectRole, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { getActiveChangeset, requiredCaseLatestRuns } from '../changeset/delivery-status.js';
+import { buildContextSnapshotJson } from '../task/task.controller.js';
 
 export const agentContextRouter = Router();
 
@@ -540,20 +541,13 @@ agentContextRouter.get(
     // ---- Context Snapshot（06 §5）：GET 时保存/更新 ----
     // 非领取人读取他人已领取的任务时不落新快照（避免使租约持有者的最新快照失效），
     // 返回现存最新快照 id 供只读参考。
-    const snapshotJson = {
-      taskVersion: task.version,
-      requirementVersions: requirements.map((r) => ({ id: r.id, version: r.version })),
-      featureVersions: features.map((f) => ({ id: f.id, version: f.version })),
-      designVersions: designDocs.map((d) => ({ id: d.id, version: d.version })),
-      contractVersions: [...contractMap.values()].map(({ row, linkedVersion }) => ({
-        id: row.id, version: linkedVersion ?? row.version,
-      })),
-      generatedAt: new Date().toISOString(),
-    };
+    // 快照内容必须与 claim/refresh 同源（buildContextSnapshotJson，对象映射格式）：
+    // changeset 提交校验按 {id: version} 映射读取，两种 schema 并存曾导致提交 500（R2 P0-1）。
     let contextSnapshotId: string | null = null;
     const canWriteSnapshot = !task.assignee_account_id || isAssignee(task, req.auth);
     if (canWriteSnapshot) {
       contextSnapshotId = await withTransaction(async (client) => {
+        const snapshotJson = await buildContextSnapshotJson(client, task);
         const latest = (
           await client.query(
             `SELECT * FROM context_snapshots WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,

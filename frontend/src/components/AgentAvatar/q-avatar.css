@@ -93,7 +93,8 @@
   55% { transform: translateY(-5px); }
 }
 .qa-celebrate .qa-figure { animation: qa-jump 0.55s cubic-bezier(0.3, 0.7, 0.4, 1.15) 3; }
-/* 双臂高举欢呼 */
+/* 双臂高举欢呼：弹性过渡（避免从垂下瞬移到高举） */
+.qa-arm-l, .qa-arm-r { transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1); }
 .qa-celebrate .qa-arm-l { transform: rotate(-55deg); }
 .qa-celebrate .qa-arm-r { transform: rotate(55deg); }
 
@@ -115,11 +116,12 @@
   pointer-events: none;
   animation: qa-confetti-up 1s ease-out 2;
 }
+/* 彩带色取全局状态色板变量（global.css :root），避免再出现双色板 */
 .qa-celebrate::before {
-  box-shadow: -14px -4px 0 #F0564A, -6px -10px 0 #F5B940, 4px -6px 0 #4CAF7D, 12px -2px 0 #8B6FC9;
+  box-shadow: -14px -4px 0 var(--c-red), -6px -10px 0 var(--c-yellow), 4px -6px 0 var(--c-green), 12px -2px 0 var(--c-purple);
 }
 .qa-celebrate::after {
-  box-shadow: -10px 2px 0 #F08A3C, -2px -4px 0 #5B8DEF, 8px -8px 0 #F5B940, 14px 4px 0 #F0564A;
+  box-shadow: -10px 2px 0 var(--c-orange), -2px -4px 0 var(--primary), 8px -8px 0 var(--c-yellow), 14px 4px 0 var(--c-red);
   animation-delay: 0.15s;
 }
 

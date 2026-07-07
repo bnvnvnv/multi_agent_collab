@@ -16,8 +16,7 @@ projectRouter.post(
       z.object({ name: z.string().min(1).max(200), description: z.string().optional() }),
       req.body,
     );
-    const { result } = await withIdempotency(req, 'project:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'project:create', async (client) => {
         const project = (
           await client.query(
             `INSERT INTO projects (name, description, created_by_account_id)
@@ -40,7 +39,7 @@ projectRouter.post(
           summary: `创建项目 ${project.name}`,
         });
         return toProject(project);
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -160,8 +159,7 @@ projectRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
-    const { result } = await withIdempotency(req, 'repository:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'repository:create', async (client) => {
         const row = (
           await client.query(
             `INSERT INTO repositories (project_id, name, git_url, default_branch, description)
@@ -177,7 +175,7 @@ projectRouter.post(
           summary: `关联代码仓库 ${row.name}`,
         });
         return toRepository(row);
-      }),
+      },
     );
     res.status(201).json(result);
   }),

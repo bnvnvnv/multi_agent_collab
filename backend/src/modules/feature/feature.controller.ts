@@ -6,6 +6,8 @@ import { requireScope, assertProjectRole, type AuthContext } from '../../common/
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
+import { assertTransition } from '../../common/state-machine.js';
+import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 
 export const featureRouter = Router();
 
@@ -66,8 +68,7 @@ featureRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
-    const { result } = await withIdempotency(req, 'feature:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'feature:create', async (client) => {
         const requirements = await client.query(
           `SELECT id, status FROM requirements WHERE project_id = $1 AND deleted_at IS NULL AND id = ANY($2::uuid[])`,
           [body.projectId, body.requirementIds],
@@ -106,7 +107,7 @@ featureRouter.post(
           summary: `创建功能点「${row.title}」`,
         });
         return { ...toFeature(row), requirementIds: body.requirementIds };
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -213,6 +214,38 @@ featureRouter.patch(
         summary: `更新功能点「${updated.title}」至 v${updated.version}`,
         payload: { version: updated.version },
       });
+      return toFeature(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/** 废弃功能点（04_STATUS_MACHINES §2：deprecate 可从活跃/done/problem/blocked 触发；对抗审核 P1 补端点）。 */
+featureRouter.post(
+  '/features/:featureId/deprecate',
+  h(async (req, res) => {
+    requireScope(req.auth, 'feature', 'update');
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+    const result = await withTransaction(async (client) => {
+      const row = await loadFeature(client, pathParam(req, 'featureId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      const target = assertTransition('feature', row.status, 'deprecate');
+      const updated = (
+        await client.query(
+          `UPDATE features SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'feature.deprecated',
+        targetType: 'feature',
+        targetId: row.id,
+        summary: `废弃功能点「${row.title}」`,
+        payload: { fromStatus: row.status, toStatus: target, reason },
+      });
+      // 上游需求状态重算（功能点废弃后需求可能回到 ready_for_design 等）
+      await recomputeUpstreamStatus(client, req.auth, { featureId: row.id });
       return toFeature(updated);
     });
     res.json(result);

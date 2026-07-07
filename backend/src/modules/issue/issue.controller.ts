@@ -7,6 +7,7 @@ import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
+import { ESCALATION_LIMIT, escalateAndBlockTask } from './escalation.js';
 
 export const issueRouter = Router();
 
@@ -19,7 +20,8 @@ export interface AutoIssueInput {
   projectId: string;
   title: string;
   description?: string | null;
-  sourceType: 'test_run' | 'review' | 'conflict' | 'manual';
+  // escalation：打回循环超限自动升级（对抗审核 P1），仅服务端内部使用
+  sourceType: 'test_run' | 'review' | 'conflict' | 'manual' | 'escalation';
   sourceId?: string | null;
   severity: string;
   ownerAccountId?: string | null;
@@ -109,8 +111,7 @@ issueRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
-    const { result } = await withIdempotency(req, 'issue:create', () =>
-      withTransaction(async (client) => {
+    const { result } = await withIdempotency(req, 'issue:create', async (client) => {
         const row = await insertIssue(client, req.auth, {
           projectId: body.projectId,
           title: body.title,
@@ -121,7 +122,7 @@ issueRouter.post(
           links: body.links,
         });
         return toIssue(row);
-      }),
+      },
     );
     res.status(201).json(result);
   }),
@@ -251,23 +252,42 @@ issueRouter.post(
         });
         return toIssue(updated);
       }
-      // 验证不通过：置回 open，重新走修复链路（07 §11）
+      // 验证不通过：置回 open，重新走修复链路（07 §11）；累计失败次数用于打回循环升级
       const target = assertTransition('issue', row.status, 'verify_fail');
+      const verifyFailCount = (Number(meta.verifyFailCount) || 0) + 1;
       const updated = (
-        await client.query(`UPDATE issues SET status = $2, updated_at = now() WHERE id = $1 RETURNING *`, [
-          row.id,
-          target,
-        ])
+        await client.query(
+          `UPDATE issues SET status = $2, metadata = $3, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, JSON.stringify({ ...meta, verifyFailCount })],
+        )
       ).rows[0];
       await writeTimeline(client, req.auth, {
         projectId: row.project_id,
         eventType: 'issue.verified',
         targetType: 'issue',
         targetId: row.id,
-        summary: `Issue「${row.title}」验证不通过，置回 open`,
-        payload: { passed: false, note: body.note, fromStatus: row.status, toStatus: target },
+        summary: `Issue「${row.title}」验证不通过，置回 open（第 ${verifyFailCount} 次）`,
+        payload: { passed: false, note: body.note, fromStatus: row.status, toStatus: target, verifyFailCount },
       });
-      return toIssue(updated);
+      // 同一 Issue verify 失败 ≥ 上限 → 关联任务自动 blocked + critical 升级 Issue（对抗审核 P1）
+      let escalationIssueId: string | null = null;
+      if (verifyFailCount >= ESCALATION_LIMIT && row.source_type !== 'escalation') {
+        const linkedTasks = await client.query(
+          `SELECT t.* FROM tasks t
+           JOIN issue_links l ON l.target_type = 'task' AND l.target_id = t.id AND l.issue_id = $1
+           WHERE l.deleted_at IS NULL AND t.deleted_at IS NULL FOR UPDATE`,
+          [row.id],
+        );
+        for (const task of linkedTasks.rows) {
+          const escalated = await escalateAndBlockTask(
+            client, req.auth, task,
+            `Issue「${row.title}」验证失败已达 ${verifyFailCount} 次`,
+            { issueId: row.id, verifyFailCount },
+          );
+          escalationIssueId = escalated.issueId;
+        }
+      }
+      return { ...toIssue(updated), escalationIssueId };
     });
     res.json(result);
   }),

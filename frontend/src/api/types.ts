@@ -128,19 +128,20 @@ export interface CanvasNodeDto {
   entityId: string;
   label: string;
   status: string;
-  /** 后端计算的子节点状态上卷档位：danger / conflict / in_progress / draft / done */
+  /** 后端计算的子节点状态上卷类别：red / orange / yellow / gray / green（graph/status-color.ts） */
   aggregatedStatus?: string;
   position: { x: number; y: number };
   collapsed?: boolean;
   badges?: Record<string, unknown>;
 }
 
-/** 画布边 */
+/** 画布边（字段与后端 canvas.controller 返回形状一致，R2 P0-4：曾因两端字段名不一致导致零连线） */
 export interface CanvasEdgeDto {
   id: string;
-  source: string;
-  target: string;
-  edgeType?: string;
+  sourceNodeId: string;
+  targetNodeId: string;
+  relationType?: string;
+  label?: string | null;
 }
 
 /** 画布数据 */
@@ -183,4 +184,78 @@ export interface RealtimeEvent {
 export interface GraphData {
   nodes: Array<Record<string, unknown>>;
   edges: Array<Record<string, unknown>>;
+}
+
+/* --------------------- 交付链路对象（测试/评审/问题/变更集） --------------------- */
+
+/** 测试执行（GET /tasks/{taskId}/test-runs items） */
+export interface TestRun {
+  id: string;
+  projectId: string;
+  testCaseId: string;
+  taskId: string;
+  changesetId?: string | null;
+  status: string;
+  actualResult?: string | null;
+  failureReason?: string | null;
+  reproduceCommand?: string | null;
+  environment?: string | null;
+  logs?: string | null;
+  executedAt?: string;
+}
+
+/** 评审（GET /reviews?targetType&targetId items） */
+export interface Review {
+  id: string;
+  projectId: string;
+  targetType: string;
+  targetId: string;
+  targetVersion?: number | null;
+  status: string;
+  comments?: string | null;
+  commentsJson?: Record<string, unknown>;
+  createdAt?: string;
+}
+
+/** Issue 关联对象 */
+export interface IssueLink {
+  targetType: string;
+  targetId: string;
+  relationType?: string | null;
+}
+
+/** 问题（GET /issues/{id}，详情含 links） */
+export interface Issue {
+  id: string;
+  projectId: string;
+  title: string;
+  description?: string | null;
+  sourceType?: string;
+  sourceId?: string | null;
+  severity: string;
+  status: string;
+  ownerAccountId?: string | null;
+  ownerAgentId?: string | null;
+  metadata?: Record<string, unknown>;
+  createdAt?: string;
+  updatedAt?: string;
+  closedAt?: string | null;
+  links?: IssueLink[];
+}
+
+/** 变更集（GET /tasks/{taskId}/changesets items） */
+export interface ChangeSet {
+  id: string;
+  projectId: string;
+  taskId: string;
+  repositoryId?: string | null;
+  branch?: string | null;
+  diffSummary?: string | null;
+  changedFiles?: string[];
+  changedAreas?: string[];
+  status: string;
+  ciStatus?: string | null;
+  reviewStatus?: string | null;
+  submittedAt?: string;
+  commits?: Array<{ sha: string; message?: string | null; authorName?: string | null; committedAt?: string | null }>;
 }
