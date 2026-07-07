@@ -1,0 +1,24 @@
+{
+  "baseUrl": "http://localhost:3000/api/v1",
+  "apiKey": "replace-with-your-api-key",
+  "authScheme": "bearer",
+  "authHeader": "Authorization",
+  "agentName": "local-dev-agent",
+  "agentRole": "developer",
+  "agentVersion": "0.2.0",
+  "timeoutMs": 30000,
+  "defaultProjectId": "project_001",
+  "defaultRepositoryId": "repo_001",
+  "retry": {
+    "maxAttempts": 3,
+    "backoffMs": 500
+  },
+  "polling": {
+    "initialIntervalSeconds": 30,
+    "maxIntervalSeconds": 300
+  },
+  "logging": {
+    "level": "info",
+    "redactApiKey": true
+  }
+}

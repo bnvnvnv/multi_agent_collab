@@ -1,0 +1,27 @@
+/**
+ * 状态徽章：语义状态 → 六色 token + 中文文案。
+ * 可访问性：颜色不是唯一信息，始终同时显示文本状态。
+ */
+import { STATUS_COLORS, statusLabel, statusTone } from '../../utils/status';
+
+interface StatusBadgeProps {
+  status: string | undefined | null;
+  /** small：画布节点内使用的紧凑尺寸 */
+  size?: 'normal' | 'small';
+}
+
+export default function StatusBadge({ status, size = 'normal' }: StatusBadgeProps) {
+  const tone = statusTone(status);
+  const color = STATUS_COLORS[tone];
+  return (
+    <span
+      className={`status-badge status-badge--${size}`}
+      style={{ borderColor: color, color }}
+      data-tone={tone}
+    >
+      {/* 色点 + 文本，双通道表达状态 */}
+      <span className="status-badge__dot" style={{ background: color }} aria-hidden="true" />
+      {statusLabel(status)}
+    </span>
+  );
+}

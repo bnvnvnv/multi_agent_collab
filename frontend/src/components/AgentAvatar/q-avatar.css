@@ -1,0 +1,145 @@
+/**
+ * Q 版小人四态动画（全 CSS，SVG 内元素用 transform-box: fill-box 保证变换原点正确）。
+ * - idle：呼吸（整体轻微 scale 起伏）
+ * - busy：敲键盘（双臂交替旋转 + 头部微动 + 键盘显示）
+ * - error：顿足（rotate 抖动）+ 头顶汗滴下落 + 红色感叹号 + 苦脸
+ * - celebrate：跳跃 + 双臂高举 + 伪元素彩带粒子（一次性，由节点在 2s 后切回 idle）
+ * 性能与可访问性：
+ * - .qa-paused（IntersectionObserver 视口外）→ animation-play-state: paused
+ * - prefers-reduced-motion → 全部动画关闭，保留静态表情/图标表达状态
+ */
+
+.q-avatar {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  overflow: visible;
+}
+
+.q-avatar svg {
+  display: block;
+  overflow: visible;
+}
+
+/* SVG 内部所有做 transform 的分组，以自身包围盒为基准 */
+.q-avatar .qa-figure,
+.q-avatar .qa-head-group,
+.q-avatar .qa-arm {
+  transform-box: fill-box;
+}
+
+.q-avatar .qa-figure { transform-origin: 50% 100%; }
+.q-avatar .qa-head-group { transform-origin: 50% 80%; }
+.q-avatar .qa-arm-l { transform-origin: 100% 50%; }
+.q-avatar .qa-arm-r { transform-origin: 0% 50%; }
+
+/* 默认隐藏的状态化元素 */
+.q-avatar .qa-keyboard,
+.q-avatar .qa-sweat,
+.q-avatar .qa-exclaim,
+.q-avatar .qa-mouth-sad { opacity: 0; }
+.q-avatar .qa-mouth-smile { opacity: 1; }
+
+/* ---------------------------- idle：呼吸 ---------------------------- */
+@keyframes qa-breathe {
+  0%, 100% { transform: scaleY(1) scaleX(1); }
+  50% { transform: scaleY(1.02) scaleX(1.01); } /* 约 2% 起伏 */
+}
+.qa-idle .qa-figure { animation: qa-breathe 2.6s ease-in-out infinite; }
+
+/* --------------------------- busy：敲键盘 --------------------------- */
+@keyframes qa-type-l {
+  0%, 100% { transform: rotate(0deg) translateY(0); }
+  50% { transform: rotate(-16deg) translateY(1.2px); }
+}
+@keyframes qa-type-r {
+  0%, 100% { transform: rotate(0deg) translateY(0); }
+  50% { transform: rotate(16deg) translateY(1.2px); }
+}
+@keyframes qa-head-bob {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  50% { transform: translateY(0.8px) rotate(1.2deg); }
+}
+.qa-busy .qa-keyboard { opacity: 1; }
+.qa-busy .qa-arm-l { animation: qa-type-l 0.34s linear infinite; }
+.qa-busy .qa-arm-r { animation: qa-type-r 0.34s linear infinite 0.17s; }
+.qa-busy .qa-head-group { animation: qa-head-bob 0.68s ease-in-out infinite; }
+
+/* ------------------------ error：顿足 + 冒汗 ------------------------ */
+@keyframes qa-stomp {
+  0%, 100% { transform: rotate(0deg) translateY(0); }
+  25% { transform: rotate(-2.5deg) translateY(-1.2px); }
+  75% { transform: rotate(2.5deg) translateY(0); }
+}
+@keyframes qa-sweat-fall {
+  0% { opacity: 0; transform: translateY(-2px); }
+  25% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(7px); }
+}
+@keyframes qa-exclaim-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(1.25); }
+}
+.qa-error .qa-figure { animation: qa-stomp 0.5s ease-in-out infinite; }
+.qa-error .qa-sweat { animation: qa-sweat-fall 1.1s ease-in infinite; transform-box: fill-box; }
+.qa-error .qa-exclaim { animation: qa-exclaim-pulse 0.8s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+.qa-error .qa-mouth-smile { opacity: 0; }
+.qa-error .qa-mouth-sad { opacity: 1; }
+
+/* --------------------- celebrate：跳跃 + 撒彩带 --------------------- */
+@keyframes qa-jump {
+  0%, 100% { transform: translateY(0); }
+  35% { transform: translateY(-5px); }
+  55% { transform: translateY(-5px); }
+}
+.qa-celebrate .qa-figure { animation: qa-jump 0.55s cubic-bezier(0.3, 0.7, 0.4, 1.15) 3; }
+/* 双臂高举欢呼 */
+.qa-celebrate .qa-arm-l { transform: rotate(-55deg); }
+.qa-celebrate .qa-arm-r { transform: rotate(55deg); }
+
+/* 彩带粒子：两个伪元素各带一组 box-shadow 彩点，向上飘散后消失 */
+@keyframes qa-confetti-up {
+  0% { opacity: 0; transform: translateY(6px) rotate(0deg) scale(0.5); }
+  15% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(-16px) rotate(200deg) scale(1); }
+}
+.qa-celebrate::before,
+.qa-celebrate::after {
+  content: '';
+  position: absolute;
+  top: 20%;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 1px;
+  pointer-events: none;
+  animation: qa-confetti-up 1s ease-out 2;
+}
+.qa-celebrate::before {
+  box-shadow: -14px -4px 0 #F0564A, -6px -10px 0 #F5B940, 4px -6px 0 #4CAF7D, 12px -2px 0 #8B6FC9;
+}
+.qa-celebrate::after {
+  box-shadow: -10px 2px 0 #F08A3C, -2px -4px 0 #5B8DEF, 8px -8px 0 #F5B940, 14px 4px 0 #F0564A;
+  animation-delay: 0.15s;
+}
+
+/* ------------------- 视口外暂停（IntersectionObserver） ------------------- */
+.q-avatar.qa-paused,
+.q-avatar.qa-paused *,
+.q-avatar.qa-paused::before,
+.q-avatar.qa-paused::after {
+  animation-play-state: paused !important;
+}
+
+/* ---------------------- 减少动态效果偏好：全部降级 ---------------------- */
+@media (prefers-reduced-motion: reduce) {
+  .q-avatar *,
+  .q-avatar::before,
+  .q-avatar::after {
+    animation: none !important;
+    transition: none !important;
+  }
+  /* 静态也能表达状态：error 保留汗滴与感叹号 */
+  .qa-error .qa-sweat,
+  .qa-error .qa-exclaim { opacity: 1; }
+}

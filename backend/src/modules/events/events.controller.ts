@@ -1,0 +1,243 @@
+import crypto from 'node:crypto';
+import { Router, type Request, type Response } from 'express';
+import { z } from 'zod';
+import { getPool } from '../../database/db.js';
+import { authMiddleware, assertProjectRole } from '../../common/auth.js';
+import { Errors } from '../../common/errors.js';
+import { h, parseBody } from '../../common/http.js';
+
+/**
+ * SSE 实时事件（08_REALTIME_COLLABORATION_DESIGN §8/§10）：
+ * - POST /events/stream-token：签发一次性短时（60s）stream token（浏览器 EventSource 无法带鉴权头）；
+ * - GET  /events/stream：SSE 端点，token 或 Authorization 头鉴权；
+ * - 模块内单例 interval 轮询 event_outbox（1s），推送后置 published，按 projectId 过滤广播；
+ * - Last-Event-ID 头/参数从指定 outbox id 之后补发；心跳注释行每 15s；
+ * - 连接/断开写 agent.online / agent.offline 到 outbox（05 号事件清单），不写 timeline。
+ */
+
+/** 需要鉴权的路由（挂在 authMiddleware 之后）。 */
+export const eventsRouter = Router();
+/** SSE 端点单独挂在 authMiddleware 之前：token 鉴权在处理器内完成。 */
+export const publicEventsRouter = Router();
+
+const STREAM_TOKEN_TTL_MS = 60_000;
+const POLL_INTERVAL_MS = 1_000;
+const HEARTBEAT_INTERVAL_MS = 15_000;
+
+interface StreamTokenRecord {
+  accountId: string;
+  accountName: string;
+  agentId: string | null;
+  agentName: string | null;
+  projectId: string | null;
+  expiresAt: number;
+}
+
+/** 一次性 stream token（内存即可；用后即焚）。 */
+const streamTokens = new Map<string, StreamTokenRecord>();
+
+eventsRouter.post(
+  '/events/stream-token',
+  h(async (req, res) => {
+    const body = parseBody(
+      z.object({ projectId: z.string().uuid().optional(), topics: z.array(z.string()).optional() }),
+      req.body ?? {},
+    );
+    if (body.projectId) await assertProjectRole(getPool(), req.auth, body.projectId, 'read');
+    // 顺手清理过期 token，避免 Map 无限增长
+    const now = Date.now();
+    for (const [k, v] of streamTokens) if (v.expiresAt < now) streamTokens.delete(k);
+
+    const token = `st_${crypto.randomBytes(24).toString('hex')}`;
+    const expiresAt = now + STREAM_TOKEN_TTL_MS;
+    streamTokens.set(token, {
+      accountId: req.auth.accountId,
+      accountName: req.auth.accountName,
+      agentId: req.auth.agentId,
+      agentName: req.auth.agentName,
+      projectId: body.projectId ?? null,
+      expiresAt,
+    });
+    res.status(201).json({
+      token,
+      expiresAt: new Date(expiresAt).toISOString(),
+      streamUrl: `/api/v1/events/stream?token=${token}`,
+    });
+  }),
+);
+
+interface SseConnection {
+  res: Response;
+  projectId: string | null;
+  delivered: Set<string>;
+}
+
+const connections = new Set<SseConnection>();
+let pollTimer: NodeJS.Timeout | null = null;
+let heartbeatTimer: NodeJS.Timeout | null = null;
+
+function ensureTimers(): void {
+  if (!pollTimer) {
+    pollTimer = setInterval(() => void pollOutbox(), POLL_INTERVAL_MS);
+    pollTimer.unref?.();
+  }
+  if (!heartbeatTimer) {
+    heartbeatTimer = setInterval(sendHeartbeats, HEARTBEAT_INTERVAL_MS);
+    heartbeatTimer.unref?.();
+  }
+}
+
+function stopTimersIfIdle(): void {
+  if (connections.size > 0) return;
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function sendHeartbeats(): void {
+  for (const conn of connections) {
+    try {
+      conn.res.write(`: heartbeat ${new Date().toISOString()}\n\n`);
+    } catch {
+      // 写失败由 close 事件负责清理
+    }
+  }
+}
+
+interface OutboxRow {
+  id: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+}
+
+/** 按 projectId 过滤广播（payload 无 projectId 的事件对所有连接可见）。 */
+function deliver(conn: SseConnection, row: OutboxRow): void {
+  const eventProject = (row.payload?.projectId as string | undefined) ?? null;
+  if (conn.projectId && eventProject && conn.projectId !== eventProject) return;
+  if (conn.delivered.has(row.id)) return;
+  conn.delivered.add(row.id);
+  conn.res.write(`id: ${row.id}\nevent: ${row.event_type}\ndata: ${JSON.stringify(row.payload ?? {})}\n\n`);
+}
+
+/** 轮询器：pending 事件推给所有活跃连接后置 published（05 §4 Outbox Pattern 的最小实现）。 */
+async function pollOutbox(): Promise<void> {
+  if (!connections.size) return;
+  try {
+    const rows = (
+      await getPool().query(
+        `SELECT id, event_type, payload FROM event_outbox WHERE status = 'pending' ORDER BY created_at, id LIMIT 200`,
+      )
+    ).rows as OutboxRow[];
+    if (!rows.length) return;
+    for (const row of rows) for (const conn of connections) deliver(conn, row);
+    await getPool().query(
+      `UPDATE event_outbox SET status = 'published', published_at = now() WHERE id = ANY($1::uuid[])`,
+      [rows.map((r) => r.id)],
+    );
+  } catch {
+    // 数据库不可用（如测试收尾）时静默跳过本轮
+  }
+}
+
+async function writePresenceEvent(
+  eventType: 'agent.online' | 'agent.offline',
+  identity: { accountId: string; accountName: string; agentId: string | null; agentName: string | null },
+  projectId: string | null,
+): Promise<void> {
+  await getPool().query(`INSERT INTO event_outbox (event_type, payload) VALUES ($1, $2)`, [
+    eventType,
+    JSON.stringify({
+      eventType,
+      projectId,
+      accountId: identity.accountId,
+      accountName: identity.accountName,
+      agentId: identity.agentId,
+      agentName: identity.agentName,
+      at: new Date().toISOString(),
+    }),
+  ]);
+}
+
+publicEventsRouter.get(
+  '/events/stream',
+  h(async (req: Request, res: Response) => {
+    // 1. 鉴权：一次性 stream token（?token= / ?stream_token=）或 Authorization 头
+    const rawToken = req.query.token ?? req.query.stream_token;
+    let identity: { accountId: string; accountName: string; agentId: string | null; agentName: string | null };
+    let projectId: string | null = null;
+    if (typeof rawToken === 'string' && rawToken) {
+      const record = streamTokens.get(rawToken);
+      streamTokens.delete(rawToken); // 单次消费
+      if (!record || record.expiresAt < Date.now()) {
+        throw Errors.unauthorized('stream token 无效、已使用或已过期');
+      }
+      identity = record;
+      projectId = record.projectId;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        void authMiddleware(req, res, (err?: unknown) => (err ? reject(err) : resolve()));
+      });
+      identity = {
+        accountId: req.auth.accountId,
+        accountName: req.auth.accountName,
+        agentId: req.auth.agentId,
+        agentName: req.auth.agentName,
+      };
+      const qp = typeof req.query.projectId === 'string' ? req.query.projectId : null;
+      if (qp) {
+        await assertProjectRole(getPool(), req.auth, qp, 'read');
+        projectId = qp;
+      }
+    }
+
+    // 2. 建立 SSE 流
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(`retry: 5000\n: connected\n\n`);
+    const conn: SseConnection = { res, projectId, delivered: new Set() };
+
+    // 3. Last-Event-ID 补发（08 §10.2）：从指定 outbox id 之后按 (created_at, id) 顺序重放
+    const lastEventId =
+      (typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'] : undefined) ??
+      (typeof req.query.lastEventId === 'string' ? req.query.lastEventId : undefined);
+    if (lastEventId) {
+      const anchor = (
+        await getPool().query(`SELECT id FROM event_outbox WHERE id = $1`, [lastEventId])
+      ).rows[0];
+      if (anchor) {
+        // (created_at, id) 元组比较在 SQL 内完成，避免时间戳经 JS Date 往返丢失微秒精度
+        const missed = (
+          await getPool().query(
+            `SELECT id, event_type, payload FROM event_outbox
+             WHERE (created_at, id) > (SELECT created_at, id FROM event_outbox WHERE id = $1)
+             ORDER BY created_at, id LIMIT 500`,
+            [lastEventId],
+          )
+        ).rows as OutboxRow[];
+        for (const row of missed) deliver(conn, row);
+      } else {
+        // 超出补发窗口：通知客户端全量重拉（08 §10.2 resync 指令）
+        res.write(`event: resync\ndata: {"reason":"last_event_id_out_of_window"}\n\n`);
+      }
+    }
+
+    connections.add(conn);
+    ensureTimers();
+    // 4. 在线/离线事件（只写 outbox，不写 timeline）
+    await writePresenceEvent('agent.online', identity, projectId);
+    res.on('close', () => {
+      connections.delete(conn);
+      stopTimersIfIdle();
+      writePresenceEvent('agent.offline', identity, projectId).catch(() => undefined);
+    });
+  }),
+);

@@ -13,12 +13,21 @@ import { reviewRouter } from './review/review.controller.js';
 import { issueRouter } from './issue/issue.controller.js';
 import { changeRequestRouter } from './change-request/change-request.controller.js';
 import { conflictRouter } from './conflict/conflict.controller.js';
+import { agentContextRouter } from './agent-context/agent-context.controller.js';
+import { graphRouter } from './graph/graph.controller.js';
+import { timelineRouter } from './graph/timeline.controller.js';
+import { canvasRouter } from './canvas/canvas.controller.js';
+import { eventsRouter, publicEventsRouter } from './events/events.controller.js';
+import { splittingRouter } from './splitting/splitting.controller.js';
+import { testEnvRouter } from './test-env/test-env.controller.js';
 
 const BASE = '/api/v1';
 
 /** 各业务模块挂载。/accounts 注册无需鉴权，其余全部经 authMiddleware。 */
 export function registerModules(app: Express): void {
   app.use(BASE, publicAuthRouter);
+  // SSE 端点挂在 authMiddleware 之前：浏览器 EventSource 用一次性 stream token 鉴权（处理器内完成）
+  app.use(BASE, publicEventsRouter);
   app.use(BASE, authMiddleware);
   app.use(BASE, authRouter);
   app.use(BASE, projectRouter);
@@ -36,4 +45,11 @@ export function registerModules(app: Express): void {
   app.use(BASE, changeRequestRouter);
   app.use(BASE, conflictRouter);
   // Phase 5: graph/canvas/timeline/agent-context/events/splitting/test-env
+  app.use(BASE, agentContextRouter);
+  app.use(BASE, graphRouter);
+  app.use(BASE, timelineRouter);
+  app.use(BASE, canvasRouter);
+  app.use(BASE, eventsRouter);
+  app.use(BASE, splittingRouter);
+  app.use(BASE, testEnvRouter);
 }
