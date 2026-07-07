@@ -150,8 +150,17 @@ export async function loadProjectEntities(db: Queryable, projectId: string): Pro
     switch (entityType) {
       case 'task': {
         const colors: ColorCategory[] = [colorOf('task', id)];
-        for (const cs of changesets.values()) if (cs.task_id === id) colors.push(colorOf('changeset', cs.id));
-        for (const l of issueLinks) if (l.targetType === 'task' && l.targetId === id) colors.push(colorOf('issue', l.issueId));
+        // superseded 为被新提交替代的历史 ChangeSet，不参与聚合（否则灰色会永久压过修复后的绿色）
+        for (const cs of changesets.values()) {
+          if (cs.task_id === id && cs.status !== 'superseded') colors.push(colorOf('changeset', cs.id));
+        }
+        // wont_fix/duplicate/invalid 为已了结的灰色 Issue，同样不参与聚合
+        for (const l of issueLinks) {
+          if (l.targetType !== 'task' || l.targetId !== id) continue;
+          const issueStatus = issues.get(l.issueId)?.status as string | undefined;
+          if (issueStatus && ['wont_fix', 'duplicate', 'invalid'].includes(issueStatus)) continue;
+          colors.push(colorOf('issue', l.issueId));
+        }
         result = rollupColors(colors);
         break;
       }

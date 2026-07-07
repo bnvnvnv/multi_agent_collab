@@ -6,7 +6,7 @@ import { requireScope, assertProjectRole, type AuthContext } from '../../common/
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
-import { assertTransition } from '../../common/state-machine.js';
+import { assertTransition, RESTORE_PREVIOUS } from '../../common/state-machine.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { detectConflicts } from '../conflict/conflict.controller.js';
 
@@ -72,6 +72,41 @@ async function getActiveLease(client: pg.PoolClient, taskId: string) {
   return (
     await client.query(`SELECT * FROM task_leases WHERE task_id = $1 AND status = 'active' FOR UPDATE`, [taskId])
   ).rows[0];
+}
+
+/**
+ * 惰性回收过期租约（03_E2E_SCENARIOS 场景 8）：租约到期 → lease 置 expired；
+ * 任务处于 claimed/in_progress 时自动回到 ready、清空 assignee，并写 task.lease_expired
+ * 时间线事件，使任务可被其他 Agent 重新领取。返回是否发生了回收。
+ */
+async function sweepExpiredLease(client: pg.PoolClient, auth: AuthContext, taskId: string): Promise<boolean> {
+  const expired = (
+    await client.query(
+      `UPDATE task_leases SET status = 'expired'
+       WHERE task_id = $1 AND status = 'active' AND expires_at <= now() RETURNING *`,
+      [taskId],
+    )
+  ).rows[0];
+  if (!expired) return false;
+  const task = (
+    await client.query(`SELECT * FROM tasks WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [taskId])
+  ).rows[0];
+  if (!task || !['claimed', 'in_progress'].includes(task.status)) return true;
+  await client.query(
+    `UPDATE tasks SET status = 'ready', previous_status = $2, assignee_account_id = NULL,
+       assignee_api_key_id = NULL, assignee_agent_id = NULL, updated_at = now() WHERE id = $1`,
+    [taskId, task.status],
+  );
+  await writeTimeline(client, auth, {
+    projectId: task.project_id,
+    eventType: 'task.lease_expired',
+    targetType: 'task',
+    targetId: taskId,
+    summary: `任务「${task.title}」租约过期，自动回收并回到 ready`,
+    payload: { leaseId: expired.id, fromStatus: task.status, toStatus: 'ready', actorDisplayName: 'system' },
+  });
+  await recomputeUpstreamStatus(client, auth, { taskId });
+  return true;
 }
 
 /** 租约持有者校验：同账户且同 Agent 身份（11_AGENT_IDENTITY：身份与凭证分离）。 */
@@ -280,8 +315,19 @@ taskRouter.get(
 taskRouter.get(
   '/tasks/:taskId',
   h(async (req, res) => {
-    const row = await loadTask(getPool(), pathParam(req, 'taskId'));
+    let row = await loadTask(getPool(), pathParam(req, 'taskId'));
     await assertProjectRole(getPool(), req.auth, row.project_id, 'read');
+    // 惰性回收：读到过期租约时同样回收（场景 8：到期后任务状态应回到 ready）
+    const staleLease = (
+      await getPool().query(
+        `SELECT 1 FROM task_leases WHERE task_id = $1 AND status = 'active' AND expires_at <= now()`,
+        [row.id],
+      )
+    ).rows[0];
+    if (staleLease) {
+      await withTransaction((client) => sweepExpiredLease(client, req.auth, row.id as string));
+      row = await loadTask(getPool(), row.id as string);
+    }
     const deps = await getPool().query(
       `SELECT id, target_task_id, relation_type, description FROM task_dependencies WHERE source_task_id = $1`,
       [row.id],
@@ -465,8 +511,12 @@ taskRouter.post(
     );
     const { result } = await withIdempotency(req, 'task:claim', () =>
       withTransaction(async (client) => {
-        const row = await loadTask(client, pathParam(req, 'taskId'), true);
+        let row = await loadTask(client, pathParam(req, 'taskId'), true);
         await assertProjectRole(client, req.auth, row.project_id, 'write');
+        // 惰性回收：过期租约 → 任务回 ready（场景 8：租约到期后可被重新领取）
+        if (await sweepExpiredLease(client, req.auth, row.id)) {
+          row = await loadTask(client, row.id, true);
+        }
         // 已有活跃租约或已被领取 → 409 TASK_ALREADY_CLAIMED（07 §6）
         const activeLease = await getActiveLease(client, row.id);
         if (activeLease || row.status === 'claimed' || row.status === 'in_progress') {
@@ -622,6 +672,88 @@ taskRouter.post(
       });
       await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
       return toTask(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/** blocked → 恢复 previous_status（04_STATUS_MACHINES：unblock = RESTORE_PREVIOUS）。 */
+taskRouter.post(
+  '/tasks/:taskId/unblock',
+  h(async (req, res) => {
+    requireScope(req.auth, 'task', 'update');
+    const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
+    const result = await withTransaction(async (client) => {
+      const row = await loadTask(client, pathParam(req, 'taskId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      const target = assertTransition('task', row.status, 'unblock');
+      const next = target === RESTORE_PREVIOUS ? ((row.previous_status as string) ?? 'ready') : target;
+      const updated = (
+        await client.query(
+          `UPDATE tasks SET status = $2, previous_status = NULL, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, next],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'task.unblocked',
+        targetType: 'task',
+        targetId: row.id,
+        summary: `任务「${row.title}」解除阻塞：${row.status} → ${next}`,
+        payload: { fromStatus: row.status, toStatus: next, note },
+      });
+      await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
+      return toTask(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/**
+ * context_stale → 恢复 previous_status（07 §12 refresh_context）：
+ * Agent 重新确认上下文后恢复开发；同时生成新的 ContextSnapshot 供后续提交 ChangeSet 绑定。
+ */
+taskRouter.post(
+  '/tasks/:taskId/context/refresh',
+  h(async (req, res) => {
+    requireScope(req.auth, 'task', 'update');
+    const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
+    const result = await withTransaction(async (client) => {
+      const row = await loadTask(client, pathParam(req, 'taskId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      // 有活跃租约时仅持有者可刷新
+      const lease = await getActiveLease(client, row.id);
+      if (lease) assertLeaseHolder(lease, req.auth);
+      const target = assertTransition('task', row.status, 'refresh_context');
+      const next = target === RESTORE_PREVIOUS ? ((row.previous_status as string) ?? 'ready') : target;
+      const snapshot = (
+        await client.query(
+          `INSERT INTO context_snapshots (project_id, task_id, snapshot_json,
+             created_by_account_id, created_by_api_key_id, created_by_agent_id)
+           VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+          [
+            row.project_id, row.id,
+            JSON.stringify({ taskId: row.id, taskVersion: row.version, refreshedAt: new Date().toISOString() }),
+            req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
+          ],
+        )
+      ).rows[0];
+      const updated = (
+        await client.query(
+          `UPDATE tasks SET status = $2, previous_status = NULL, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, next],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'task.context_refreshed',
+        targetType: 'task',
+        targetId: row.id,
+        summary: `任务「${row.title}」上下文已刷新确认：${row.status} → ${next}`,
+        payload: { fromStatus: row.status, toStatus: next, contextSnapshotId: snapshot.id, note },
+      });
+      await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
+      return { ...toTask(updated), contextSnapshotId: snapshot.id };
     });
     res.json(result);
   }),

@@ -1,0 +1,12 @@
+{
+  "name": "multi-agent-collab-system",
+  "private": true,
+  "version": "0.1.0",
+  "description": "多 Agent 协作开发系统（backend + frontend + e2e + skill）",
+  "scripts": {
+    "test:backend": "npm --prefix backend test",
+    "test:e2e": "npm --prefix e2e test",
+    "build:frontend": "npm --prefix frontend run build",
+    "dev": "echo \"后端: npm --prefix backend run dev (http://localhost:3000/api/v1) | 前端: npm --prefix frontend run dev | Skill 冒烟: cd skill/python && python smoke_online.py\" && npm --prefix backend run dev"
+  }
+}
