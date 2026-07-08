@@ -25,6 +25,8 @@ const MISSING_CONDITION_LABELS: Record<string, string> = {
   code_review_approved: '代码评审未通过',
   required_tests_passed: '必测用例未全部通过',
   critical_high_issues_closed: '存在未关闭的严重/高危问题',
+  hard_dependencies_done: '存在未完成的依赖任务',
+  ci_passed: 'CI 验证未通过（等待独立 CI Runner 回报）',
 };
 
 function missingConditionsText(err: ApiError): string | null {

@@ -45,13 +45,28 @@ export async function requiredCaseLatestRuns(
 
 /**
  * 07 §8 推导优先级：
- * 任一 required 测试 failed → test_failed；评审打回/拒绝 → review_failed；
+ * CI 门（09_CI_INTEGRATION）→ 任一 required 测试 failed → test_failed；评审打回/拒绝 → review_failed；
  * 评审未 approved → code_reviewing；required 测试未全 passed → testing；否则 passed。
  * 无活跃 ChangeSet 返回 null（不在推导范围）。
  */
 export async function computeDeliveryStatus(db: pg.Pool | pg.PoolClient, taskId: string): Promise<string | null> {
   const cs = await getActiveChangeset(db, taskId);
   if (!cs) return null;
+  // CI 门：项目开启 CI 时，活跃 ChangeSet 的最新 CiRun 必须 passed 才能进入评审/测试推导；
+  // 评审/测试结果先到也不能越过 CI。failed 的回退（→ in_progress + Issue）由 ci-runs 端点
+  // 显式执行（in_progress 不在推导范围）；此处对 failed 兜底停在 ci_running（等待重跑）。
+  const ciRequired = (
+    await db.query(
+      `SELECT p.ci_required FROM projects p JOIN tasks t ON t.project_id = p.id WHERE t.id = $1`,
+      [taskId],
+    )
+  ).rows[0]?.ci_required;
+  if (ciRequired) {
+    const latestCi = (
+      await db.query(`SELECT status FROM ci_runs WHERE changeset_id = $1 ORDER BY created_at DESC LIMIT 1`, [cs.id])
+    ).rows[0];
+    if (latestCi?.status !== 'passed') return 'ci_running';
+  }
   const cases = await requiredCaseLatestRuns(db, taskId, cs.id);
   if (cases.some((c) => c.latest_status === 'failed')) return 'test_failed';
   if (cs.review_status === 'changes_requested' || cs.review_status === 'rejected') return 'review_failed';

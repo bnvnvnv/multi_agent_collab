@@ -20,8 +20,8 @@ export interface AutoIssueInput {
   projectId: string;
   title: string;
   description?: string | null;
-  // escalation：打回循环超限自动升级（对抗审核 P1），仅服务端内部使用
-  sourceType: 'test_run' | 'review' | 'conflict' | 'manual' | 'escalation';
+  // escalation：打回循环超限自动升级（对抗审核 P1）；ci_run：CI 失败自动建单（09_CI_INTEGRATION）
+  sourceType: 'test_run' | 'review' | 'conflict' | 'manual' | 'escalation' | 'ci_run';
   sourceId?: string | null;
   severity: string;
   ownerAccountId?: string | null;

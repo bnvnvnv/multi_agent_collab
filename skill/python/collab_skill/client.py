@@ -734,6 +734,47 @@ class CollabClient(object):
         """
         return self.post("/tasks/%s/context/refresh" % task_id, {"note": note} if note else {})
 
+    # ------------------------------------------------------------------
+    # CI 集成（09_CI_INTEGRATION：独立 Runner 身份的机器验证门）
+    # ------------------------------------------------------------------
+
+    def set_project_ci_config(self, project_id, ci_required):
+        """``POST /projects/{id}/ci-config``。何时调用：项目管理员开关 CI 验证门（默认关闭）。
+
+        开启后：提交 ChangeSet → 任务停在 ci_running 等待 CI Runner 回报；
+        完成裁决多一条 ci_passed。关闭即降级为既有流程（Runner 宕机时的逃生口）。
+        """
+        return self.post("/projects/%s/ci-config" % project_id, {"ciRequired": ci_required})
+
+    def get_pending_ci_jobs(self, project_id):
+        """``GET /ci/pending``。何时调用：CI Runner 轮询待验证队列（ci_running 任务的活跃 ChangeSet）。"""
+        return self.get("/ci/pending", {"projectId": project_id})
+
+    def report_ci_result(
+        self, changeset_id, status,
+        run_url=None, report_hash=None, summary=None, logs=None, checks=None, severity=None,
+    ):
+        """``POST /changesets/{id}/ci-runs``。何时调用：CI Runner 执行完构建/测试后回报结果。
+
+        status：running（宣告开跑）/ passed（任务越过 CI 门进入评审）/
+        failed（任务回 in_progress 并自动创建 Issue，severity 默认 high）。
+        护栏：不得回报自己提交的 ChangeSet（SELF_REVIEW_FORBIDDEN）——CI Runner
+        必须是独立身份（专用账户/Key），不复用开发 Agent 的凭证。
+        建议带 run_url（外部系统可核对）与 report_hash（报告防篡改锚点）。
+        """
+        return self.post(
+            "/changesets/%s/ci-runs" % changeset_id,
+            {
+                "status": status,
+                "runUrl": run_url,
+                "reportHash": report_hash,
+                "summary": summary,
+                "logs": logs,
+                "checks": checks,
+                "severity": severity,
+            },
+        )
+
     def get_task(self, task_id):
         """``GET /tasks/{id}``。何时调用：读取任务当前状态和版本（SKILL §6.5）。"""
         return self.get("/tasks/%s" % task_id)

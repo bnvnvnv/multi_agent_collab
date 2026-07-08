@@ -158,6 +158,11 @@ changesetRouter.post(
            WHERE task_id = $1 AND status <> 'superseded'`,
           [task.id],
         );
+        // CI 门（09_CI_INTEGRATION）：开启 CI 的项目，ci_status 是受控枚举——提交即 pending，
+        // 由独立 CI Runner 回调改写，忽略提交者自报值（自报 CI 正是要堵的口子）
+        const ciRequired = (
+          await client.query(`SELECT ci_required FROM projects WHERE id = $1`, [task.project_id])
+        ).rows[0]?.ci_required as boolean;
         const cs = (
           await client.query(
             `INSERT INTO changesets (project_id, task_id, repository_id, context_snapshot_id, branch,
@@ -167,7 +172,7 @@ changesetRouter.post(
             [
               task.project_id, task.id, body.repositoryId ?? null, body.contextSnapshotId, body.branch,
               body.diffSummary, JSON.stringify(body.changedFiles), JSON.stringify(body.changedAreas),
-              body.ciStatus ?? null, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
+              ciRequired ? 'pending' : (body.ciStatus ?? null), req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
             ],
           )
         ).rows[0];
@@ -315,6 +320,19 @@ changesetRouter.post(
         ).rows[0].n;
         if (passedRuns === 0 && !missingConditions.includes('required_tests_passed')) {
           missingConditions.push('required_tests_passed');
+        }
+        // CI 门（09_CI_INTEGRATION）：开启 CI 的项目，活跃 ChangeSet 最新 CI 结果必须 passed
+        const ciRequired = (
+          await client.query(`SELECT ci_required FROM projects WHERE id = $1`, [task.project_id])
+        ).rows[0]?.ci_required;
+        if (ciRequired) {
+          const latestCi = (
+            await client.query(
+              `SELECT status FROM ci_runs WHERE changeset_id = $1 ORDER BY created_at DESC LIMIT 1`,
+              [cs.id],
+            )
+          ).rows[0];
+          if (latestCi?.status !== 'passed') missingConditions.push('ci_passed');
         }
       }
       // depends_on/blocks 硬依赖任务必须全部 done（对抗审核 T6）

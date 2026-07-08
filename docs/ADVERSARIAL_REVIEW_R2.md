@@ -156,4 +156,11 @@
 - [x] 深链：选中实体写入 `#/?e=type:id`（replaceState 不污染历史），刷新/分享直达节点抽屉并定位
 - 验证：前端构建绿、backend typecheck 绿、模块测试 111/111、e2e 9/9
 
-**明确遗留（需产品决策或专项排期）**：通知机制（离线人员感知评审/审批等待）；SVG 图标体系替换 emoji；成员/仓库/测试环境管理 UI；前端创建功能点/设计/任务表单；状态机死状态裁决（clarifying/fixing/deprecate 等补端点或从 04 真源删态）；Playwright 浏览器端冒烟；docker compose 全链路冒烟与恢复演练（需含 Docker 环境）。
+**CI 集成专项（2026-07-08 完成，Phase 11）**：业务 P1"CI 环整体缺失"闭环——设计文档
+`docs/spec/03_backend/09_CI_INTEGRATION.md`；项目级 opt-in（ci-config，默认关闭零影响）；
+独立 CI Runner 身份经 `/ci/pending` 领活、`/changesets/{id}/ci-runs` 回报（提交者自报 403）；
+推导加 CI 门（评审先到也不能越过），failed 显式回退 in_progress + 自动 Issue（sourceType=ci_run）；
+完成裁决新增 ci_passed 条件；证据含 runUrl/reportHash/checks；skill 补三方法。
+死状态 ci_running/ci_passed/ci_failed 全部激活。验证：后端 115/115（+4 CI 用例）、e2e 9/9。
+
+**明确遗留（需产品决策或专项排期）**：通知机制（离线人员感知评审/审批等待）；SVG 图标体系替换 emoji；成员/仓库/测试环境管理 UI；前端创建功能点/设计/任务表单；状态机死状态裁决（clarifying/fixing/deprecate 等补端点或从 04 真源删态，ci_* 已由 CI 专项激活）；reportHash 自动核验与 CI Runner 参考实现；前端项目设置页的 CI 开关与 runUrl 展示；Playwright 浏览器端冒烟；docker compose 全链路冒烟与恢复演练（需含 Docker 环境）。
