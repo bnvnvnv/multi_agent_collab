@@ -8,7 +8,9 @@ import type {
   ApiErrorBody,
   ApiKeyInfo,
   CanvasData,
+  ChangeRequest,
   ChangeSet,
+  Conflict,
   DesignDoc,
   EntityDetail,
   Feature,
@@ -88,7 +90,8 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
       /* 非 JSON 错误体，用状态码兜底 */
     }
     if (resp.status === 401 && !opts.skipAuthRedirect) {
-      // 401 统一处理：清会话、跳登录
+      // 401 统一处理：写入失效说明（登录页展示，R2 P2"静默踢出无解释"）→ 清会话 → 跳登录
+      useSessionStore.getState().setAuthNotice('登录状态已失效（API Key 被吊销或已过期），请重新登录');
       useSessionStore.getState().logout();
       window.location.hash = '#/login';
     }
@@ -314,6 +317,73 @@ export function resolveIssue(id: string, resolution: string): Promise<unknown> {
 /** 验证 Issue（resolved → verified / 重开） */
 export function verifyIssue(id: string, passed: boolean, note?: string): Promise<unknown> {
   return request(`/issues/${encodeURIComponent(id)}/verify`, { method: 'POST', body: { passed, note } });
+}
+
+/**
+ * 关闭 Issue：verified → closed（不带 reason）；open/fixing 直接裁决则带
+ * reason=wont_fix/duplicate/invalid。complete 的"已了结"口径是 closed/wont_fix/
+ * duplicate/invalid——verified 不算，人类必须能走到 close 这一步。
+ */
+export function closeIssue(
+  id: string,
+  opts: { reason?: 'wont_fix' | 'duplicate' | 'invalid'; note?: string } = {},
+): Promise<unknown> {
+  return request(`/issues/${encodeURIComponent(id)}/close`, { method: 'POST', body: opts });
+}
+
+/** 释放任务（claimed/in_progress → ready，主动放弃） */
+export function releaseTask(id: string, reason?: string): Promise<unknown> {
+  return request(`/tasks/${encodeURIComponent(id)}/release`, { method: 'POST', body: reason ? { reason } : {} });
+}
+
+/** 解除阻塞（blocked → 恢复先前状态） */
+export function unblockTask(id: string, note?: string): Promise<unknown> {
+  return request(`/tasks/${encodeURIComponent(id)}/unblock`, { method: 'POST', body: note ? { note } : {} });
+}
+
+/** 刷新上下文（context_stale → 恢复先前状态 + 生成新快照） */
+export function refreshTaskContext(id: string, note?: string): Promise<unknown> {
+  return request(`/tasks/${encodeURIComponent(id)}/context/refresh`, { method: 'POST', body: note ? { note } : {} });
+}
+
+/* ------------------------- 冲突治理与变更请求（人类审批） ------------------------- */
+
+export function listConflicts(projectId: string, status?: string): Promise<ListResponse<Conflict>> {
+  return request(`/graph/projects/${encodeURIComponent(projectId)}/conflicts`, {
+    query: { status, pageSize: 100 },
+  });
+}
+
+export function acknowledgeConflict(id: string, note?: string): Promise<Conflict> {
+  return request(`/conflicts/${encodeURIComponent(id)}/acknowledge`, { method: 'POST', body: note ? { note } : {} });
+}
+
+export function resolveConflict(id: string, note?: string): Promise<Conflict> {
+  return request(`/conflicts/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: note ? { note } : {} });
+}
+
+export function listChangeRequests(projectId: string, status?: string): Promise<ListResponse<ChangeRequest>> {
+  return request('/change-requests', { query: { projectId, status, pageSize: 100 } });
+}
+
+export function analyzeChangeRequest(id: string): Promise<ChangeRequest> {
+  return request(`/change-requests/${encodeURIComponent(id)}/analyze`, { method: 'POST', body: {} });
+}
+
+export function acceptChangeRequest(id: string, note?: string): Promise<ChangeRequest> {
+  return request(`/change-requests/${encodeURIComponent(id)}/accept`, { method: 'POST', body: note ? { note } : {} });
+}
+
+export function rejectChangeRequest(id: string, note?: string): Promise<ChangeRequest> {
+  return request(`/change-requests/${encodeURIComponent(id)}/reject`, { method: 'POST', body: note ? { note } : {} });
+}
+
+export function implementChangeRequest(id: string): Promise<ChangeRequest> {
+  return request(`/change-requests/${encodeURIComponent(id)}/implement`, { method: 'POST', body: {} });
+}
+
+export function closeChangeRequest(id: string): Promise<ChangeRequest> {
+  return request(`/change-requests/${encodeURIComponent(id)}/close`, { method: 'POST', body: {} });
 }
 
 /* -------------------------------- 画布 -------------------------------- */

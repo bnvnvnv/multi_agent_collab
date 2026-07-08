@@ -76,10 +76,12 @@ export default function MarkdownEditor({ entityType, entityId, content, version,
         expectedVersion: baseVersion,
         markdown: draft,
       });
-      // 保存成功：先清脏标记（onSaved 会触发退出编辑态的守卫），再失效详情与时间线查询
+      // 保存成功：先清脏标记（onSaved 会触发退出编辑态的守卫），再失效详情与时间线查询。
+      // 查询键必须用规范化类型（design_doc → design）：DetailDrawer 的查询键是规范化后的，
+      // 用原始类型失效会 miss，导致保存后回显旧内容（R2 P1）
       dirtyRef.current = false;
       setEditorDirty(false);
-      queryClient.invalidateQueries({ queryKey: ['entity', entityType, entityId] });
+      queryClient.invalidateQueries({ queryKey: ['entity', api.normalizeEntityType(entityType), entityId] });
       queryClient.invalidateQueries({ queryKey: ['timeline'] });
       onSaved();
     } catch (err) {

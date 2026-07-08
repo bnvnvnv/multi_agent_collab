@@ -28,6 +28,14 @@ function actorName(actor: unknown): string | undefined {
   return undefined;
 }
 
+/** presence 事件（agent.online/offline）身份 → 展示名：payload 顶层 accountName/agentName */
+function presenceName(e: RealtimeEvent): string | undefined {
+  if (typeof e.accountName === 'string' && e.accountName) {
+    return typeof e.agentName === 'string' && e.agentName ? `${e.accountName}/${e.agentName}` : e.accountName;
+  }
+  return undefined;
+}
+
 export function useEventStream(projectId: string | null | undefined): void {
   const queryClient = useQueryClient();
   const apiKey = useSessionStore((s) => s.apiKey);
@@ -48,9 +56,18 @@ export function useEventStream(projectId: string | null | undefined): void {
       // 时间线：任何事件都可能追加时间线记录
       queryClient.invalidateQueries({ queryKey: ['timeline'] });
 
+      // presence 快照：连接建立时全量替换在线列表（消除"晚加入盲区"与断线期间漏掉的 offline）
+      if (e.eventType === 'presence.snapshot') {
+        const names = (e.agents ?? [])
+          .map((a) => a.displayName || a.accountName || '')
+          .filter((n): n is string => !!n);
+        useCanvasStore.getState().setOnlineAgents(names);
+        return;
+      }
+
       // 在线 Agent 列表
       if (e.eventType === 'agent.online' || e.eventType === 'agent.offline') {
-        const name = actorName(e.actor) ?? e.summary ?? '未知 Agent';
+        const name = presenceName(e) ?? actorName(e.actor) ?? e.summary ?? '未知 Agent';
         if (e.eventType === 'agent.online') useCanvasStore.getState().agentOnline(name);
         else useCanvasStore.getState().agentOffline(name);
         return;
@@ -86,9 +103,10 @@ export function useEventStream(projectId: string | null | undefined): void {
         return;
       }
 
-      // 其余对象事件：失效对应详情 + 画布（颜色/聚合状态由后端重新计算）
+      // 其余对象事件：失效对应详情 + 画布（颜色/聚合状态由后端重新计算）。
+      // 查询键用规范化类型（design_doc → design），与 DetailDrawer 的键保持一致
       if (e.targetType && e.targetId) {
-        queryClient.invalidateQueries({ queryKey: ['entity', e.targetType, e.targetId] });
+        queryClient.invalidateQueries({ queryKey: ['entity', api.normalizeEntityType(e.targetType), e.targetId] });
       }
       if (e.eventType.startsWith('requirement.')) {
         queryClient.invalidateQueries({ queryKey: ['requirements'] });

@@ -14,6 +14,7 @@ type Mode = 'key' | 'register';
 export default function LoginPage() {
   const setApiKey = useSessionStore((s) => s.setApiKey);
   const setAccount = useSessionStore((s) => s.setAccount);
+  const authNotice = useSessionStore((s) => s.authNotice);
   const [mode, setMode] = useState<Mode>('key');
   const [keyInput, setKeyInput] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -79,6 +80,9 @@ export default function LoginPage() {
       <div className="login-card card">
         <h1 className="login-card__title">多 Agent 协作开发系统</h1>
         <p className="login-card__sub">研发协作驾驶舱 · 无限画布</p>
+
+        {/* 401 被踢出的原因说明（重新登录即清除），避免"静默回到登录页"没人知道发生了什么 */}
+        {authNotice && <div className="form-error">{authNotice}</div>}
 
         {registered ? (
           // 注册成功：展示 rawKey 一次

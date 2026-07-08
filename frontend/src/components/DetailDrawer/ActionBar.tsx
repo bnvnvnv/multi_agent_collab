@@ -137,6 +137,38 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
         </button>,
       );
     }
+    // 释放：claimed/in_progress 的人工放弃入口（任务回 ready，可被他人重新领取）
+    if (s === 'claimed' || s === 'in_progress') {
+      buttons.push(
+        <button key="release" className="btn btn--sm" disabled={busy}
+          onClick={() => {
+            if (window.confirm('释放任务将清空当前领取与租约，任务回到 ready。确定释放吗？')) {
+              run('释放任务', () => api.releaseTask(entityId));
+            }
+          }}>
+          释放任务
+        </button>,
+      );
+    }
+    // blocked / context_stale 的人工出口（此前后端有端点、前端无入口，只能看不能解）
+    if (s === 'blocked') {
+      buttons.push(
+        <button key="unblock" className="btn btn--sm btn--primary" disabled={busy}
+          onClick={() => run('解除阻塞', () => api.unblockTask(entityId))}>
+          解除阻塞
+        </button>,
+      );
+      hints.push('解除前请确认阻塞原因已消除（依赖已完成 / 升级问题已了结）');
+    }
+    if (s === 'context_stale') {
+      buttons.push(
+        <button key="refresh-ctx" className="btn btn--sm btn--primary" disabled={busy}
+          onClick={() => run('刷新上下文', () => api.refreshTaskContext(entityId))}>
+          确认新上下文并恢复
+        </button>,
+      );
+      hints.push('上游需求/设计/契约已变更：请先查看最新内容，确认无冲突后再恢复任务');
+    }
     if (s === 'test_failed' || s === 'review_failed') {
       hints.push('等待 Agent 修复（测试/评审未通过由负责 Agent 提交新变更集修复）');
     }
@@ -158,6 +190,14 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
           onClick={() => setResolving((v) => !v)}>
           标记已解决
         </button>,
+        <button key="wontfix" className="btn btn--sm" disabled={busy}
+          onClick={() => {
+            if (window.confirm('确认以"不修复（wont_fix）"关闭该问题？关闭后不再阻塞任务完成。')) {
+              run('不修复关闭', () => api.closeIssue(entityId, { reason: 'wont_fix' }));
+            }
+          }}>
+          不修复关闭
+        </button>,
       );
     }
     if (s === 'resolved') {
@@ -171,6 +211,16 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
           验证不通过
         </button>,
       );
+    }
+    // verified → closed：complete 的"已了结"口径不含 verified，人类必须能走完 close 这步
+    if (s === 'verified') {
+      buttons.push(
+        <button key="close" className="btn btn--sm btn--primary" disabled={busy}
+          onClick={() => run('关闭问题', () => api.closeIssue(entityId))}>
+          关闭问题
+        </button>,
+      );
+      hints.push('验证已通过：关闭后该问题不再计入任务完成的阻塞条件');
     }
   }
 

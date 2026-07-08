@@ -13,9 +13,12 @@ interface SessionState {
   account: Account | null;
   /** 当前选中项目 id */
   projectId: string | null;
+  /** 会话失效说明（401 被踢出时写入，登录页展示一次，重新登录即清除） */
+  authNotice: string | null;
   setApiKey: (key: string | null) => void;
   setAccount: (account: Account | null) => void;
   setProject: (projectId: string | null) => void;
+  setAuthNotice: (notice: string | null) => void;
   /** 退出登录：清空会话（含持久化的 key） */
   logout: () => void;
 }
@@ -26,9 +29,12 @@ export const useSessionStore = create<SessionState>()(
       apiKey: null,
       account: null,
       projectId: null,
-      setApiKey: (apiKey) => set({ apiKey }),
+      authNotice: null,
+      // 重新登录（写入新 key）即清除失效说明
+      setApiKey: (apiKey) => set({ apiKey, authNotice: null }),
       setAccount: (account) => set({ account }),
       setProject: (projectId) => set({ projectId }),
+      setAuthNotice: (authNotice) => set({ authNotice }),
       logout: () => set({ apiKey: null, account: null, projectId: null }),
     }),
     {

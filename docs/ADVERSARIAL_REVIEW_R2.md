@@ -146,4 +146,14 @@
 
 **遗留到第三梯队执行时顺带**：docker compose 全链路冒烟（需含 Docker 环境）；每月恢复演练制度化。
 
-**第三梯队 · 体验补全**：CR 审批/冲突视图/成员管理/Issue close 的人类 UI；presence 快照；通知机制；SVG 图标替换 emoji；深链路由；死状态裁决（补端点或删态）；design_doc 查询键规范化；401 提示与登出清缓存。
+**第三梯队 · 体验补全（2026-07-08 完成主体）**
+- [x] 人类操作补全：Issue close（verified→closed + open/fixing 可"不修复关闭"，打通纯人类路径的 complete）；任务 释放/解除阻塞/刷新上下文 按钮（ActionBar）
+- [x] 治理页「冲突与变更」：冲突列表（状态过滤 / 双方任务直达抽屉 / acknowledge / resolve，critical 阻断提示）+ CR 审批全流程（影响分析→接受/拒绝→执行→关闭，接受前有影响确认）
+- [x] presence 快照：SSE 连接建立即下发当前在线列表（含自己），前端全量替换在线表——消除"晚加入盲区"与断线漏 offline；顺带修复 agent.online 名字取不到（payload 无 actor 字段，此前显示"未知 Agent"）
+- [x] design_doc 查询键规范化（保存后回显旧内容 / 自我版本冲突）
+- [x] 401 踢出给出可见原因（登录页展示"Key 被吊销或过期"）；会话结束清空 React Query 缓存（换账号不闪现旧数据）
+- [x] 搜索定位目标不在当前画布 → toast 反馈并放弃请求（同时消灭"幽灵跳视口"）
+- [x] 深链：选中实体写入 `#/?e=type:id`（replaceState 不污染历史），刷新/分享直达节点抽屉并定位
+- 验证：前端构建绿、backend typecheck 绿、模块测试 111/111、e2e 9/9
+
+**明确遗留（需产品决策或专项排期）**：通知机制（离线人员感知评审/审批等待）；SVG 图标体系替换 emoji；成员/仓库/测试环境管理 UI；前端创建功能点/设计/任务表单；状态机死状态裁决（clarifying/fixing/deprecate 等补端点或从 04 真源删态）；Playwright 浏览器端冒烟；docker compose 全链路冒烟与恢复演练（需含 Docker 环境）。

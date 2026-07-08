@@ -68,10 +68,23 @@ eventsRouter.post(
   }),
 );
 
+interface PresenceIdentity {
+  accountId: string;
+  accountName: string;
+  agentId: string | null;
+  agentName: string | null;
+}
+
 interface SseConnection {
   res: Response;
   projectId: string | null;
   delivered: Set<string>;
+  identity: PresenceIdentity;
+}
+
+/** presence 展示名：与 writeTimeline 的 actorDisplay 同规则（account/agent）。 */
+function presenceDisplayName(identity: PresenceIdentity): string {
+  return identity.agentName ? `${identity.accountName}/${identity.agentName}` : identity.accountName;
 }
 
 const connections = new Set<SseConnection>();
@@ -208,7 +221,7 @@ publicEventsRouter.get(
       'X-Accel-Buffering': 'no',
     });
     res.write(`retry: 5000\n: connected\n\n`);
-    const conn: SseConnection = { res, projectId, delivered: new Set() };
+    const conn: SseConnection = { res, projectId, delivered: new Set(), identity };
 
     // 3. Last-Event-ID 补发（08 §10.2）：从指定 outbox id 之后按 (created_at, id) 顺序重放
     const lastEventId =
@@ -237,6 +250,24 @@ publicEventsRouter.get(
 
     connections.add(conn);
     ensureTimers();
+    // presence 快照（R2 P1"晚加入盲区"）：agent.online 是一次性 outbox 事件，
+    // 后加入者永远收不到先到者的 online——连接建立即直发当前在线列表（含自己），
+    // 前端以此全量替换在线表；断线重连同样经此校准，漏掉的 offline 不会永久残留。
+    const visible = [...connections].filter(
+      (c) => !conn.projectId || !c.projectId || c.projectId === conn.projectId,
+    );
+    res.write(
+      `data: ${JSON.stringify({
+        eventType: 'presence.snapshot',
+        projectId: conn.projectId,
+        agents: visible.map((c) => ({
+          accountId: c.identity.accountId,
+          accountName: c.identity.accountName,
+          agentName: c.identity.agentName,
+          displayName: presenceDisplayName(c.identity),
+        })),
+      })}\n\n`,
+    );
     // 4. 在线/离线事件（只写 outbox，不写 timeline）
     await writePresenceEvent('agent.online', identity, projectId);
     res.on('close', () => {

@@ -13,6 +13,7 @@ import { navigate, useHashRoute } from './hooks/useHashRoute';
 import AgentActivityPage from './pages/AgentActivityPage';
 import ApiKeyManagementPage from './pages/ApiKeyManagementPage';
 import CanvasPage from './pages/CanvasPage';
+import GovernancePage from './pages/GovernancePage';
 import LoginPage from './pages/LoginPage';
 import RequirementListPage from './pages/RequirementListPage';
 import { useSessionStore } from './state/session';
@@ -22,6 +23,7 @@ import { toast, useUiStore } from './state/ui';
 const NAV_ITEMS: Array<{ path: string; label: string }> = [
   { path: '/', label: '画布' },
   { path: '/requirements', label: '需求列表' },
+  { path: '/governance', label: '冲突与变更' },
   { path: '/activity', label: 'Agent 活动' },
   { path: '/keys', label: 'Key 管理' },
 ];
@@ -186,9 +188,15 @@ export default function App() {
   const account = useSessionStore((s) => s.account);
   const setAccount = useSessionStore((s) => s.setAccount);
   const projectId = useSessionStore((s) => s.projectId);
+  const queryClient = useQueryClient();
 
   // 登录后建立全局 SSE 订阅（画布/时间线实时刷新都依赖它）
   useEventStream(apiKey ? projectId : null);
+
+  // 会话结束（登出/401 踢出）时清空查询缓存：换账号登录不得闪现上一账号数据
+  useEffect(() => {
+    if (!apiKey) queryClient.clear();
+  }, [apiKey, queryClient]);
 
   // 刷新页面后用持久化的 key 重新拉取账户信息
   useEffect(() => {
@@ -217,6 +225,9 @@ export default function App() {
   switch (route.path) {
     case '/requirements':
       page = <RequirementListPage />;
+      break;
+    case '/governance':
+      page = <GovernancePage />;
       break;
     case '/activity':
       page = <AgentActivityPage />;

@@ -48,6 +48,8 @@ interface CanvasUIState {
   setEditorDirty: (dirty: boolean) => void;
   agentOnline: (name: string) => void;
   agentOffline: (name: string) => void;
+  /** presence.snapshot：全量替换在线列表（连接/重连时校准） */
+  setOnlineAgents: (names: string[]) => void;
   setSseConnected: (connected: boolean) => void;
   setStatusFilter: (filter: CanvasFilter) => void;
   requestFocus: (entityType: string, entityId: string) => void;
@@ -94,6 +96,8 @@ export const useCanvasStore = create<CanvasUIState>()((set) => ({
       delete next[name];
       return { onlineAgents: next };
     }),
+  setOnlineAgents: (names) =>
+    set({ onlineAgents: Object.fromEntries(names.map((n) => [n, new Date().toISOString()])) }),
   setSseConnected: (sseConnected) => set({ sseConnected }),
   setStatusFilter: (statusFilter) => set({ statusFilter }),
   requestFocus: (entityType, entityId) =>

@@ -83,6 +83,9 @@ describe('GET /events/stream', () => {
         resp,
         (b) => b.includes('"eventType":"requirement.created"') && b.includes('sse-需求A'),
       );
+      // 连接建立即下发 presence 快照（在线列表校准，含自己）
+      expect(buffer).toContain('"eventType":"presence.snapshot"');
+      expect(buffer).toContain('"displayName"');
       // 事件帧格式：id / data（无名事件：eventType 在 data 信封内，onmessage 才收得到）
       const frame = /id: ([0-9a-f-]{36})\ndata: (\{[^\n]*"eventType":"requirement\.created"[^\n]*\})\n/.exec(buffer);
       expect(frame).toBeTruthy();

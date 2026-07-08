@@ -26,7 +26,7 @@ import {
 import * as api from '../../api/client';
 import { navigate } from '../../hooks/useHashRoute';
 import { useCanvasStore, type CanvasFilter } from '../../state/canvas';
-import { toastApiError } from '../../state/ui';
+import { toast, toastApiError } from '../../state/ui';
 import { STATUS_COLORS, statusTone } from '../../utils/status';
 import NodeCard from './NodeCard';
 import { toFlowEdges, toFlowNodes, type EntityFlowNode, type EntityNodeData } from './canvasMapping';
@@ -122,13 +122,18 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
     setEdges(toFlowEdges(data.edges));
   }, [data, statusFilter, highlightId, setNodes, setEdges]);
 
-  // 消费全局搜索定位请求：找到节点 → setCenter 居中 + 2s 高亮描边
+  // 消费全局搜索定位请求：找到节点 → setCenter 居中 + 2s 高亮描边；
+  // 目标不在当前画布时给出可见反馈并放弃请求（避免旧请求潜伏导致此后"幽灵跳视口"）
   useEffect(() => {
     if (!focusRequest || !data) return;
     const node = data.nodes.find(
       (n) => n.entityType === focusRequest.entityType && n.entityId === focusRequest.entityId,
     );
-    if (!node) return; // 目标不在当前画布（如单需求视图）时保留请求，等切换视图后消费
+    if (!node) {
+      clearFocusRequest();
+      toast('目标不在当前画布视图（可能在其他需求子图或尚未上图），已取消定位', 'info');
+      return;
+    }
     clearFocusRequest();
     // 节点尺寸 240x96，中心点偏移到卡片中央
     flowRef.current?.setCenter(node.position.x + 120, node.position.y + 48, { zoom: 1, duration: 600 });

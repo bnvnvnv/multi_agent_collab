@@ -178,6 +178,45 @@ export interface RealtimeEvent {
   summary?: string;
   /** 后端解析后的展示身份（可能是字符串或对象），前端永不展示裸 key */
   actor?: unknown;
+  /** presence 事件（agent.online/offline）的身份字段（events.controller writePresenceEvent） */
+  accountName?: string;
+  agentName?: string | null;
+  /** presence.snapshot：连接建立时下发的当前在线列表（消除晚加入盲区） */
+  agents?: Array<{ displayName?: string; accountName?: string; agentName?: string | null }>;
+}
+
+/** 并行冲突（GET /graph/projects/{id}/conflicts items，含双方任务摘要） */
+export interface Conflict {
+  id: string;
+  projectId: string;
+  conflictType: string;
+  areaType?: string | null;
+  areaIdentifier?: string | null;
+  taskIds: string[];
+  severity: string;
+  status: string;
+  detail?: Record<string, unknown> | null;
+  detectedAt?: string;
+  resolvedAt?: string | null;
+  tasks?: Array<{ id: string; title: string; status: string }>;
+}
+
+/** 变更请求（GET /change-requests items） */
+export interface ChangeRequest {
+  id: string;
+  projectId: string;
+  title: string;
+  status: string;
+  reason?: string | null;
+  description?: string | null;
+  impactAnalysis?: {
+    analyzedAt?: string;
+    affectedTasks?: Array<{ id: string; title: string; status: string }>;
+    affectedDesignDocs?: Array<{ id: string; title: string; status: string }>;
+    affectedContractIds?: string[];
+  } | null;
+  targets?: Array<{ targetType: string; targetId: string }>;
+  createdAt?: string;
 }
 
 /** 需求图谱（GET /graph/requirements/{id}） */
