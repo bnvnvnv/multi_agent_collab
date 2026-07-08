@@ -128,7 +128,12 @@ class LeaseExpiredError(CollabError):
 
 
 class ContextStaleError(CollabError):
-    """409 CONTEXT_STALE：上下文快照已过期。重新 get_context_package 并确认后再提交。"""
+    """409 CONTEXT_STALE：上下文快照已过期（上游需求/设计/契约已变更）。
+
+    自助恢复顺序：get_context_package 读取新上下文 → 确认可继续后调 refresh_context
+    恢复任务状态并生成新快照 → 用新 contextSnapshotId 重新提交。
+    注意：只重新 get_context_package 不会把任务从 context_stale 状态恢复。
+    """
 
 
 class SelfReviewForbiddenError(CollabError):

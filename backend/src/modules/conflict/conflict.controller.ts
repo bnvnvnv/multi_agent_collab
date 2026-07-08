@@ -1,9 +1,10 @@
 import { Router } from 'express';
+import { z } from 'zod';
 import type pg from 'pg';
-import { getPool } from '../../database/db.js';
-import { assertProjectRole, type AuthContext } from '../../common/auth.js';
+import { getPool, withTransaction } from '../../database/db.js';
+import { assertProjectRole, requireScope, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
-import { h, parsePagination, listResponse, pathParam } from '../../common/http.js';
+import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { writeTimeline } from '../../common/infra.js';
 
 export const conflictRouter = Router();
@@ -210,6 +211,117 @@ function toConflict(r: Record<string, unknown>) {
     detail: r.detail, detectedAt: r.detected_at, resolvedAt: r.resolved_at ?? null,
   };
 }
+
+/**
+ * 任务达到 done 时自动解除其全部未解决冲突（R2 P1"冲突只生不灭"闭环）：
+ * 检测只针对活跃任务，任务离开活跃集后并行修改风险即消失，残留 open 记录会
+ * 永久把对方任务挡在 claimable 列表之外。必须在 complete 的同一事务内调用。
+ */
+export async function resolveConflictsForTask(
+  client: pg.PoolClient,
+  auth: AuthContext,
+  task: { id: string; project_id: string; title: string },
+  reason: string,
+): Promise<number> {
+  const rows = (
+    await client.query(
+      `UPDATE conflicts SET status = 'resolved', resolved_at = now(), updated_at = now(),
+         detail = detail || $2::jsonb
+       WHERE project_id = $3 AND status <> 'resolved' AND task_ids @> ARRAY[$1::uuid]
+       RETURNING id, conflict_type`,
+      [
+        task.id,
+        JSON.stringify({ resolution: { auto: true, reason, taskId: task.id, at: new Date().toISOString() } }),
+        task.project_id,
+      ],
+    )
+  ).rows;
+  for (const c of rows) {
+    await writeTimeline(client, auth, {
+      projectId: task.project_id,
+      eventType: 'conflict.resolved',
+      targetType: 'conflict',
+      targetId: c.id as string,
+      summary: `冲突自动解除（${c.conflict_type}）：任务「${task.title}」${reason}`,
+      payload: { conflictType: c.conflict_type, taskId: task.id, auto: true, reason },
+    });
+  }
+  return rows.length;
+}
+
+/** 加载冲突并校验项目写权限（resolve/acknowledge 共用）。 */
+async function loadConflictForUpdate(client: pg.PoolClient, auth: AuthContext, conflictId: string) {
+  const row = (await client.query(`SELECT * FROM conflicts WHERE id = $1 FOR UPDATE`, [conflictId])).rows[0];
+  if (!row) throw Errors.notFound('冲突', conflictId);
+  await assertProjectRole(client, auth, row.project_id, 'write');
+  return row;
+}
+
+/** 确认冲突（open → acknowledged）：表示已有人知晓并在协调，但尚未消除。 */
+conflictRouter.post(
+  '/conflicts/:conflictId/acknowledge',
+  h(async (req, res) => {
+    requireScope(req.auth, 'conflict', 'update');
+    const body = parseBody(z.object({ note: z.string().max(2000).optional() }), req.body ?? {});
+    const result = await withTransaction(async (client) => {
+      const row = await loadConflictForUpdate(client, req.auth, pathParam(req, 'conflictId'));
+      if (row.status !== 'open') {
+        throw Errors.invalidState(`冲突当前状态为 ${row.status}，不允许执行 acknowledge`, {
+          conflictId: row.id, currentStatus: row.status,
+        });
+      }
+      const updated = (
+        await client.query(
+          `UPDATE conflicts SET status = 'acknowledged', updated_at = now(), detail = detail || $2::jsonb
+           WHERE id = $1 RETURNING *`,
+          [row.id, JSON.stringify({ acknowledgement: { note: body.note ?? null, byAccountId: req.auth.accountId, at: new Date().toISOString() } })],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'conflict.acknowledged',
+        targetType: 'conflict',
+        targetId: row.id,
+        summary: `冲突已确认（${row.conflict_type}）${body.note ? `：${body.note}` : ''}`,
+        payload: { conflictType: row.conflict_type, taskIds: row.task_ids, note: body.note ?? null },
+      });
+      return toConflict(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/** 解决冲突（open/acknowledged → resolved）：解除后不再拉黑 claimable，也不再出现在 blockedBy。 */
+conflictRouter.post(
+  '/conflicts/:conflictId/resolve',
+  h(async (req, res) => {
+    requireScope(req.auth, 'conflict', 'update');
+    const body = parseBody(z.object({ note: z.string().max(2000).optional() }), req.body ?? {});
+    const result = await withTransaction(async (client) => {
+      const row = await loadConflictForUpdate(client, req.auth, pathParam(req, 'conflictId'));
+      if (row.status === 'resolved') {
+        throw Errors.invalidState('冲突已解决，不能重复 resolve', { conflictId: row.id, currentStatus: row.status });
+      }
+      const updated = (
+        await client.query(
+          `UPDATE conflicts SET status = 'resolved', resolved_at = now(), updated_at = now(),
+             detail = detail || $2::jsonb WHERE id = $1 RETURNING *`,
+          [row.id, JSON.stringify({ resolution: { note: body.note ?? null, byAccountId: req.auth.accountId, at: new Date().toISOString() } })],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'conflict.resolved',
+        targetType: 'conflict',
+        targetId: row.id,
+        summary: `冲突已解决（${row.conflict_type}）${body.note ? `：${body.note}` : ''}`,
+        payload: { conflictType: row.conflict_type, taskIds: row.task_ids, note: body.note ?? null },
+      });
+      return toConflict(updated);
+    });
+    res.json(result);
+  }),
+);
 
 conflictRouter.get(
   '/graph/projects/:projectId/conflicts',

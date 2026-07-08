@@ -88,17 +88,35 @@ authRouter.post(
       req.body,
     );
     const rawKey = generateRawKey();
-    const { result } = await withIdempotency(req, 'api-key:create', async () => {
-      const row = (
-        await getPool().query(
-          `INSERT INTO api_keys (account_id, name, key_hash, scopes, expires_at)
-           VALUES ($1,$2,$3,$4,$5) RETURNING id, name, scopes, status, expires_at, created_at`,
-          [req.auth.accountId, body.name, hashApiKey(rawKey), body.scopes, body.expiresAt ?? null],
-        )
-      ).rows[0];
-      await writeAudit(req.auth, { action: 'api_key.created', targetType: 'api_key', targetId: row.id, success: true });
-      return { ...toApiKey(row), rawKey };
-    });
+    // 业务写入必须用传入的事务 client（R2 工程 P2：此前用 getPool 逃逸幂等事务，
+    // 快照插入失败时重试会重复签发 Key）；rawKey 只随首次响应下发一次，
+    // 幂等快照经 sanitizeSnapshot 剥离（重放返回 rawKey: null），避免明文入库 24h。
+    const { result, replayed } = await withIdempotency(
+      req,
+      'api-key:create',
+      async (client) => {
+        const row = (
+          await client.query(
+            `INSERT INTO api_keys (account_id, name, key_hash, scopes, expires_at)
+             VALUES ($1,$2,$3,$4,$5) RETURNING id, name, scopes, status, expires_at, created_at`,
+            [req.auth.accountId, body.name, hashApiKey(rawKey), body.scopes, body.expiresAt ?? null],
+          )
+        ).rows[0];
+        return { ...toApiKey(row), rawKey };
+      },
+      {
+        sanitizeSnapshot: (value) => ({ ...(value as Record<string, unknown>), rawKey: null }),
+      },
+    );
+    // 审计移到事务成功之后（避免回滚后残留成功审计）；重放不重复记
+    if (!replayed) {
+      await writeAudit(req.auth, {
+        action: 'api_key.created',
+        targetType: 'api_key',
+        targetId: (result as { id: string }).id,
+        success: true,
+      });
+    }
     res.status(201).json(result);
   }),
 );

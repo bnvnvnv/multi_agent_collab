@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, destroyTestApp, DEV_AUTH } from '../../test/setup.js';
+import { getPool } from '../../database/db.js';
 
 let app: Express;
 
@@ -135,6 +136,38 @@ describe('项目与成员与仓库', () => {
       .send({ name: 'different' });
     expect(conflict.status).toBe(409);
     expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+  });
+
+  it('api-key 创建的幂等快照不落 rawKey：首次下发一次，重放返回 rawKey=null（R2 工程 P2 回归）', async () => {
+    const idem = 'idem-key-raw-1';
+    const first = await request(app)
+      .post('/api/v1/api-keys')
+      .set(DEV_AUTH)
+      .set('Idempotency-Key', idem)
+      .send({ name: 'raw-once', scopes: ['requirement:read'] });
+    expect(first.status).toBe(201);
+    expect(typeof first.body.rawKey).toBe('string');
+    expect(first.body.rawKey.length).toBeGreaterThan(10);
+
+    // 重放：同 id，但 rawKey 不再下发
+    const replay = await request(app)
+      .post('/api/v1/api-keys')
+      .set(DEV_AUTH)
+      .set('Idempotency-Key', idem)
+      .send({ name: 'raw-once', scopes: ['requirement:read'] });
+    expect(replay.status).toBe(201);
+    expect(replay.body.id).toBe(first.body.id);
+    expect(replay.body.rawKey).toBeNull();
+
+    // 快照存库也必须是脱敏后的（明文 key 不得在 idempotency_records 里躺 24h）
+    const snapshot = (
+      await getPool().query(
+        `SELECT response_snapshot FROM idempotency_records WHERE scope = 'api-key:create' AND idempotency_key = $1`,
+        [idem],
+      )
+    ).rows[0];
+    expect(snapshot.response_snapshot.rawKey).toBeNull();
+    expect(JSON.stringify(snapshot.response_snapshot)).not.toContain(first.body.rawKey);
   });
 
   it('参数校验失败返回 400 结构化错误', async () => {

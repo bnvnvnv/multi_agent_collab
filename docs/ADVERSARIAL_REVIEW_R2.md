@@ -132,6 +132,18 @@
 - [x] 补齐缺失 CSS（toast/modal/global-search/canvas-legend/drawer 动作与关联区块/timeline__target/节点色条/搜索高亮/过滤弱化）+ 色板统一到 :root 单一真源（含 --c-*-text、primary 加深至 AA）
 - [x] 全量验证：backend/frontend typecheck 双绿；backend 107/107（+3 回归测试）；e2e 9/9；前端生产构建通过
 
-**第二梯队 · 敢上生产**：seed 改 opt-in 去 dev-key；优雅关闭 + pool error；Dockerfile×2 + restart/healthcheck；pg_dump 备份 + 恢复演练；最小 CI；冲突 resolve 端点 + claim 前置检查；skill 补 refresh_context/unblock_task；幂等快照剥离 rawKey 并闭合并发；验收报告改"有条件通过"+验证层级标注。
+**第二梯队 · 敢上生产（2026-07-08 修复完成）**
+- [x] seed 改 opt-in：显式 SEED=true 或本地嵌入式 PG 开发模式才注入；compose 不再设 SEED（生产不再自带 dev-key）
+- [x] 优雅关闭（SIGTERM/SIGINT → close→closeAllConnections→pool.end）+ pool.on('error') + unhandledRejection/uncaughtException 策略
+- [x] Dockerfile×2（后端多阶段 tsc→node dist；前端 vite→nginx 反代 /api，删除幻影 VITE_API_BASE_URL）+ compose 加固（镜像 pin、healthcheck、restart、PG 默认不对外发布）
+- [x] scripts/backup.sh（pg_dump custom + 30 天轮转）+ restore.sh + 说明（恢复演练本身需在含 Docker 环境执行）
+- [x] 最小 CI（.github/workflows/ci.yml：backend typecheck+test、e2e 九场景、frontend build、skill pytest；Linux 上用 PG 服务容器替代 Windows 专用嵌入式 PG）
+- [x] 冲突闭环：POST /conflicts/{id}/resolve、/acknowledge；任务 done 同事务自动解除关联冲突；claim 硬阻断 open critical 冲突与未了结 critical Issue（有意不拦 high：失败返工必须可重领，列表推荐口径仍为 critical+high）
+- [x] skill 补 refresh_context / unblock_task + ContextStaleError 指引修正（只重取上下文包不会恢复状态）
+- [x] 幂等并发闭合（快照 INSERT 冲突 → 回滚业务写入并重放赢家快照）+ sanitizeSnapshot 钩子剥离 rawKey（重放返回 rawKey=null，明文不入库）+ api-key 创建改用事务 client、审计移出事务
+- [x] 验收报告改"有条件通过"+ 新增 §8 R2 复核修订（验证层级口径）
+- 验证：backend typecheck 绿、模块测试 111/111（+4 条本梯队回归测试）、e2e 9/9
+
+**遗留到第三梯队执行时顺带**：docker compose 全链路冒烟（需含 Docker 环境）；每月恢复演练制度化。
 
 **第三梯队 · 体验补全**：CR 审批/冲突视图/成员管理/Issue close 的人类 UI；presence 快照；通知机制；SVG 图标替换 emoji；深链路由；死状态裁决（补端点或删态）；design_doc 查询键规范化；401 提示与登出清缓存。

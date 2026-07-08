@@ -8,7 +8,17 @@ export function getPool(): pg.Pool {
 }
 
 export async function initDb(connectionString: string): Promise<pg.Pool> {
-  pool = new pg.Pool({ connectionString, max: 10 });
+  pool = new pg.Pool({
+    connectionString,
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+  });
+  // 空闲连接的后台错误（如 PG 重启/网络闪断）默认以 'error' 事件抛出并崩掉进程（R2 工程 P1）；
+  // 兜底记录即可——坏连接会被池丢弃，后续查询自动重建连接。
+  pool.on('error', (err) => {
+    console.error('PG_POOL_ERROR（空闲连接异常，已由连接池回收）:', err.message);
+  });
   await pool.query('SELECT 1');
   return pool;
 }

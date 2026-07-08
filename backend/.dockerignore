@@ -1,0 +1,6 @@
+node_modules
+dist
+.pgdata
+.pgdata.log
+Dockerfile
+.dockerignore

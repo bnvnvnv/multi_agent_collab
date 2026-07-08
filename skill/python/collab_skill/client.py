@@ -715,6 +715,25 @@ class CollabClient(object):
         """``POST /tasks/{id}/reopen``。何时调用：重开已完成任务（done → ready，需重新 claim）。"""
         return self.post("/tasks/%s/reopen" % task_id, {"reason": reason})
 
+    def unblock_task(self, task_id, note=None):
+        """``POST /tasks/{id}/unblock``。何时调用：阻塞原因已消除（依赖完成 / 升级 Issue 已了结）后
+        解除 blocked，任务恢复到被阻塞前的状态（RESTORE_PREVIOUS）。
+
+        blocked 状态没有其他出口：不调本方法任务会永远停在 blocked。
+        """
+        return self.post("/tasks/%s/unblock" % task_id, {"note": note} if note else {})
+
+    def refresh_context(self, task_id, note=None):
+        """``POST /tasks/{id}/context/refresh``。何时调用：任务被标记 context_stale
+        （上游需求/设计/契约变更）后，确认过新上下文再调用——生成新 ContextSnapshot
+        并把任务恢复到过期前的状态。
+
+        注意：这是 CONTEXT_STALE 的唯一自助恢复出口。重新 get_context_package 只会
+        刷新快照内容，**不会**恢复任务状态；正确顺序是
+        get_context_package（读新上下文）→ refresh_context（确认并恢复）→ 继续开发/提交。
+        """
+        return self.post("/tasks/%s/context/refresh" % task_id, {"note": note} if note else {})
+
     def get_task(self, task_id):
         """``GET /tasks/{id}``。何时调用：读取任务当前状态和版本（SKILL §6.5）。"""
         return self.get("/tasks/%s" % task_id)

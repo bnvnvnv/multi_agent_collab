@@ -1,12 +1,18 @@
+# 团队部署编排（详见 docs/spec/08_operations/01_DEPLOYMENT_GUIDE.md）
+# 密码经 .env 注入（POSTGRES_PASSWORD=...），默认值仅供本机试用。
+# 演示数据默认不注入（seed 含固定 dev-key，生产严禁开启）；
+# 首次初始化演示环境可临时对 backend 设 SEED=true 启动一次后移除。
+
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.4-alpine
     environment:
       POSTGRES_USER: collab
-      POSTGRES_PASSWORD: collab
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-collab}
       POSTGRES_DB: collab
-    ports:
-      - "5432:5432"
+    # 默认不对外发布 5432；需要外部直连时再取消注释
+    # ports:
+    #   - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -14,27 +20,34 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
 
   backend:
     build: ./backend
     environment:
-      DATABASE_URL: postgres://collab:collab@postgres:5432/collab
+      DATABASE_URL: postgres://collab:${POSTGRES_PASSWORD:-collab}@postgres:5432/collab
       PORT: "3000"
-      SEED: "true"
     ports:
       - "3000:3000"
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/v1/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
 
   frontend:
     build: ./frontend
-    environment:
-      VITE_API_BASE_URL: http://localhost:3000/api/v1
     ports:
       - "5173:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   pgdata:

@@ -1,0 +1,97 @@
+# 最小 CI（对应 docs/spec/06_engineering/05_CI_CD_AND_QUALITY_GATES.md 的第一落地版）：
+# typecheck×2 + 后端全量测试 + e2e 九场景 + 前端构建 + skill 离线测试。
+# 后端/e2e 在 Linux 上不用嵌入式 PG（其二进制定位是 Windows 专用），改用服务容器。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_USER: collab
+          POSTGRES_PASSWORD: collab
+          POSTGRES_DB: collab
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U collab"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://collab:collab@localhost:5432/collab
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+        working-directory: backend
+      - run: npm run typecheck
+        working-directory: backend
+      - run: npm test
+        working-directory: backend
+
+  e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_USER: collab
+          POSTGRES_PASSWORD: collab
+          POSTGRES_DB: postgres
+        ports:
+          # e2e harness 探测 localhost:5433（EMBEDDED_PG_PORT 默认值），可达即跳过嵌入式启动
+          - "5433:5432"
+        options: >-
+          --health-cmd "pg_isready -U collab"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: backend
+      - run: npm ci
+        working-directory: e2e
+      - run: npm test
+        working-directory: e2e
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      # build = tsc -b + vite build，覆盖 typecheck
+      - run: npm run build
+        working-directory: frontend
+
+  skill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - run: python -m pytest tests -q
+        working-directory: skill/python

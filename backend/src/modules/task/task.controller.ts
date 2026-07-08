@@ -16,6 +16,8 @@ export const taskRouter = Router();
 const EDITABLE_STATUSES = ['draft', 'changes_requested'];
 /** 领取前必须完成的硬依赖类型（07 §6：depends_on 任务已 done）。 */
 const HARD_DEPENDENCY_TYPES = ['blocks', 'depends_on'];
+/** Issue 已了结的状态（07 §11，与 changeset/agent-context 同口径）。 */
+const ISSUE_SETTLED_STATUSES = ['closed', 'wont_fix', 'duplicate', 'invalid'];
 
 const priorityEnum = z.enum(['low', 'medium', 'high', 'critical']);
 const boundarySchema = z
@@ -574,6 +576,38 @@ taskRouter.post(
         if (blocking.rows.length) {
           throw Errors.invalidState('存在未完成的依赖任务，不能领取', {
             blockingTasks: blocking.rows.map((b) => ({ taskId: b.target_task_id, status: b.status })),
+          });
+        }
+        // 前置（07 §6 / 08 §8.2，R2 P1"列表拦、直连不拦"）：critical 级阻断在动作层强制。
+        // 刻意只拦 critical、不拦 high：失败测试自动产生的 high Issue 必须允许返工者
+        // 重新领取修复，否则租约回收后的失败任务会永久无人可领（claimable 推荐列表仍按
+        // critical+high 的更严口径过滤，列表=推荐、动作=硬规则）。
+        const blockingIssues = (
+          await client.query(
+            `SELECT i.id, i.title, i.status FROM issues i
+             JOIN issue_links il ON il.issue_id = i.id AND il.deleted_at IS NULL
+             WHERE il.target_type = 'task' AND il.target_id = $1
+               AND i.severity = 'critical' AND i.status <> ALL($2)`,
+            [row.id, ISSUE_SETTLED_STATUSES],
+          )
+        ).rows;
+        if (blockingIssues.length) {
+          throw Errors.invalidState('存在未了结的 critical Issue，不能领取', {
+            blockingIssues: blockingIssues.map((i) => ({ issueId: i.id, title: i.title, status: i.status })),
+          });
+        }
+        const criticalConflicts = (
+          await client.query(
+            `SELECT id, conflict_type, area_type, area_identifier FROM conflicts
+             WHERE status = 'open' AND severity = 'critical' AND task_ids @> ARRAY[$1::uuid]`,
+            [row.id],
+          )
+        ).rows;
+        if (criticalConflicts.length) {
+          throw Errors.invalidState('存在未解决的 critical 冲突，不能领取（先 resolve 或 acknowledge 后协调）', {
+            criticalConflicts: criticalConflicts.map((c) => ({
+              conflictId: c.id, conflictType: c.conflict_type, areaType: c.area_type, areaIdentifier: c.area_identifier,
+            })),
           });
         }
         const lease = (

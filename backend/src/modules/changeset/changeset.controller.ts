@@ -8,7 +8,7 @@ import { h, parseBody, parsePagination, listResponse, pathParam } from '../../co
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
-import { checkOutOfScopeAreas, computeUndeclaredAreas } from '../conflict/conflict.controller.js';
+import { checkOutOfScopeAreas, computeUndeclaredAreas, resolveConflictsForTask } from '../conflict/conflict.controller.js';
 import { escalateAndBlockTask, ESCALATION_LIMIT } from '../issue/escalation.js';
 import { getActiveChangeset, requiredCaseLatestRuns, recomputeDeliveryStatus } from './delivery-status.js';
 
@@ -349,6 +349,12 @@ changesetRouter.post(
       await client.query(`UPDATE task_leases SET status = 'released' WHERE task_id = $1 AND status = 'active'`, [
         task.id,
       ]);
+      // 任务离开活跃集 → 自动解除其全部未解决冲突（08 §8 冲突生命周期闭环，R2 P1"冲突只生不灭"）
+      await resolveConflictsForTask(
+        client, req.auth,
+        { id: task.id as string, project_id: task.project_id as string, title: task.title as string },
+        '已完成（done）',
+      );
       await writeTimeline(client, req.auth, {
         projectId: task.project_id as string,
         eventType: 'task.completed',

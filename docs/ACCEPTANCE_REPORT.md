@@ -14,8 +14,8 @@
 
 ## 2. 验收结论
 
-- [x] 通过
-- [ ] 有条件通过
+- [ ] 通过
+- [x] 有条件通过（2026-07-07 R2 对抗审核修订，原结论"通过"，修订理由见文末《R2 复核修订》）
 - [ ] 不通过
 
 结论说明：
@@ -27,6 +27,11 @@ AC-001~AC-108 均有自动化证据，惟 AC-105（Q 版小人动画的视觉表
 AC-106 中"软锁头像徽标"的前端视觉呈现为人工待验项（其余 AC-106 子项已由
 E2E 场景 9 在 API/SSE 层验证）。验收期间发现并修复 2 处产品缺陷、补齐 2 个
 恢复端点（见 §6 与本报告附录），修复后全部测试仍绿。
+
+【R2 修订】上述证据的验证层级为"API 层"：e2e 以 HTTP/原始 SSE 解析驱动，
+不经过浏览器与前端代码。凡以"前端组件在库/前端消费"作为通过依据的条目
+（AC-104 实时刷新、AC-013 画布交互、AC-106 视觉呈现）实际未被端到端验证，
+R2 审核在该盲区发现了浏览器端实时层整体失效等 4 个 P0（均已修复）。
 ```
 
 ## 3. 环境检查
@@ -107,3 +112,21 @@ E2E 场景 9 在 API/SSE 层验证）。验收期间发现并修复 2 处产品�
 1. **租约过期后任务无法重新领取（场景 8 阻塞）**：`modules/task/task.controller.ts` 新增 `sweepExpiredLease` 惰性回收——过期租约置 expired、claimed/in_progress 任务回 ready 并清空 assignee、写 `task.lease_expired` 时间线事件；在 claim 与 GET /tasks/{id} 路径接入。
 2. **画布聚合颜色被历史 ChangeSet 灰色永久压制（场景 2 期望"修复后变绿"失败）**：`modules/graph/aggregate.ts` 任务聚合不再计入 superseded ChangeSet 与 wont_fix/duplicate/invalid 已了结 Issue。
 3. **补齐恢复端点**（blocked/context_stale 无出口）：新增 `POST /tasks/{id}/unblock`（blocked → 恢复 previous_status）与 `POST /tasks/{id}/context/refresh`（context_stale → 恢复 previous_status + 生成新 ContextSnapshot），状态机命令 unblock/refresh_context 原已定义；场景 5 验证 refresh 后可继续提交 ChangeSet。
+
+## 8. R2 复核修订（2026-07-07）
+
+第二轮对抗审核（`docs/ADVERSARIAL_REVIEW_R2.md`）对本报告的复核结论：
+
+**结论由"通过"修订为"有条件通过"**，理由：
+
+1. **验收证据的验证层级未标注**：全部 e2e 为 API 层测试（undici fetch + 手写 SSE 解析），
+   前端消费路径零覆盖。AC-104 以"前端 useEventStream 消费"作为通过证据，但该路径
+   从未被执行过——实际存在命名事件 vs onmessage 不匹配，浏览器端收不到任何事件（R2 P0-3，已修复）。
+2. **AC-106 的"编辑软锁"子项为整体缺失**（后端无锁事件、前端无徽标），不属于"人工待验"
+   而是"未实现"，按 00_START_HERE §5 第 13 项口径不应计入通过。该项仍为遗留（遗留-3）。
+3. R2 在 API 层测试的盲区共实锤 7 个 P0（快照格式分裂、失败态租约孤儿、SSE 失效、
+   画布零连线、节点只投影一次、编辑丢稿、本报告口径失真），已全部修复并补回归测试
+   （backend 107+ 用例、e2e 9/9、typecheck×2、前端构建全绿）。
+
+**后续验收要求**：每条 AC 标注验证层级（模块 / API-e2e / 浏览器端到端 / 人工目检）；
+"组件在库"不得作为交互类 AC 的通过证据；补 1-2 条 Playwright 冒烟兜底 AC-013/104/105/106。
