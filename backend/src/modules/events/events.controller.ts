@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { getPool } from '../../database/db.js';
 import { authMiddleware, assertProjectRole } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
-import { h, parseBody } from '../../common/http.js';
+import { h, parseBody, pathParam } from '../../common/http.js';
 
 /**
  * SSE 实时事件（08_REALTIME_COLLABORATION_DESIGN §8/§10）：
@@ -103,7 +103,7 @@ function ensureTimers(): void {
 }
 
 function stopTimersIfIdle(): void {
-  if (connections.size > 0) return;
+  if (connections.size > 0 || webhookCache.length > 0) return;
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
@@ -142,17 +142,57 @@ function deliver(conn: SseConnection, row: OutboxRow): void {
   conn.res.write(`id: ${row.id}\ndata: ${JSON.stringify({ eventType: row.event_type, ...(row.payload ?? {}) })}\n\n`);
 }
 
-/** 轮询器：pending 事件推给所有活跃连接后置 published（05 §4 Outbox Pattern 的最小实现）。 */
+/* ---------------- Webhook 出口（09_CI_INTEGRATION §8：Jenkins 触发 + 通知桥） ---------------- */
+
+interface WebhookRow { id: string; project_id: string; url: string; secret: string | null; event_prefixes: string[] }
+let webhookCache: WebhookRow[] = [];
+let webhookCacheAt = 0;
+
+async function loadWebhooks(force = false): Promise<void> {
+  if (!force && Date.now() - webhookCacheAt < 30_000) return;
+  webhookCacheAt = Date.now();
+  webhookCache = (
+    await getPool().query(`SELECT id, project_id, url, secret, event_prefixes FROM webhooks WHERE status = 'active'`)
+  ).rows as WebhookRow[];
+}
+
+/** 投递（at-most-once，尽力而为）：5s 超时；secret 存在时带 HMAC-SHA256 签名头供接收方验真。 */
+function deliverWebhook(hook: WebhookRow, row: OutboxRow): void {
+  const body = JSON.stringify({ id: row.id, eventType: row.event_type, ...(row.payload ?? {}) });
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', 'X-Collab-Event': row.event_type };
+  if (hook.secret) {
+    headers['X-Collab-Signature'] = `sha256=${crypto.createHmac('sha256', hook.secret).update(body).digest('hex')}`;
+  }
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 5_000);
+  t.unref?.();
+  void fetch(hook.url, { method: 'POST', headers, body, signal: ctl.signal })
+    .catch((err: unknown) => console.error(`WEBHOOK_DELIVERY_FAILED ${hook.url}:`, (err as Error)?.message))
+    .finally(() => clearTimeout(t));
+}
+
+function matchesHook(hook: WebhookRow, row: OutboxRow): boolean {
+  const eventProject = (row.payload?.projectId as string | undefined) ?? null;
+  if (eventProject && eventProject !== hook.project_id) return false;
+  if (!hook.event_prefixes.length) return true;
+  return hook.event_prefixes.some((p) => row.event_type.startsWith(p));
+}
+
+/** 轮询器：pending 事件推给 SSE 连接 + 注册的 Webhook 后置 published（05 §4 Outbox 最小实现）。 */
 async function pollOutbox(): Promise<void> {
-  if (!connections.size) return;
   try {
+    await loadWebhooks();
+    if (!connections.size && !webhookCache.length) return;
     const rows = (
       await getPool().query(
         `SELECT id, event_type, payload FROM event_outbox WHERE status = 'pending' ORDER BY created_at, id LIMIT 200`,
       )
     ).rows as OutboxRow[];
     if (!rows.length) return;
-    for (const row of rows) for (const conn of connections) deliver(conn, row);
+    for (const row of rows) {
+      for (const conn of connections) deliver(conn, row);
+      for (const hook of webhookCache) if (matchesHook(hook, row)) deliverWebhook(hook, row);
+    }
     await getPool().query(
       `UPDATE event_outbox SET status = 'published', published_at = now() WHERE id = ANY($1::uuid[])`,
       [rows.map((r) => r.id)],
@@ -161,6 +201,72 @@ async function pollOutbox(): Promise<void> {
     // 数据库不可用（如测试收尾）时静默跳过本轮
   }
 }
+
+/** Webhook 注册（admin）：url + 可选 secret + 事件前缀过滤。注册即启动投递轮询。 */
+eventsRouter.post(
+  '/projects/:projectId/webhooks',
+  h(async (req, res) => {
+    const body = parseBody(
+      z.object({
+        url: z.string().url(),
+        secret: z.string().min(8).optional(),
+        eventPrefixes: z.array(z.string().min(1)).default([]),
+      }),
+      req.body,
+    );
+    const projectId = pathParam(req, 'projectId');
+    await assertProjectRole(getPool(), req.auth, projectId, 'admin');
+    const row = (
+      await getPool().query(
+        `INSERT INTO webhooks (project_id, url, secret, event_prefixes, created_by_account_id)
+         VALUES ($1,$2,$3,$4,$5) RETURNING id, project_id, url, event_prefixes, status, created_at`,
+        [projectId, body.url, body.secret ?? null, body.eventPrefixes, req.auth.accountId],
+      )
+    ).rows[0];
+    await loadWebhooks(true);
+    ensureTimers();
+    res.status(201).json({
+      id: row.id, projectId: row.project_id, url: row.url,
+      eventPrefixes: row.event_prefixes, status: row.status, createdAt: row.created_at,
+    });
+  }),
+);
+
+eventsRouter.get(
+  '/projects/:projectId/webhooks',
+  h(async (req, res) => {
+    const projectId = pathParam(req, 'projectId');
+    await assertProjectRole(getPool(), req.auth, projectId, 'read');
+    const rows = (
+      await getPool().query(
+        `SELECT id, project_id, url, event_prefixes, status, created_at FROM webhooks WHERE project_id = $1 ORDER BY created_at`,
+        [projectId],
+      )
+    ).rows;
+    // secret 永不回显
+    res.json({
+      items: rows.map((r) => ({
+        id: r.id, projectId: r.project_id, url: r.url,
+        eventPrefixes: r.event_prefixes, status: r.status, createdAt: r.created_at,
+      })),
+      total: rows.length,
+    });
+  }),
+);
+
+eventsRouter.delete(
+  '/webhooks/:webhookId',
+  h(async (req, res) => {
+    const row = (
+      await getPool().query(`SELECT id, project_id FROM webhooks WHERE id = $1`, [pathParam(req, 'webhookId')])
+    ).rows[0];
+    if (!row) throw Errors.notFound('Webhook', pathParam(req, 'webhookId'));
+    await assertProjectRole(getPool(), req.auth, row.project_id, 'admin');
+    await getPool().query(`UPDATE webhooks SET status = 'disabled' WHERE id = $1`, [row.id]);
+    await loadWebhooks(true);
+    res.json({ id: row.id, status: 'disabled' });
+  }),
+);
 
 async function writePresenceEvent(
   eventType: 'agent.online' | 'agent.offline',

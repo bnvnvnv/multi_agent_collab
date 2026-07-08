@@ -119,3 +119,19 @@ run_url / report_hash / summary / logs / checks(JSONB) / reported_by_* 三元组
 - reportHash 本期仅存证（防篡改锚点），自动核验（拉取报告重算哈希）留待后续；
 - Runner 的身份建议：专用账户 + 专用 Key（scope 至少 `ci_run:create` + 项目 write 角色），
   不复用任何开发 Agent 的 Key。
+
+## 8. 与 Jenkins 等外部 CI 集成（不自研执行器）
+
+本设计是**回调协议**，执行器天生外置。两种接法：
+
+**拉取式（零平台改动）**：Jenkins Pipeline 定时/常驻 stage 用 skill 轮询——
+`get_pending_ci_jobs(projectId)` → 按 `commitShas` checkout 构建测试 →
+`report_ci_result(changesetId, status, commit_sha, run_url=BUILD_URL, ...)`。
+
+**推送式（Webhook，Phase 13）**：`POST /projects/{id}/webhooks` 注册
+`{url: <Jenkins Generic Webhook Trigger 地址>, secret, eventPrefixes: ["changeset."]}`；
+平台 outbox 事件经 HMAC-SHA256 签名（X-Collab-Signature）推给 Jenkins，
+参数化构建取 payload 里的 changesetId/commit，构建完仍回调 ci-runs。
+同一 Webhook 机制也用于通知桥（eventPrefixes 如 ["review.", "issue."] 推 IM）。
+投递语义：at-most-once、5s 超时、失败仅日志——关键流转不依赖 Webhook 送达
+（Jenkins 侧建议保留低频轮询兜底）。

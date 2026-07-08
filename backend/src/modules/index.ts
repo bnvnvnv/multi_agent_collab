@@ -21,6 +21,7 @@ import { eventsRouter, publicEventsRouter } from './events/events.controller.js'
 import { splittingRouter } from './splitting/splitting.controller.js';
 import { testEnvRouter } from './test-env/test-env.controller.js';
 import { ciRouter } from './ci/ci.controller.js';
+import { decisionRouter } from './decision/decision.controller.js';
 
 const BASE = '/api/v1';
 
@@ -55,4 +56,6 @@ export function registerModules(app: Express): void {
   app.use(BASE, testEnvRouter);
   // Phase 11: CI 集成（09_CI_INTEGRATION：机器验证门）
   app.use(BASE, ciRouter);
+  // Phase 13: 决策记录写入口（分布式 Agent 的平台外决策落库）
+  app.use(BASE, decisionRouter);
 }
