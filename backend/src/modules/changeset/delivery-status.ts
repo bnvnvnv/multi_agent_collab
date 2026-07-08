@@ -29,13 +29,16 @@ export async function requiredCaseLatestRuns(
   db: pg.Pool | pg.PoolClient,
   taskId: string,
   changesetId: string,
-): Promise<Array<{ id: string; title: string; latest_status: string | null }>> {
+): Promise<Array<{ id: string; title: string; latest_status: string | null; machine_verifiable: boolean; latest_machine: boolean | null }>> {
   return (
     await db.query(
-      `SELECT tc.id, tc.title,
+      `SELECT tc.id, tc.title, (tc.execution_spec IS NOT NULL) AS machine_verifiable,
               (SELECT tr.status FROM test_runs tr
                 WHERE tr.test_case_id = tc.id AND tr.changeset_id = $2
-                ORDER BY tr.executed_at DESC LIMIT 1) AS latest_status
+                ORDER BY tr.executed_at DESC LIMIT 1) AS latest_status,
+              (SELECT tr.executed_commit_sha IS NOT NULL AND tr.machine_evidence IS NOT NULL FROM test_runs tr
+                WHERE tr.test_case_id = tc.id AND tr.changeset_id = $2
+                ORDER BY tr.executed_at DESC LIMIT 1) AS latest_machine
        FROM test_cases tc
        WHERE tc.task_id = $1 AND tc.is_required AND tc.status = 'active'`,
       [taskId, changesetId],

@@ -322,9 +322,19 @@ changesetRouter.post(
           missingConditions.push('required_tests_passed');
         }
         // CI 门（09_CI_INTEGRATION）：开启 CI 的项目，活跃 ChangeSet 最新 CI 结果必须 passed
-        const ciRequired = (
-          await client.query(`SELECT ci_required FROM projects WHERE id = $1`, [task.project_id])
-        ).rows[0]?.ci_required;
+        const gates = (
+          await client.query(`SELECT ci_required, machine_acceptance_required FROM projects WHERE id = $1`, [
+            task.project_id,
+          ])
+        ).rows[0];
+        // 机器验收门（10_MACHINE_ACCEPTANCE A3：防人工声明旁路）：required×机器可验用例只认带机器证据的 passed
+        if (gates?.machine_acceptance_required) {
+          const pendingMachine = cases.some(
+            (c) => c.machine_verifiable && !(c.latest_status === 'passed' && c.latest_machine === true),
+          );
+          if (pendingMachine) missingConditions.push('machine_acceptance_passed');
+        }
+        const ciRequired = gates?.ci_required;
         if (ciRequired) {
           const latestCi = (
             await client.query(

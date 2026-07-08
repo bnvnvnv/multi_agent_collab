@@ -27,6 +27,7 @@ const MISSING_CONDITION_LABELS: Record<string, string> = {
   critical_high_issues_closed: '存在未关闭的严重/高危问题',
   hard_dependencies_done: '存在未完成的依赖任务',
   ci_passed: 'CI 验证未通过（等待独立 CI Runner 回报）',
+  machine_acceptance_passed: '机器验收未通过（必测用例需由 Acceptance Runner 按契约执行）',
 };
 
 function missingConditionsText(err: ApiError): string | null {

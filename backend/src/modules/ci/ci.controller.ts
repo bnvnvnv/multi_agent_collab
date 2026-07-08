@@ -36,15 +36,28 @@ ciRouter.post(
   '/projects/:projectId/ci-config',
   h(async (req, res) => {
     requireScope(req.auth, 'project', 'update');
-    const body = parseBody(z.object({ ciRequired: z.boolean() }), req.body);
+    const body = parseBody(
+      z
+        .object({
+          ciRequired: z.boolean().optional(),
+          // 机器验收门（10_MACHINE_ACCEPTANCE A3）：required×机器可验用例只认带机器证据的 passed
+          machineAcceptanceRequired: z.boolean().optional(),
+        })
+        .refine((b) => b.ciRequired !== undefined || b.machineAcceptanceRequired !== undefined, {
+          message: '至少提供 ciRequired 或 machineAcceptanceRequired 之一',
+        }),
+      req.body,
+    );
     const projectId = pathParam(req, 'projectId');
     await assertProjectRole(getPool(), req.auth, projectId, 'admin');
     const result = await withTransaction(async (client) => {
       const row = (
-        await client.query(`UPDATE projects SET ci_required = $2 WHERE id = $1 RETURNING id, name, ci_required`, [
-          projectId,
-          body.ciRequired,
-        ])
+        await client.query(
+          `UPDATE projects SET ci_required = COALESCE($2, ci_required),
+             machine_acceptance_required = COALESCE($3, machine_acceptance_required)
+           WHERE id = $1 RETURNING id, name, ci_required, machine_acceptance_required`,
+          [projectId, body.ciRequired ?? null, body.machineAcceptanceRequired ?? null],
+        )
       ).rows[0];
       if (!row) throw Errors.notFound('项目', projectId);
       await writeTimeline(client, req.auth, {
@@ -52,10 +65,10 @@ ciRouter.post(
         eventType: 'project.updated',
         targetType: 'project',
         targetId: projectId,
-        summary: `项目「${row.name}」CI 验证门${body.ciRequired ? '开启' : '关闭'}`,
-        payload: { ciRequired: body.ciRequired },
+        summary: `项目「${row.name}」验证门配置更新（CI:${row.ci_required ? '开' : '关'} / 机器验收:${row.machine_acceptance_required ? '开' : '关'}）`,
+        payload: { ciRequired: row.ci_required, machineAcceptanceRequired: row.machine_acceptance_required },
       });
-      return { id: row.id, ciRequired: row.ci_required };
+      return { id: row.id, ciRequired: row.ci_required, machineAcceptanceRequired: row.machine_acceptance_required };
     });
     res.json(result);
   }),
@@ -96,6 +109,55 @@ ciRouter.get(
           commitShas: r.commit_shas ?? [],
           diffSummary: r.diff_summary ?? null, changedFiles: r.changed_files ?? [],
           submittedAt: r.submitted_at, latestCiStatus: r.latest_ci_status ?? null,
+        })),
+        total,
+        p,
+      ),
+    );
+  }),
+);
+
+/**
+ * Acceptance Runner 工作队列（10_MACHINE_ACCEPTANCE §3）：交付评审/测试阶段的任务中，
+ * 存在 required×机器可验用例、且该用例在活跃 ChangeSet 上还没有"机器执行的 passed"。
+ * Runner 必须按 commitShas 之一部署后执行，回报 TestRun 时带 executedCommitSha + machineEvidence。
+ */
+ciRouter.get(
+  '/acceptance/pending',
+  h(async (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
+    if (!projectId) throw Errors.validation('缺少 projectId 查询参数');
+    await assertProjectRole(getPool(), req.auth, projectId, 'read');
+    const p = parsePagination(req);
+    const pendingCaseExists = `EXISTS (
+      SELECT 1 FROM test_cases tc
+      WHERE tc.task_id = t.id AND tc.is_required AND tc.status = 'active' AND tc.execution_spec IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM test_runs tr
+          WHERE tr.test_case_id = tc.id AND tr.changeset_id = cs.id AND tr.status = 'passed'
+            AND tr.executed_commit_sha IS NOT NULL AND tr.machine_evidence IS NOT NULL))`;
+    const fromWhere = `
+      FROM tasks t
+      JOIN changesets cs ON cs.task_id = t.id AND cs.status <> 'superseded'
+      WHERE t.project_id = $1 AND t.deleted_at IS NULL
+        AND t.status IN ('code_reviewing', 'testing', 'passed') AND ${pendingCaseExists}`;
+    const total = (await getPool().query(`SELECT count(*)::int AS n ${fromWhere}`, [projectId])).rows[0].n;
+    const rows = (
+      await getPool().query(
+        `SELECT t.id AS task_id, t.title, t.status, cs.id AS changeset_id,
+                (SELECT json_agg(cr.commit_sha) FROM commit_records cr WHERE cr.changeset_id = cs.id) AS commit_shas,
+                (SELECT json_agg(json_build_object('testCaseId', tc.id, 'title', tc.title)) FROM test_cases tc
+                  WHERE tc.task_id = t.id AND tc.is_required AND tc.status = 'active' AND tc.execution_spec IS NOT NULL) AS machine_cases
+         ${fromWhere} ORDER BY t.created_at LIMIT $2 OFFSET $3`,
+        [projectId, p.pageSize, p.offset],
+      )
+    ).rows;
+    res.json(
+      listResponse(
+        rows.map((r) => ({
+          taskId: r.task_id, taskTitle: r.title, taskStatus: r.status,
+          changesetId: r.changeset_id, commitShas: r.commit_shas ?? [],
+          machineCases: r.machine_cases ?? [],
         })),
         total,
         p,

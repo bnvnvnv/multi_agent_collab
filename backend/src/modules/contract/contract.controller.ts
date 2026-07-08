@@ -152,6 +152,12 @@ contractRouter.post(
       ).rows[0];
       // freeze 时生成 contract version snapshot（07 §4）
       await writeVersionSnapshot(client, updated, req.auth, '冻结契约');
+      // 机器可验收标记（10_MACHINE_ACCEPTANCE §2）：api 契约且规格含 method/path/request/responseSchema
+      // 四要素才可被 Acceptance Runner 执行；只标记不阻断（存量契约不卡死）
+      const sj = (updated.schema_json ?? {}) as Record<string, unknown>;
+      const machineVerifiable =
+        updated.contract_type === 'api' && !!sj.method && !!sj.path && !!sj.requestSchema && !!sj.responseSchema;
+      await client.query(`UPDATE contracts SET machine_verifiable = $2 WHERE id = $1`, [row.id, machineVerifiable]);
       await writeTimeline(client, req.auth, {
         projectId: row.project_id,
         eventType: 'contract.frozen',

@@ -32,6 +32,7 @@ function toTestCase(r: Record<string, unknown>) {
     title: r.title, description: r.description ?? null, preconditions: r.preconditions ?? null,
     steps: r.steps_json ?? [], expectedResult: r.expected_result ?? null,
     priority: r.priority, isRequired: r.is_required, status: r.status, createdAt: r.created_at,
+    executionSpec: r.execution_spec ?? null,
   };
 }
 
@@ -42,6 +43,8 @@ function toTestRun(r: Record<string, unknown>) {
     actualResult: r.actual_result ?? null, failureReason: r.failure_reason ?? null,
     reproduceCommand: r.reproduce_command ?? null, environment: r.environment ?? null,
     logs: r.logs ?? null, executedAt: r.executed_at,
+    executedCommitSha: r.executed_commit_sha ?? null,
+    machineEvidence: r.machine_evidence ?? null,
   };
 }
 
@@ -61,23 +64,68 @@ testingRouter.post(
         acceptanceCriteriaId: z.string().optional(),
         priority: priorityEnum.default('medium'),
         isRequired: z.boolean().default(true),
+        // 机器可执行规格（10_MACHINE_ACCEPTANCE §2）：calls 只允许引用任务锁定的契约（A5 防任意调用）
+        executionSpec: z
+          .object({
+            snapshotId: z.string().optional(),
+            calls: z
+              .array(
+                z.object({
+                  contractId: z.string().uuid(),
+                  name: z.string().optional(),
+                  input: z
+                    .object({
+                      pathParams: z.record(z.string()).optional(),
+                      query: z.record(z.string()).optional(),
+                      body: z.unknown().optional(),
+                    })
+                    .default({}),
+                  expect: z.object({
+                    status: z.number().int(),
+                    bodyAssert: z
+                      .array(z.object({ path: z.string().min(1), equals: z.unknown().optional(), exists: z.boolean().optional() }))
+                      .default([]),
+                  }),
+                  save: z.record(z.string()).optional(),
+                }),
+              )
+              .min(1),
+          })
+          .optional(),
       }),
       req.body,
     );
     const { result } = await withIdempotency(req, 'test-case:create', async (client) => {
         const task = await loadTask(client, pathParam(req, 'taskId'));
         await assertProjectRole(client, req.auth, task.project_id, 'write');
+        if (body.executionSpec) {
+          // A5：executionSpec 只能引用任务锁定契约——path 取冻结契约、baseUrl 取测试环境，作者无法指定目标地址
+          const linked = new Set(
+            (
+              await client.query(
+                `SELECT contract_id FROM task_contract_links WHERE task_id = $1 AND deleted_at IS NULL`,
+                [task.id],
+              )
+            ).rows.map((r) => r.contract_id as string),
+          );
+          const illegal = body.executionSpec.calls.filter((c) => !linked.has(c.contractId));
+          if (illegal.length) {
+            throw Errors.validation('executionSpec 引用了任务未锁定的契约', {
+              illegalContractIds: illegal.map((c) => c.contractId),
+            });
+          }
+        }
         const row = (
           await client.query(
             `INSERT INTO test_cases (project_id, task_id, requirement_id, feature_id, acceptance_criteria_id,
-               title, description, preconditions, steps_json, expected_result, priority, is_required,
+               title, description, preconditions, steps_json, expected_result, priority, is_required, execution_spec,
                created_by_account_id, created_by_api_key_id, created_by_agent_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
             [
               task.project_id, task.id, body.requirementId ?? null, body.featureId ?? null,
               body.acceptanceCriteriaId ?? null, body.title, body.description ?? null,
               body.preconditions ?? null, JSON.stringify(body.steps), body.expectedResult,
-              body.priority, body.isRequired,
+              body.priority, body.isRequired, body.executionSpec ? JSON.stringify(body.executionSpec) : null,
               req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
             ],
           )
@@ -130,6 +178,9 @@ testingRouter.post(
         logs: z.string().optional(),
         // failed/blocked 自动建 Issue 的严重级别
         severity: priorityEnum.default('high'),
+        // 机器执行证据（10_MACHINE_ACCEPTANCE A2/A3）：两者齐备才计为"机器执行"
+        executedCommitSha: z.string().min(7).optional(),
+        machineEvidence: z.record(z.unknown()).optional(),
       }),
       req.body,
     );
@@ -152,16 +203,33 @@ testingRouter.post(
         ) {
           throw Errors.selfReviewForbidden();
         }
+        // 执行绑定（10_MACHINE_ACCEPTANCE A2）：声明的执行 commit 必须属于该 ChangeSet 的提交集合，
+        // 防止对着环境里的旧版本/别的代码跑完把结果记到这个变更集头上
+        if (body.executedCommitSha) {
+          const match = (
+            await client.query(`SELECT 1 FROM commit_records WHERE changeset_id = $1 AND commit_sha = $2`, [
+              cs.id,
+              body.executedCommitSha,
+            ])
+          ).rows[0];
+          if (!match) {
+            throw Errors.conflict('EXECUTION_COMMIT_MISMATCH', '执行的 commit 不属于该 ChangeSet 声明的提交集合', {
+              reportedSha: body.executedCommitSha,
+            });
+          }
+        }
         const run = (
           await client.query(
             `INSERT INTO test_runs (project_id, test_case_id, task_id, changeset_id, status,
                actual_result, failure_reason, reproduce_command, environment, logs,
+               executed_commit_sha, machine_evidence,
                executed_by_account_id, executed_by_api_key_id, executed_by_agent_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
             [
               task.project_id, testCase.id, task.id, cs.id, body.status,
               body.actualResult ?? null, body.failureReason ?? null, body.reproduceCommand ?? null,
               body.environment ?? null, body.logs ?? null,
+              body.executedCommitSha ?? null, body.machineEvidence ? JSON.stringify(body.machineEvidence) : null,
               req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
             ],
           )
