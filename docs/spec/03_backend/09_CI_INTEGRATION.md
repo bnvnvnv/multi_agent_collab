@@ -95,7 +95,23 @@ run_url / report_hash / summary / logs / checks(JSONB) / reported_by_* 三元组
 同一 ChangeSet 可多行（running→终态、重跑），**最新一行为准**。
 `projects.ci_required BOOLEAN DEFAULT false`。
 
-## 6. 降级与边界
+## 6. 执行绑定：如何确保"跑的就是这个变更集的代码"
+
+三层绑定，逐层回答"结果凭什么算数"：
+
+1. **代码绑定（强，已实现）**：`/ci/pending` 返回 ChangeSet 声明的 `commitShas`，Runner
+   **必须按 sha checkout**（禁止按分支最新——分支可能已前进）；回报时必填 `commitSha`，
+   服务端校验其属于该 ChangeSet 的 commit 集合，不匹配 409 `CI_COMMIT_MISMATCH`。
+   git sha 是内容寻址的：按 sha checkout 到的代码内容在数学上不可伪造，
+   这把"执行的代码 = 变更集声明的代码"钉死。
+2. **执行存证（中，已实现存证、未实现核验）**：runUrl（外部系统可核对）、
+   reportHash（报告防篡改锚点）、checks 明细落库；自动核验（拉取报告重算哈希、
+   Runner HMAC 签名）留待后续。
+3. **任务对应（分层设计）**：CI 验证的是**仓库级**回归（构建 + 全量测试套件），
+   任务级 required 验收用例仍由 TestRun 承载——两道门叠加，CI passed 不豁免必测用例；
+   "CI checks 自动映射 testCase 并落 TestRun"留待后续。
+
+## 7. 降级与边界
 
 - Runner 宕机：任务停在 ci_running（可观测：画布黄色 + next-actions wait_ci），人类可在
   ci-config 关闭 CI 门放行（关闭后推导立即越过 CI 门），恢复后再开启；

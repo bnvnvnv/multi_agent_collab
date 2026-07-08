@@ -751,13 +751,17 @@ class CollabClient(object):
         return self.get("/ci/pending", {"projectId": project_id})
 
     def report_ci_result(
-        self, changeset_id, status,
+        self, changeset_id, status, commit_sha,
         run_url=None, report_hash=None, summary=None, logs=None, checks=None, severity=None,
     ):
         """``POST /changesets/{id}/ci-runs``。何时调用：CI Runner 执行完构建/测试后回报结果。
 
         status：running（宣告开跑）/ passed（任务越过 CI 门进入评审）/
         failed（任务回 in_progress 并自动创建 Issue，severity 默认 high）。
+
+        执行绑定（必填 commit_sha）：Runner 必须按 get_pending_ci_jobs 返回的 commitShas
+        之一 checkout 执行，并在此回报同一 sha——服务端校验 sha 属于该 ChangeSet 声明的
+        提交集合，不匹配返回 409 CI_COMMIT_MISMATCH。切勿按分支最新代码跑（分支可能已前进）。
         护栏：不得回报自己提交的 ChangeSet（SELF_REVIEW_FORBIDDEN）——CI Runner
         必须是独立身份（专用账户/Key），不复用开发 Agent 的凭证。
         建议带 run_url（外部系统可核对）与 report_hash（报告防篡改锚点）。
@@ -766,6 +770,7 @@ class CollabClient(object):
             "/changesets/%s/ci-runs" % changeset_id,
             {
                 "status": status,
+                "commitSha": commit_sha,
                 "runUrl": run_url,
                 "reportHash": report_hash,
                 "summary": summary,

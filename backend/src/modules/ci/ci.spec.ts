@@ -47,30 +47,43 @@ describe('CI 集成（09_CI_INTEGRATION）', () => {
     const cs1 = await submitChangeset(app, task.id, contextSnapshotId, { ciStatus: 'passed' });
     expect(cs1.taskStatus).toBe('ci_running');
     expect(cs1.ciStatus).toBe('pending');
+    const sha1 = cs1.commits[0].sha as string;
 
     // 2. complete 被 CI 门拦截：missingConditions 含 ci_passed
     const gated = await request(app).post(`/api/v1/tasks/${task.id}/complete`).set(DEV_AUTH);
     expect(gated.status).toBe(409);
     expect(gated.body.details.missingConditions).toContain('ci_passed');
 
-    // 3. Runner 工作队列可见该 ChangeSet
+    // 3. Runner 工作队列可见该 ChangeSet，并携带必须 checkout 的 commit 集合
     const pending = await request(app).get('/api/v1/ci/pending').query({ projectId }).set(ciRunner.auth);
     expect(pending.status).toBe(200);
-    expect(pending.body.items.some((j: { changesetId: string }) => j.changesetId === cs1.id)).toBe(true);
+    const job = pending.body.items.find((j: { changesetId: string }) => j.changesetId === cs1.id);
+    expect(job).toBeTruthy();
+    expect(job.commitShas).toContain(sha1);
 
     // 4. 提交者不能给自己的 ChangeSet 回报 CI 结果（独立身份护栏）
     const selfReport = await request(app)
       .post(`/api/v1/changesets/${cs1.id}/ci-runs`)
       .set(DEV_AUTH)
-      .send({ status: 'passed' });
+      .send({ status: 'passed', commitSha: sha1 });
     expect(selfReport.status).toBe(403);
     expect(selfReport.body.code).toBe('SELF_REVIEW_FORBIDDEN');
+
+    // 4b. 执行绑定：回报的 commit 不属于该 ChangeSet 声明集合 → 409 CI_COMMIT_MISMATCH
+    //（防 Runner 跑了分支最新/别的代码把结果记到这个变更集头上）
+    const mismatch = await request(app)
+      .post(`/api/v1/changesets/${cs1.id}/ci-runs`)
+      .set(ciRunner.auth)
+      .send({ status: 'passed', commitSha: 'deadbeef-not-in-changeset' });
+    expect(mismatch.status).toBe(409);
+    expect(mismatch.body.code).toBe('CI_COMMIT_MISMATCH');
+    expect(mismatch.body.details.declaredShas).toContain(sha1);
 
     // 5. Runner 宣告开跑（running）：任务保持 ci_running
     const running = await request(app)
       .post(`/api/v1/changesets/${cs1.id}/ci-runs`)
       .set(ciRunner.auth)
-      .send({ status: 'running', runUrl: 'https://ci.local/run/1' });
+      .send({ status: 'running', commitSha: sha1, runUrl: 'https://ci.local/run/1' });
     expect(running.status).toBe(201);
     expect(running.body.taskStatus).toBe('ci_running');
 
@@ -80,6 +93,7 @@ describe('CI 集成（09_CI_INTEGRATION）', () => {
       .set(ciRunner.auth)
       .send({
         status: 'failed',
+        commitSha: sha1,
         runUrl: 'https://ci.local/run/1',
         summary: '单元测试 3 failed',
         logs: 'FAIL src/pay.spec.ts > 优惠券过期用例',
@@ -105,18 +119,20 @@ describe('CI 集成（09_CI_INTEGRATION）', () => {
     const cs2 = await submitChangeset(app, task.id, contextSnapshotId);
     expect(cs2.taskStatus).toBe('ci_running');
 
-    // 8. CI 通过（带外部可核对证据）：任务越过 CI 门进入 code_reviewing
+    // 8. CI 通过（带执行 commit 与外部可核对证据）：任务越过 CI 门进入 code_reviewing
     const passed = await request(app)
       .post(`/api/v1/changesets/${cs2.id}/ci-runs`)
       .set(ciRunner.auth)
       .send({
         status: 'passed',
+        commitSha: cs2.commits[0].sha,
         runUrl: 'https://ci.local/run/2',
         reportHash: 'sha256:abcdef0123456789',
         checks: [{ name: 'unit', status: 'passed' }, { name: 'build', status: 'passed' }],
       });
     expect(passed.status).toBe(201);
     expect(passed.body.taskStatus).toBe('code_reviewing');
+    expect(passed.body.commitSha).toBe(cs2.commits[0].sha);
 
     // 9. 评审通过 + 必测用例通过 → complete 成功（五条件 + ci_passed 全满足）
     const review = await request(app)
@@ -154,7 +170,7 @@ describe('CI 集成（09_CI_INTEGRATION）', () => {
     const passed = await request(app)
       .post(`/api/v1/changesets/${cs.id}/ci-runs`)
       .set(ciRunner.auth)
-      .send({ status: 'passed', runUrl: 'https://ci.local/run/3' });
+      .send({ status: 'passed', commitSha: cs.commits[0].sha, runUrl: 'https://ci.local/run/3' });
     expect(passed.status).toBe(201);
     expect(['testing', 'passed']).toContain(passed.body.taskStatus);
   });

@@ -25,7 +25,8 @@ const runStatusEnum = z.enum(['running', 'passed', 'failed']);
 function toCiRun(r: Record<string, unknown>) {
   return {
     id: r.id, projectId: r.project_id, changesetId: r.changeset_id, taskId: r.task_id,
-    status: r.status, runUrl: r.run_url ?? null, reportHash: r.report_hash ?? null,
+    status: r.status, commitSha: r.commit_sha ?? null,
+    runUrl: r.run_url ?? null, reportHash: r.report_hash ?? null,
     summary: r.summary ?? null, checks: r.checks ?? [], createdAt: r.created_at,
   };
 }
@@ -80,7 +81,8 @@ ciRouter.get(
         `SELECT cs.id, cs.task_id, cs.repository_id, cs.branch, cs.diff_summary, cs.changed_files,
                 cs.submitted_at, t.title AS task_title,
                 (SELECT r.status FROM ci_runs r WHERE r.changeset_id = cs.id
-                  ORDER BY r.created_at DESC LIMIT 1) AS latest_ci_status
+                  ORDER BY r.created_at DESC LIMIT 1) AS latest_ci_status,
+                (SELECT json_agg(cr.commit_sha) FROM commit_records cr WHERE cr.changeset_id = cs.id) AS commit_shas
          ${fromWhere} ORDER BY cs.submitted_at LIMIT $2 OFFSET $3`,
         [projectId, p.pageSize, p.offset],
       )
@@ -90,6 +92,8 @@ ciRouter.get(
         rows.map((r) => ({
           changesetId: r.id, taskId: r.task_id, taskTitle: r.task_title,
           repositoryId: r.repository_id ?? null, branch: r.branch,
+          // Runner 必须按其中的 sha checkout 执行并在回报时带上（勿按 branch 最新跑）
+          commitShas: r.commit_shas ?? [],
           diffSummary: r.diff_summary ?? null, changedFiles: r.changed_files ?? [],
           submittedAt: r.submitted_at, latestCiStatus: r.latest_ci_status ?? null,
         })),
@@ -112,6 +116,8 @@ ciRouter.post(
     const body = parseBody(
       z.object({
         status: runStatusEnum,
+        // 执行绑定（09 §7）：必须声明所执行的 commit sha；服务端校验其属于该 ChangeSet 的 commit 集合
+        commitSha: z.string().min(7),
         runUrl: z.string().optional(),
         reportHash: z.string().optional(),
         summary: z.string().optional(),
@@ -140,14 +146,32 @@ ciRouter.post(
       ) {
         throw Errors.selfReviewForbidden();
       }
+      // 执行绑定（09 §7）：回报的 commit 必须属于该 ChangeSet 声明的 commit 集合——
+      // 防止 Runner 跑了分支最新/跑错代码后把结果记到这个变更集头上。
+      // git sha 内容寻址保证：Runner 按此 sha checkout 到的代码内容不可伪造。
+      const commitMatch = (
+        await client.query(`SELECT 1 FROM commit_records WHERE changeset_id = $1 AND commit_sha = $2`, [
+          cs.id,
+          body.commitSha,
+        ])
+      ).rows[0];
+      if (!commitMatch) {
+        const declared = (
+          await client.query(`SELECT commit_sha FROM commit_records WHERE changeset_id = $1`, [cs.id])
+        ).rows.map((r) => r.commit_sha);
+        throw Errors.conflict('CI_COMMIT_MISMATCH', 'CI 执行的 commit 不属于该 ChangeSet 声明的提交集合', {
+          reportedSha: body.commitSha,
+          declaredShas: declared,
+        });
+      }
 
       const run = (
         await client.query(
-          `INSERT INTO ci_runs (project_id, changeset_id, task_id, status, run_url, report_hash,
+          `INSERT INTO ci_runs (project_id, changeset_id, task_id, status, commit_sha, run_url, report_hash,
              summary, logs, checks, reported_by_account_id, reported_by_api_key_id, reported_by_agent_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
           [
-            cs.project_id, cs.id, task.id, body.status, body.runUrl ?? null, body.reportHash ?? null,
+            cs.project_id, cs.id, task.id, body.status, body.commitSha, body.runUrl ?? null, body.reportHash ?? null,
             body.summary ?? null, body.logs ?? null, JSON.stringify(body.checks),
             req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
           ],
