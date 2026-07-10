@@ -50,8 +50,13 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
   /** Issue 解决说明输入区 */
   const [resolving, setResolving] = useState(false);
   const [resolution, setResolution] = useState('');
+  /** 重新打开（D2 可重做）/ 人工暂停（§9.6）的原因输入区 */
+  const [reopening, setReopening] = useState(false);
+  const [reopenReason, setReopenReason] = useState('');
+  const [pausing, setPausing] = useState(false);
+  const [pauseReason, setPauseReason] = useState('');
 
-  /** 动作成功后：失效详情/画布/时间线，一律以后端为准 */
+  /** 动作成功后：失效详情/画布/时间线/任务池，一律以后端为准 */
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ['entity'] });
     queryClient.invalidateQueries({ queryKey: ['canvas'] });
@@ -59,6 +64,8 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
     queryClient.invalidateQueries({ queryKey: ['requirements'] });
     queryClient.invalidateQueries({ queryKey: ['task-related', entityId] });
     queryClient.invalidateQueries({ queryKey: ['issue', entityId] });
+    queryClient.invalidateQueries({ queryKey: ['work-queue'] });
+    queryClient.invalidateQueries({ queryKey: ['project-stats'] });
   };
 
   const action = useMutation({
@@ -67,8 +74,12 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
       toast(`「${input.label}」已执行`, 'success');
       setRejecting(false);
       setResolving(false);
+      setReopening(false);
+      setPausing(false);
       setComments('');
       setResolution('');
+      setReopenReason('');
+      setPauseReason('');
       invalidate();
     },
     onError: (err, input) => {
@@ -114,6 +125,15 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
     }
   }
 
+  // 重新打开（UI 重设计 §9.5，D2 可重做）：done 的需求/功能点/任务回到工作态
+  if ((entityType === 'requirement' || entityType === 'feature' || entityType === 'task') && s === 'done') {
+    buttons.push(
+      <button key="reopen" className="btn btn--sm" disabled={busy} onClick={() => setReopening((v) => !v)}>
+        重新打开
+      </button>,
+    );
+  }
+
   if (entityType === 'design' && s === 'approved') {
     buttons.push(
       <button key="freeze" className="btn btn--sm" disabled={busy}
@@ -150,6 +170,14 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
             }
           }}>
           释放任务
+        </button>,
+      );
+    }
+    // 人工暂停（UI 重设计 §9.6）：交付链路中的任务可被协调者按下暂停键
+    if (['ready', 'claimed', 'in_progress', 'changeset_submitted', 'ci_running', 'code_reviewing', 'testing', 'test_failed', 'review_failed'].includes(s)) {
+      buttons.push(
+        <button key="block" className="btn btn--sm" disabled={busy} onClick={() => setPausing((v) => !v)}>
+          暂停
         </button>,
       );
     }
@@ -263,6 +291,54 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
               确认打回
             </button>
             <button className="btn btn--sm" disabled={busy} onClick={() => setRejecting(false)}>取消</button>
+          </div>
+        </div>
+      )}
+
+      {/* 重新打开：原因入时间线（D2 可审核）；任务重开会作废旧变更集证据链 */}
+      {reopening && (
+        <div className="drawer__actions-form">
+          <textarea
+            className="input form-textarea drawer__actions-textarea"
+            placeholder={
+              entityType === 'task'
+                ? '重开原因（建议填写）：重开将作废现有变更集证据链，任务回到就绪待领取…'
+                : '重开原因（建议填写）：说明为什么需要重做…'
+            }
+            value={reopenReason}
+            onChange={(e) => setReopenReason(e.target.value)}
+          />
+          <div className="drawer__actions-row">
+            <button
+              className="btn btn--sm btn--danger"
+              disabled={busy}
+              onClick={() => run('重新打开', () => api.reopenEntity(entityType, entityId, reopenReason.trim() || undefined))}
+            >
+              确认重开
+            </button>
+            <button className="btn btn--sm" disabled={busy} onClick={() => setReopening(false)}>取消</button>
+          </div>
+        </div>
+      )}
+
+      {/* 人工暂停：原因入时间线；租约保持，解除后原持有者继续 */}
+      {pausing && (
+        <div className="drawer__actions-form">
+          <textarea
+            className="input form-textarea drawer__actions-textarea"
+            placeholder="暂停原因（建议填写）：如 等待合规确认 / 上游接口未定…"
+            value={pauseReason}
+            onChange={(e) => setPauseReason(e.target.value)}
+          />
+          <div className="drawer__actions-row">
+            <button
+              className="btn btn--sm btn--danger"
+              disabled={busy}
+              onClick={() => run('暂停任务', () => api.blockTask(entityId, pauseReason.trim() || undefined))}
+            >
+              确认暂停
+            </button>
+            <button className="btn btn--sm" disabled={busy} onClick={() => setPausing(false)}>取消</button>
           </div>
         </div>
       )}

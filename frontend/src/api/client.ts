@@ -10,6 +10,7 @@ import type {
   CanvasData,
   ChangeRequest,
   ChangeSet,
+  ClaimNextResponse,
   Conflict,
   DesignDoc,
   EntityDetail,
@@ -18,13 +19,17 @@ import type {
   Issue,
   ListResponse,
   Project,
+  ProjectStats,
   RegisterResponse,
   Requirement,
   Review,
   StreamTokenResponse,
   Task,
+  TaskIssueItem,
   TestRun,
   TimelineEvent,
+  WorkQueueResponse,
+  WorkType,
 } from './types';
 
 export const API_BASE = '/api/v1';
@@ -141,6 +146,11 @@ export function createProject(name: string, description?: string): Promise<Proje
   return request('/projects', { method: 'POST', body: { name, description } });
 }
 
+/** 驾驶舱统计：健康度计数 + 需要处理清单（UI 重设计 §9.3） */
+export function getProjectStats(projectId: string): Promise<ProjectStats> {
+  return request(`/projects/${encodeURIComponent(projectId)}/stats`);
+}
+
 /* ------------------------------ 需求与任务 ------------------------------ */
 
 export function listRequirements(projectId: string): Promise<ListResponse<Requirement>> {
@@ -162,6 +172,10 @@ export function getRequirement(id: string): Promise<Requirement> {
 
 export function listTasks(projectId: string): Promise<ListResponse<Task>> {
   return request('/tasks', { query: { projectId, pageSize: 100 } });
+}
+
+export function listFeatures(projectId: string): Promise<ListResponse<Feature>> {
+  return request('/features', { query: { projectId, pageSize: 100 } });
 }
 
 export function getTask(id: string): Promise<Task> {
@@ -243,6 +257,11 @@ export function listIssues(params: {
   pageSize?: number;
 }): Promise<ListResponse<Issue>> {
   return request('/issues', { query: { pageSize: 50, ...params } });
+}
+
+/** 任务关联 Issue（按 issue_links，覆盖评审打回/CI 失败等全部来源，UI 重设计 §9.2） */
+export function listTaskIssues(taskId: string): Promise<{ taskId: string; items: TaskIssueItem[] }> {
+  return request(`/tasks/${encodeURIComponent(taskId)}/issues`);
 }
 
 /** 任务的测试执行列表（最新在前） */
@@ -346,6 +365,42 @@ export function refreshTaskContext(id: string, note?: string): Promise<unknown> 
   return request(`/tasks/${encodeURIComponent(id)}/context/refresh`, { method: 'POST', body: note ? { note } : {} });
 }
 
+/** 重新打开（D2 可重做）：requirement / feature / task 的 done → 回到工作态 */
+export function reopenEntity(entityType: string, id: string, reason?: string): Promise<unknown> {
+  const seg = ENTITY_PATH[(entityType ?? '').toLowerCase()];
+  if (!seg) return Promise.reject(new ApiError('UNSUPPORTED_ENTITY', `暂不支持重新打开 ${entityType}`, {}, 0));
+  return request(`/${seg}/${encodeURIComponent(id)}/reopen`, { method: 'POST', body: reason ? { reason } : {} });
+}
+
+/** 人工暂停任务（活跃状态 → blocked，UI 重设计 §9.6） */
+export function blockTask(id: string, reason?: string): Promise<unknown> {
+  return request(`/tasks/${encodeURIComponent(id)}/block`, { method: 'POST', body: reason ? { reason } : {} });
+}
+
+/* ------------------------- 统一任务池（§9.1：work-queue + claim-next） ------------------------- */
+
+export function getWorkQueue(projectId: string): Promise<WorkQueueResponse> {
+  return request('/agent/work-queue', { query: { projectId } });
+}
+
+/** 领取下一件 / 领取指定工作项（targetId）；响应即领取凭据卡数据 */
+export function claimNextWork(input: {
+  projectId: string;
+  workTypes?: WorkType[];
+  targetId?: string;
+  leaseMinutes?: number;
+}): Promise<ClaimNextResponse> {
+  return request('/agent/work-queue/claim-next', { method: 'POST', body: input });
+}
+
+/** 释放非 dev 工种的工作占用（dev 走 releaseTask） */
+export function releaseWorkAssignment(assignmentId: string): Promise<unknown> {
+  return request(`/agent/work-queue/assignments/${encodeURIComponent(assignmentId)}/release`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
 /* ------------------------- 冲突治理与变更请求（人类审批） ------------------------- */
 
 export function listConflicts(projectId: string, status?: string): Promise<ListResponse<Conflict>> {
@@ -402,6 +457,14 @@ export function updateCanvasNodePosition(
     method: 'PATCH',
     body: { position, x: position.x, y: position.y },
   });
+}
+
+/** 批量保存画布布局（自动分层布局落库：layoutType + 节点坐标） */
+export function updateCanvasLayout(
+  canvasViewId: string,
+  input: { layoutType?: string; nodes: Array<{ nodeId: string; x: number; y: number }> },
+): Promise<unknown> {
+  return request(`/canvas/views/${encodeURIComponent(canvasViewId)}/layout`, { method: 'PATCH', body: input });
 }
 
 export function getRequirementGraph(requirementId: string): Promise<GraphData> {

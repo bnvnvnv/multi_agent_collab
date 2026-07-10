@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, type AuthContext } from '../../common/auth.js';
+import { requireScope, assertProjectRole, assertNotSameActor, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
@@ -145,9 +145,10 @@ contractRouter.post(
       const target = assertTransition('contract', row.status, 'freeze');
       const updated = (
         await client.query(
-          `UPDATE contracts SET status = $2, version = version + 1, updated_by_account_id = $3, updated_at = now()
+          `UPDATE contracts SET status = $2, version = version + 1, updated_by_account_id = $3,
+             updated_by_api_key_id = $4, updated_by_agent_id = $5, updated_at = now()
            WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId],
+          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
         )
       ).rows[0];
       // freeze 时生成 contract version snapshot（07 §4）
@@ -215,7 +216,8 @@ contractRouter.patch(
       const updated = (
         await client.query(
           `UPDATE contracts SET name = $2, markdown = $3, schema_json = $4, status = $5,
-             version = version + 1, updated_by_account_id = $6, updated_at = now()
+             version = version + 1, updated_by_account_id = $6, updated_by_api_key_id = $7,
+             updated_by_agent_id = $8, updated_at = now()
            WHERE id = $1 RETURNING *`,
           [
             row.id,
@@ -224,6 +226,8 @@ contractRouter.patch(
             JSON.stringify(body.schemaJson ?? row.schema_json ?? {}),
             nextStatus,
             req.auth.accountId,
+            req.auth.apiKeyId,
+            req.auth.agentId,
           ],
         )
       ).rows[0];
@@ -254,11 +258,12 @@ contractRouter.post(
       const row = await loadContract(client, pathParam(req, 'contractId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       const target = assertTransition('contract', row.status, 'submit_review');
-      // updated_by_account_id 记录提交人，approve 时用于自评审校验
+      // updated_by_* 三元组记录提交人，approve 时按项目隔离粒度做自评审校验（D1）
       const updated = (
         await client.query(
-          `UPDATE contracts SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId],
+          `UPDATE contracts SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
+             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
         )
       ).rows[0];
       await writeTimeline(client, req.auth, {
@@ -284,15 +289,16 @@ contractRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadContract(client, pathParam(req, 'contractId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
-      // 评审人不能是提交人（SELF_REVIEW_FORBIDDEN）
-      if (row.updated_by_account_id && row.updated_by_account_id === req.auth.accountId) {
-        throw Errors.selfReviewForbidden();
-      }
+      // 评审人不能是提交人（SELF_REVIEW_FORBIDDEN），粒度按项目 review_isolation（D1）
+      await assertNotSameActor(client, row.project_id, {
+        accountId: row.updated_by_account_id, apiKeyId: row.updated_by_api_key_id, agentId: row.updated_by_agent_id,
+      }, req.auth);
       const target = assertTransition('contract', row.status, 'approve');
       const updated = (
         await client.query(
-          `UPDATE contracts SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId],
+          `UPDATE contracts SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
+             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
         )
       ).rows[0];
       await writeTimeline(client, req.auth, {

@@ -104,6 +104,50 @@ export function requireScope(auth: AuthContext, resource: string, action: string
   throw Errors.forbidden(`API Key 缺少权限 ${resource}:${action}`, { required: `${resource}:${action}` });
 }
 
+/** 自评隔离粒度（D1，projects.review_isolation）：agent 最宽（默认）→ account 最严。 */
+export type ReviewIsolation = 'agent' | 'api_key' | 'account';
+
+/** 提交人/处理人三元组（changeset submitted_by_* / 文档 updated_by_* / issue resolvedBy*）。 */
+export interface ActorTriple {
+  accountId: unknown;
+  apiKeyId: unknown;
+  agentId: unknown;
+}
+
+export async function getReviewIsolation(db: Queryable, projectId: string): Promise<ReviewIsolation> {
+  const row = (await db.query(`SELECT review_isolation FROM projects WHERE id = $1`, [projectId])).rows[0];
+  return (row?.review_isolation as ReviewIsolation) ?? 'agent';
+}
+
+/**
+ * 按隔离粒度判定"同一执行者"（不得测试/评审/批准自己提交的内容）：
+ * - agent：仅同一 Agent 身份算同人；双方都未声明 Agent 时退化比较 API Key
+ *   （否则同一裸 Key 提交又评审就绕过了护栏）；
+ * - api_key：同 Key 或同 Agent 算同人（一个 Key 下的多个 Agent 视为一个信任单元）；
+ * - account：三元组任一相同即同人（历史行为，最严）。
+ */
+export function isSameActor(isolation: ReviewIsolation, submitter: ActorTriple, auth: AuthContext): boolean {
+  const sameAgent = submitter.agentId != null && submitter.agentId === auth.agentId;
+  if (isolation === 'agent') {
+    return sameAgent || (submitter.agentId == null && auth.agentId == null && submitter.apiKeyId === auth.apiKeyId);
+  }
+  const sameKey = submitter.apiKeyId != null && submitter.apiKeyId === auth.apiKeyId;
+  if (isolation === 'api_key') return sameAgent || sameKey;
+  return sameAgent || sameKey || (submitter.accountId != null && submitter.accountId === auth.accountId);
+}
+
+/** 读项目隔离粒度并校验，不通过抛 SELF_REVIEW_FORBIDDEN。 */
+export async function assertNotSameActor(
+  db: Queryable,
+  projectId: string,
+  submitter: ActorTriple,
+  auth: AuthContext,
+): Promise<void> {
+  if (isSameActor(await getReviewIsolation(db, projectId), submitter, auth)) {
+    throw Errors.selfReviewForbidden();
+  }
+}
+
 const ROLE_LEVEL: Record<string, number> = { viewer: 1, tester: 2, reviewer: 2, developer: 2, maintainer: 3, owner: 4 };
 const NEED_LEVEL: Record<'read' | 'write' | 'admin', number> = { read: 1, write: 2, admin: 3 };
 

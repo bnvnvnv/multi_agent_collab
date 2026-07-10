@@ -143,7 +143,7 @@ function toTimelineItem(r: Record<string, unknown>) {
 
 function toChangeSet(r: Record<string, unknown>, commits: Array<Record<string, unknown>>) {
   return {
-    id: r.id, projectId: r.project_id, taskId: r.task_id,
+    id: r.id, seq: r.seq, projectId: r.project_id, taskId: r.task_id,
     repositoryId: r.repository_id ?? null, contextSnapshotId: r.context_snapshot_id,
     branch: r.branch, diffSummary: r.diff_summary,
     changedFiles: r.changed_files ?? [], changedAreas: r.changed_areas ?? [],

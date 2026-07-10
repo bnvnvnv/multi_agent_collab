@@ -9,25 +9,14 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../api/client';
 import type { ChangeRequest, Conflict } from '../api/types';
+import { PrioBadge } from '../components/RefBadge';
 import StatusBadge from '../components/StatusBadge/StatusBadge';
 import { useCanvasStore } from '../state/canvas';
 import { useSessionStore } from '../state/session';
 import { toast, toastApiError } from '../state/ui';
 import { navigate } from '../hooks/useHashRoute';
+import { conflictTypeLabel, statusLabel } from '../utils/status';
 import { formatRelative } from '../utils/time';
-
-/** 冲突类型 → 中文（08_CONFLICT_DETECTION 分类） */
-const CONFLICT_TYPE_LABELS: Record<string, string> = {
-  same_api_modify: '同接口并行修改',
-  same_table_modify: '同数据表并行修改',
-  same_class_modify: '同类/共享代码修改',
-  same_page_modify: '同页面并行修改',
-  migration_conflict: '迁移顺序冲突',
-  broad_path_overlap: '目录范围重叠',
-  out_of_scope: '超出任务声明范围',
-  contract_changed: '契约已变更',
-  dependency_not_done: '依赖未完成',
-};
 
 const CONFLICT_STATUS_TABS: Array<{ value: string; label: string }> = [
   { value: 'open', label: '待处理' },
@@ -72,7 +61,7 @@ export default function GovernancePage() {
 
   const openTaskDrawer = (t: { id: string; title: string; status: string }) => {
     openDrawer({ entityType: 'task', entityId: t.id, label: t.title, status: t.status }, 'view');
-    navigate('/');
+    navigate('/graph');
   };
 
   const conflictButtons = (c: Conflict) => {
@@ -172,8 +161,8 @@ export default function GovernancePage() {
             <li key={c.id} className="gov-item">
               <div className="gov-item__main">
                 <div className="gov-item__head">
-                  <StatusBadge status={c.severity} size="small" />
-                  <span className="gov-item__title">{CONFLICT_TYPE_LABELS[c.conflictType] ?? c.conflictType}</span>
+                  <PrioBadge priority={c.severity} />
+                  <span className="gov-item__title">{conflictTypeLabel(c.conflictType)}</span>
                   {c.areaIdentifier && (
                     <code className="gov-item__area">{c.areaType}:{c.areaIdentifier}</code>
                   )}
@@ -181,7 +170,7 @@ export default function GovernancePage() {
                 <div className="gov-item__meta">
                   {(c.tasks ?? []).map((t) => (
                     <button key={t.id} className="drawer__link" onClick={() => openTaskDrawer(t)}>
-                      任务「{t.title}」（{t.status}）
+                      任务「{t.title}」（{statusLabel(t.status)}）
                     </button>
                   ))}
                   {c.detectedAt && <span className="gov-item__time">发现于 {formatRelative(c.detectedAt)}</span>}

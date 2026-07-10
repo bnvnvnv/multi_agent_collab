@@ -5,6 +5,7 @@ import { requireScope, assertProjectRole } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
+import { DEFAULT_WORK_PROMPTS, WORK_TYPES } from '../work-queue/prompts.js';
 
 export const projectRouter = Router();
 
@@ -141,6 +142,242 @@ projectRouter.delete(
     ).rows[0];
     if (!row) throw Errors.notFound('项目成员', pathParam(req, 'accountId'));
     res.json({ accountId: row.account_id, removed: true });
+  }),
+);
+
+/** 任务态分组（stats 与驾驶舱健康度条共用口径） */
+const TASK_ACTIVE_STATUSES = ['claimed', 'in_progress', 'changeset_submitted', 'ci_running', 'code_reviewing', 'testing'];
+const TASK_ATTENTION_STATUSES = ['test_failed', 'review_failed', 'blocked', 'context_stale'];
+const ISSUE_OPEN_STATUSES = ['open', 'fixing'];
+
+/**
+ * 驾驶舱统计（UI 重设计 §9.3）：健康度计数 + "需要处理"清单。
+ * 清单四类来源统一信封 {kind, severity, since, ...}，按紧急度权重降序、等待时间升序。
+ */
+projectRouter.get(
+  '/projects/:projectId/stats',
+  h(async (req, res) => {
+    const projectId = pathParam(req, 'projectId');
+    await assertProjectRole(getPool(), req.auth, projectId, 'read');
+    const pool = getPool();
+
+    const taskCounts = (
+      await pool.query(
+        `SELECT
+           count(*) FILTER (WHERE status = ANY($2))::int AS in_progress,
+           count(*) FILTER (WHERE status = 'ready')::int AS claimable,
+           count(*) FILTER (WHERE status = ANY($3))::int AS failed_or_blocked,
+           count(*) FILTER (WHERE status = 'done' AND updated_at >= now() - interval '7 days')::int AS done_7d
+         FROM tasks WHERE project_id = $1 AND deleted_at IS NULL`,
+        [projectId, TASK_ACTIVE_STATUSES, TASK_ATTENTION_STATUSES],
+      )
+    ).rows[0];
+    // 需要处理 1/4：等待评审的 ChangeSet。口径 = 任务展示态 code_reviewing 的活跃变更集
+    //（changesets.status 本身从不落 code_reviewing——插入即 submitted、评审后 approved/
+    //  changes_requested；任务展示态已由推导算好 CI 门与评审 pending，直接以它为准）。
+    const reviewRows = (
+      await pool.query(
+        `SELECT cs.id, cs.seq, cs.diff_summary, cs.submitted_at,
+                t.id AS task_id, t.seq AS task_seq, t.title AS task_title
+         FROM tasks t
+         JOIN LATERAL (
+           SELECT * FROM changesets c WHERE c.task_id = t.id AND c.status <> 'superseded'
+           ORDER BY c.submitted_at DESC LIMIT 1
+         ) cs ON true
+         WHERE t.project_id = $1 AND t.deleted_at IS NULL AND t.status = 'code_reviewing'
+         ORDER BY cs.submitted_at`,
+        [projectId],
+      )
+    ).rows;
+    const pendingReview = reviewRows.length;
+    // 需要处理 2/4：open/fixing 的 critical/high Issue（带首个关联任务用于跳转）
+    const issueRows = (
+      await pool.query(
+        `SELECT i.id, i.seq, i.title, i.severity, i.status, i.created_at,
+                (SELECT il.target_id FROM issue_links il
+                 WHERE il.issue_id = i.id AND il.target_type = 'task' AND il.deleted_at IS NULL
+                 ORDER BY il.created_at LIMIT 1) AS task_id
+         FROM issues i
+         WHERE i.project_id = $1 AND i.status = ANY($2) AND i.severity IN ('critical','high')
+         ORDER BY i.created_at`,
+        [projectId, ISSUE_OPEN_STATUSES],
+      )
+    ).rows;
+    // 需要处理 3/4：open 冲突（双方任务短编号）
+    const conflictRows = (
+      await pool.query(
+        `SELECT c.id, c.conflict_type, c.severity, c.area_type, c.area_identifier, c.task_ids, c.created_at
+         FROM conflicts c WHERE c.project_id = $1 AND c.status = 'open' ORDER BY c.created_at`,
+        [projectId],
+      )
+    ).rows;
+    const conflictTaskIds = [...new Set(conflictRows.flatMap((c) => (c.task_ids as string[]) ?? []))];
+    const conflictTasks = new Map<string, { seq: number; title: string }>(
+      conflictTaskIds.length
+        ? (
+            await pool.query(`SELECT id, seq, title FROM tasks WHERE id = ANY($1::uuid[])`, [conflictTaskIds])
+          ).rows.map((t) => [t.id as string, { seq: t.seq as number, title: t.title as string }])
+        : [],
+    );
+    // 需要处理 4/4：失败/阻塞/上下文过期任务
+    const attentionTasks = (
+      await pool.query(
+        `SELECT id, seq, title, status, updated_at FROM tasks
+         WHERE project_id = $1 AND deleted_at IS NULL AND status = ANY($2) ORDER BY updated_at`,
+        [projectId, TASK_ATTENTION_STATUSES],
+      )
+    ).rows;
+
+    const weightOf = (kind: string, severity: string | null, status?: string): number => {
+      if (kind === 'conflict') return { critical: 100, high: 80, medium: 60, low: 40 }[severity ?? 'medium'] ?? 60;
+      if (kind === 'issue') return severity === 'critical' ? 90 : 70;
+      if (kind === 'task') {
+        if (status === 'test_failed' || status === 'review_failed') return 65;
+        if (status === 'blocked') return 55;
+        return 45; // context_stale
+      }
+      return 50; // review_pending
+    };
+    const attention = [
+      ...reviewRows.map((r) => ({
+        kind: 'review_pending' as const, severity: null,
+        changesetId: r.id, changesetSeq: r.seq, taskId: r.task_id, taskSeq: r.task_seq,
+        title: r.diff_summary || r.task_title, since: r.submitted_at,
+      })),
+      ...issueRows.map((i) => ({
+        kind: 'issue' as const, severity: i.severity as string,
+        issueId: i.id, seq: i.seq, title: i.title, status: i.status,
+        taskId: i.task_id ?? null, since: i.created_at,
+      })),
+      ...conflictRows.map((c) => ({
+        kind: 'conflict' as const, severity: c.severity as string,
+        conflictId: c.id, conflictType: c.conflict_type,
+        areaType: c.area_type ?? null, areaIdentifier: c.area_identifier ?? null,
+        tasks: ((c.task_ids as string[]) ?? []).map((tid) => ({ taskId: tid, ...(conflictTasks.get(tid) ?? { seq: null, title: null }) })),
+        since: c.created_at,
+      })),
+      ...attentionTasks.map((t) => ({
+        kind: 'task' as const, severity: null,
+        taskId: t.id, seq: t.seq, title: t.title, status: t.status, since: t.updated_at,
+      })),
+    ]
+      .map((item) => ({ ...item, weight: weightOf(item.kind, item.severity, 'status' in item ? (item as { status?: string }).status : undefined) }))
+      .sort((a, b) => b.weight - a.weight || new Date(a.since as string).getTime() - new Date(b.since as string).getTime());
+
+    res.json({
+      projectId,
+      counts: {
+        inProgress: taskCounts.in_progress,
+        claimable: taskCounts.claimable,
+        pendingReview,
+        failedOrBlocked: taskCounts.failed_or_blocked,
+        done7d: taskCounts.done_7d,
+      },
+      attention,
+    });
+  }),
+);
+
+/**
+ * 项目设置（UI 重设计 §9.7，产品决策 D1/D3）：自评隔离粒度 + CI 门 + 每工种提示词模板。
+ * workPrompts 值为 null 表示恢复内置默认模板。
+ */
+projectRouter.get(
+  '/projects/:projectId/settings',
+  h(async (req, res) => {
+    const projectId = pathParam(req, 'projectId');
+    await assertProjectRole(getPool(), req.auth, projectId, 'read');
+    const project = (
+      await getPool().query(`SELECT review_isolation, ci_required FROM projects WHERE id = $1`, [projectId])
+    ).rows[0];
+    if (!project) throw Errors.notFound('项目', projectId);
+    const custom = new Map<string, string>(
+      (
+        await getPool().query(`SELECT work_type, prompt FROM project_work_prompts WHERE project_id = $1`, [projectId])
+      ).rows.map((r) => [r.work_type as string, r.prompt as string]),
+    );
+    res.json({
+      projectId,
+      reviewIsolation: project.review_isolation,
+      ciRequired: project.ci_required,
+      workPrompts: Object.fromEntries(
+        WORK_TYPES.map((t) => [t, { prompt: custom.get(t) ?? DEFAULT_WORK_PROMPTS[t], isDefault: !custom.has(t) }]),
+      ),
+    });
+  }),
+);
+
+projectRouter.patch(
+  '/projects/:projectId/settings',
+  h(async (req, res) => {
+    const projectId = pathParam(req, 'projectId');
+    // 治理设置 = 项目管理动作（maintainer 及以上）
+    await assertProjectRole(getPool(), req.auth, projectId, 'admin');
+    const body = parseBody(
+      z.object({
+        reviewIsolation: z.enum(['agent', 'api_key', 'account']).optional(),
+        ciRequired: z.boolean().optional(),
+        workPrompts: z.record(z.enum(WORK_TYPES), z.string().min(1).nullable()).optional(),
+      }),
+      req.body ?? {},
+    );
+    await withTransaction(async (client) => {
+      const before = (
+        await client.query(`SELECT review_isolation, ci_required FROM projects WHERE id = $1 FOR UPDATE`, [projectId])
+      ).rows[0];
+      if (!before) throw Errors.notFound('项目', projectId);
+      if (body.reviewIsolation !== undefined || body.ciRequired !== undefined) {
+        await client.query(
+          `UPDATE projects SET review_isolation = COALESCE($2, review_isolation),
+             ci_required = COALESCE($3, ci_required), updated_at = now() WHERE id = $1`,
+          [projectId, body.reviewIsolation ?? null, body.ciRequired ?? null],
+        );
+      }
+      for (const [workType, prompt] of Object.entries(body.workPrompts ?? {})) {
+        if (prompt === null) {
+          await client.query(`DELETE FROM project_work_prompts WHERE project_id = $1 AND work_type = $2`, [
+            projectId, workType,
+          ]);
+        } else {
+          await client.query(
+            `INSERT INTO project_work_prompts (project_id, work_type, prompt, updated_by_account_id)
+             VALUES ($1,$2,$3,$4)
+             ON CONFLICT (project_id, work_type)
+             DO UPDATE SET prompt = EXCLUDED.prompt, updated_by_account_id = EXCLUDED.updated_by_account_id, updated_at = now()`,
+            [projectId, workType, prompt, req.auth.accountId],
+          );
+        }
+      }
+      await writeTimeline(client, req.auth, {
+        projectId,
+        eventType: 'project.settings_updated',
+        targetType: 'project',
+        targetId: projectId,
+        summary: `更新项目设置${body.reviewIsolation ? `（隔离粒度 ${before.review_isolation} → ${body.reviewIsolation}）` : ''}`,
+        payload: {
+          reviewIsolation: body.reviewIsolation,
+          ciRequired: body.ciRequired,
+          workPromptsChanged: Object.keys(body.workPrompts ?? {}),
+        },
+      });
+    });
+    // 复用 GET 的组装口径返回最新设置
+    const project = (
+      await getPool().query(`SELECT review_isolation, ci_required FROM projects WHERE id = $1`, [projectId])
+    ).rows[0];
+    const custom = new Map<string, string>(
+      (
+        await getPool().query(`SELECT work_type, prompt FROM project_work_prompts WHERE project_id = $1`, [projectId])
+      ).rows.map((r) => [r.work_type as string, r.prompt as string]),
+    );
+    res.json({
+      projectId,
+      reviewIsolation: project.review_isolation,
+      ciRequired: project.ci_required,
+      workPrompts: Object.fromEntries(
+        WORK_TYPES.map((t) => [t, { prompt: custom.get(t) ?? DEFAULT_WORK_PROMPTS[t], isDefault: !custom.has(t) }]),
+      ),
+    });
   }),
 );
 

@@ -7,6 +7,7 @@
 import { useInfiniteQuery } from '@tanstack/react-query';
 import * as api from '../../api/client';
 import { useCanvasStore } from '../../state/canvas';
+import { useSessionStore } from '../../state/session';
 import { eventTypeLabel } from '../../utils/status';
 import { formatDateTime, formatRelative } from '../../utils/time';
 import { entityLabel } from '../Canvas/canvasMapping';
@@ -20,10 +21,13 @@ export interface TimelinePanelProps {
 
 export default function TimelinePanel({ projectId, targetType, targetId, pageSize = 20 }: TimelinePanelProps) {
   const openDrawer = useCanvasStore((s) => s.openDrawer);
+  // 后端 /timeline 强制要求 projectId：按对象过滤的抽屉场景兜底用当前会话项目
+  const sessionProjectId = useSessionStore((s) => s.projectId);
+  const effectiveProjectId = projectId ?? sessionProjectId ?? undefined;
   const query = useInfiniteQuery({
-    queryKey: ['timeline', { projectId: projectId ?? null, targetType: targetType ?? null, targetId: targetId ?? null }],
+    queryKey: ['timeline', { projectId: effectiveProjectId ?? null, targetType: targetType ?? null, targetId: targetId ?? null }],
     queryFn: ({ pageParam }) =>
-      api.getTimeline({ projectId, targetType, targetId, page: pageParam, pageSize }),
+      api.getTimeline({ projectId: effectiveProjectId, targetType, targetId, page: pageParam, pageSize }),
     initialPageParam: 1,
     getNextPageParam: (last, all) => {
       const loaded = all.reduce((n, p) => n + p.items.length, 0);
@@ -52,8 +56,11 @@ export default function TimelinePanel({ projectId, targetType, targetId, pageSiz
             <span className="timeline__dot" aria-hidden="true" />
             <div className="timeline__body">
               <div className="timeline__meta">
-                {/* 展示名来自后端解析后的身份对象，永不展示裸 API Key */}
-                <span className="timeline__actor">{ev.actorDisplayName || '系统'}</span>
+                {/* 归因：后端 actor.displayName 为 `账户/Agent`（写入时已解析），永不展示裸 API Key。
+                    此前误读顶层 actorDisplayName（不存在）导致所有事件显示"系统"。 */}
+                <span className={`timeline__actor${ev.actor?.displayName ? '' : ' timeline__actor--system'}`}>
+                  {ev.actor?.displayName || '⚙ 系统'}
+                </span>
                 <span className="timeline__type" title={ev.eventType}>{eventTypeLabel(ev.eventType)}</span>
                 <time className="timeline__time" title={formatDateTime(ev.createdAt)}>
                   {formatRelative(ev.createdAt)}

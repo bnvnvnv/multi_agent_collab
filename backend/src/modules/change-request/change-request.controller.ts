@@ -43,7 +43,7 @@ async function loadLinks(db: pg.Pool | pg.PoolClient, changeRequestId: string) {
 
 function toChangeRequest(r: Record<string, unknown>, links?: Array<Record<string, unknown>>) {
   return {
-    id: r.id, projectId: r.project_id, title: r.title, description: r.description,
+    id: r.id, seq: r.seq, projectId: r.project_id, title: r.title, description: r.description,
     reason: r.reason ?? null, impactAnalysis: r.impact_analysis ?? {}, status: r.status,
     createdAt: r.created_at, updatedAt: r.updated_at,
     ...(links

@@ -9,18 +9,22 @@
  * - 任务抽屉附"关联问题 / 最近测试 / 最近评审"三个区块，红色项置顶、点击切换抽屉目标。
  * 键盘（P1）：Esc 关闭；打开时焦点落在关闭按钮。
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import Markdown from 'react-markdown';
+import { CircleCheck, CircleSlash } from 'lucide-react';
 import * as api from '../../api/client';
 import type { Issue, Review, TestRun } from '../../api/types';
 import { useCanvasStore, type DrawerMode } from '../../state/canvas';
-import { statusTone } from '../../utils/status';
+import { statusLabel } from '../../utils/status';
 import { formatRelative } from '../../utils/time';
-import { entityIcon, entityLabel } from '../Canvas/canvasMapping';
+import { entityLabel } from '../Canvas/canvasMapping';
+import EntityIcon from '../EntityIcon';
+import { PrioBadge, RefBadge } from '../RefBadge';
 import StatusBadge from '../StatusBadge/StatusBadge';
 import TimelinePanel from '../Timeline/TimelinePanel';
 import ActionBar from './ActionBar';
+import EvidenceChain from './EvidenceChain';
 import MarkdownEditor from './MarkdownEditor';
 
 export interface DetailDrawerProps {
@@ -100,7 +104,7 @@ function IssueDetail({ issue, onOpenTarget }: { issue: Issue; onOpenTarget: (t: 
         <h4>问题信息</h4>
         <div className="drawer__kv">
           <StatusBadge status={issue.status} />
-          <span className="chip">严重度：{issue.severity}</span>
+          <PrioBadge priority={issue.severity} />
           {issue.createdAt && <span className="drawer__meta-item">创建于 {formatRelative(issue.createdAt)}</span>}
         </div>
         {issue.description && <pre className="drawer__code drawer__code--danger">{issue.description}</pre>}
@@ -135,97 +139,57 @@ function IssueDetail({ issue, onOpenTarget }: { issue: Issue; onOpenTarget: (t: 
   );
 }
 
-/* ---------------------- 任务抽屉的关联三区块（P0-8） ---------------------- */
+/* ------------------------- 任务边界（chips 化渲染） ------------------------- */
 
-function TaskRelatedSections({ taskId, projectId }: { taskId: string; projectId?: string }) {
-  const openDrawer = useCanvasStore((s) => s.openDrawer);
-
-  const runsQuery = useQuery({
-    queryKey: ['task-related', taskId, 'test-runs'],
-    queryFn: () => api.listTestRuns(taskId),
-  });
-  const reviewsQuery = useQuery({
-    queryKey: ['task-related', taskId, 'reviews'],
-    queryFn: () => api.listReviews('task', taskId),
-  });
-  // 关联问题：项目 Issue 列表 + 按来源（本任务的 test_run / 本任务）关联过滤
-  const issuesQuery = useQuery({
-    queryKey: ['task-related', taskId, 'issues', projectId ?? null],
-    queryFn: () => api.listIssues({ projectId: projectId!, pageSize: 100 }),
-    enabled: !!projectId,
-  });
-
-  const runs = runsQuery.data?.items ?? [];
-  const reviews = reviewsQuery.data?.items ?? [];
-  const runIds = new Set(runs.map((r) => r.id));
-  const issues = (issuesQuery.data?.items ?? []).filter(
-    (i) => (i.sourceId && runIds.has(i.sourceId)) || i.sourceId === taskId,
-  );
-
-  /** 红色项置顶排序 */
-  const redFirst = <T extends { status: string }>(items: T[]): T[] =>
-    [...items].sort((a, b) => Number(statusTone(b.status) === 'red') - Number(statusTone(a.status) === 'red'));
-
+/**
+ * 边界产品化渲染（UI 重设计 §5.4）：范围内/范围外双列 chips，原始 JSON 收进折叠。
+ * boundary 形状：{ inScope?: string[]; outOfScope?: string[] }（task boundarySchema）。
+ */
+function BoundaryView({ boundary }: { boundary: Record<string, unknown> }) {
+  const toList = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  const inScope = toList(boundary.inScope ?? boundary.in_scope);
+  const outOfScope = toList(boundary.outOfScope ?? boundary.out_of_scope);
+  const hasStructured = inScope.length > 0 || outOfScope.length > 0;
   return (
     <>
-      <section className="drawer__section">
-        <h4>关联问题（{issues.length}）</h4>
-        {issues.length === 0 && <div className="drawer__hint">暂无关联问题</div>}
-        <ul className="drawer__related-list">
-          {redFirst(issues).slice(0, 8).map((i) => (
-            <li key={i.id}>
-              <button
-                className="drawer__related-item"
-                onClick={() => openDrawer({ entityType: 'issue', entityId: i.id, label: i.title, status: i.status, taskId })}
-              >
-                <StatusBadge status={i.status} size="small" />
-                <span className="drawer__related-title">{i.title}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      </section>
-      <section className="drawer__section">
-        <h4>最近测试（{runs.length}）</h4>
-        {runs.length === 0 && <div className="drawer__hint">暂无测试执行</div>}
-        <ul className="drawer__related-list">
-          {redFirst(runs).slice(0, 5).map((r) => (
-            <li key={r.id}>
-              <button
-                className="drawer__related-item"
-                onClick={() => openDrawer({ entityType: 'test_run', entityId: r.id, label: `测试执行 ${r.id.slice(0, 8)}`, status: r.status, taskId })}
-              >
-                <StatusBadge status={r.status} size="small" />
-                <span className="drawer__related-title">{r.failureReason || r.actualResult || `执行 ${r.id.slice(0, 8)}…`}</span>
-                {r.executedAt && <span className="drawer__related-time">{formatRelative(r.executedAt)}</span>}
-              </button>
-            </li>
-          ))}
-        </ul>
-      </section>
-      <section className="drawer__section">
-        <h4>最近评审（{reviews.length}）</h4>
-        {reviews.length === 0 && <div className="drawer__hint">暂无评审记录</div>}
-        <ul className="drawer__related-list">
-          {redFirst(reviews).slice(0, 5).map((rv) => (
-            <li key={rv.id}>
-              <button
-                className="drawer__related-item"
-                onClick={() => openDrawer({ entityType: 'review', entityId: rv.id, label: `评审 ${rv.id.slice(0, 8)}`, status: rv.status, taskId })}
-              >
-                <StatusBadge status={rv.status} size="small" />
-                <span className="drawer__related-title">{rv.comments || `评审 ${rv.id.slice(0, 8)}…`}</span>
-                {rv.createdAt && <span className="drawer__related-time">{formatRelative(rv.createdAt)}</span>}
-              </button>
-            </li>
-          ))}
-        </ul>
-      </section>
+      {hasStructured ? (
+        <div className="boundary-grid">
+          <div>
+            <div className="boundary-col__title"><CircleCheck /> 范围内</div>
+            <div className="boundary-chips">
+              {inScope.map((s, i) => <span key={i} className="boundary-chip boundary-chip--in">{s}</span>)}
+              {inScope.length === 0 && <span className="drawer__meta-item">（未声明）</span>}
+            </div>
+          </div>
+          <div>
+            <div className="boundary-col__title"><CircleSlash /> 范围外</div>
+            <div className="boundary-chips">
+              {outOfScope.map((s, i) => <span key={i} className="boundary-chip boundary-chip--out">{s}</span>)}
+              {outOfScope.length === 0 && <span className="drawer__meta-item">（未声明）</span>}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <pre className="drawer__code">{JSON.stringify(boundary, null, 2)}</pre>
+      )}
+      {hasStructured && (
+        <details className="boundary-raw">
+          <summary>查看原始数据</summary>
+          <pre className="drawer__code">{JSON.stringify(boundary, null, 2)}</pre>
+        </details>
+      )}
     </>
   );
 }
 
 /* -------------------------------- 主组件 -------------------------------- */
+
+/** 任务抽屉三页签（§5.4）：概览（契约）/ 证据（D2 交付链）/ 历史（时间线） */
+type DrawerTab = 'overview' | 'evidence' | 'history';
+
+/** 打开即需要看证据的状态：红/阻塞类默认落在证据页签（验收：红色对象 ≤2 次点击到失败原因） */
+const EVIDENCE_FIRST_STATUSES = new Set(['test_failed', 'review_failed', 'blocked', 'context_stale']);
 
 export default function DetailDrawer({
   entityType,
@@ -242,6 +206,10 @@ export default function DetailDrawer({
 
   const type = api.normalizeEntityType(entityType);
   const editable = api.isEditableEntity(entityType);
+
+  // 任务三页签（组件按 entityId 作 key 重挂，状态天然按对象隔离）
+  const [tab, setTab] = useState<DrawerTab>('overview');
+  const tabDefaulted = useRef(false);
 
   // Esc 关闭 + 打开时焦点落在关闭按钮（P1 键盘可达性）
   useEffect(() => {
@@ -299,12 +267,22 @@ export default function DetailDrawer({
   const status =
     detail?.status ?? issue?.status ?? testRun?.status ?? review?.status ?? changeset?.status ?? fallbackStatus;
 
+  // 详情首载后一次性决定默认页签：失败/阻塞态直接落在"证据"（为什么红即刻可见）
+  useEffect(() => {
+    if (type !== 'task' || tabDefaulted.current || !detail?.status) return;
+    tabDefaulted.current = true;
+    if (EVIDENCE_FIRST_STATUSES.has(detail.status)) setTab('evidence');
+  }, [type, detail?.status]);
+
   return (
     <aside className="drawer" aria-label="详情抽屉">
       <header className="drawer__header">
-        <span className="drawer__icon" aria-hidden="true">{entityIcon(entityType)}</span>
+        <span className="drawer__icon"><EntityIcon entityType={entityType} /></span>
         <div className="drawer__head-main">
-          <div className="drawer__type">{entityLabel(entityType)}</div>
+          <div className="drawer__type">
+            {entityLabel(entityType)}
+            <RefBadge entityType={type} seq={detail?.seq ?? issue?.seq} />
+          </div>
           <h3 className="drawer__title" title={title}>{title}</h3>
         </div>
         <button ref={closeBtnRef} className="btn btn--sm drawer__close" onClick={onClose} aria-label="关闭抽屉">✕</button>
@@ -316,14 +294,29 @@ export default function DetailDrawer({
           <StatusBadge status={status} />
           <span className="drawer__status-help" aria-label={STATUS_TOOLTIP}>?</span>
         </span>
-        {detail && <span className="drawer__meta-item">版本 v{detail.version}</span>}
-        {detail?.priority && <span className="drawer__meta-item">优先级：{detail.priority}</span>}
+        {detail && <span className="drawer__meta-item num">版本 v{detail.version}</span>}
+        <PrioBadge priority={detail?.priority} />
         {detail?.updatedAt && <span className="drawer__meta-item">更新于 {formatRelative(detail.updatedAt)}</span>}
       </div>
 
       {/* 合法动作按钮（P0-7）：requirement/design/task/issue */}
       {status && (
         <ActionBar entityType={type} entityId={entityId} status={status} version={detail?.version} />
+      )}
+
+      {/* 任务三页签（§5.4）：概览 / 证据 / 历史；编辑态占据全部空间不显示页签 */}
+      {type === 'task' && mode === 'view' && (
+        <nav className="drawer__tabs" aria-label="任务详情页签">
+          {([['overview', '概览'], ['evidence', '证据'], ['history', '历史']] as Array<[DrawerTab, string]>).map(([key, label]) => (
+            <button
+              key={key}
+              className={`drawer__tab${tab === key ? ' is-active' : ''}`}
+              onClick={() => setTab(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
       )}
 
       <div className="drawer__body">
@@ -350,7 +343,7 @@ export default function DetailDrawer({
                 onCancel={() => setMode('view')}
               />
             )}
-            {detail && mode === 'view' && (
+            {detail && mode === 'view' && (type !== 'task' || tab === 'overview') && (
               <>
                 <div className="drawer__section-head">
                   <h4>内容</h4>
@@ -379,12 +372,21 @@ export default function DetailDrawer({
                 {detail.boundary && Object.keys(detail.boundary).length > 0 && (
                   <section className="drawer__section">
                     <h4>任务边界</h4>
-                    <pre className="drawer__code">{JSON.stringify(detail.boundary, null, 2)}</pre>
+                    <BoundaryView boundary={detail.boundary} />
                   </section>
                 )}
-                {/* 任务：关联问题 / 最近测试 / 最近评审（红色项置顶，点击切换抽屉目标） */}
-                {type === 'task' && <TaskRelatedSections taskId={entityId} projectId={detail.projectId} />}
               </>
+            )}
+            {/* 证据页签（§5.4，D2）：变更集 → CI → 测试 → 评审 → Issue 的交付证据链 */}
+            {detail && mode === 'view' && type === 'task' && tab === 'evidence' && (
+              <EvidenceChain taskId={entityId} taskStatus={detail.status} />
+            )}
+            {/* 历史页签：对象时间线（版本快照 diff 走时间线事件） */}
+            {detail && mode === 'view' && type === 'task' && tab === 'history' && (
+              <section className="drawer__section">
+                <h4>版本历史 / 提交记录</h4>
+                <TimelinePanel targetType={entityType} targetId={entityId} pageSize={15} />
+              </section>
             )}
           </>
         ) : type === 'issue' ? (
@@ -424,8 +426,8 @@ export default function DetailDrawer({
                 <h4>变更集</h4>
                 <div className="drawer__kv">
                   <StatusBadge status={changeset.status} />
-                  {changeset.reviewStatus && <span className="drawer__meta-item">评审：{changeset.reviewStatus}</span>}
-                  {changeset.ciStatus && <span className="drawer__meta-item">CI：{changeset.ciStatus}</span>}
+                  {changeset.reviewStatus && <span className="drawer__meta-item">评审：{statusLabel(changeset.reviewStatus)}</span>}
+                  {changeset.ciStatus && <span className="drawer__meta-item">CI：{statusLabel(changeset.ciStatus)}</span>}
                 </div>
                 {changeset.branch && <p className="drawer__summary">分支：{changeset.branch}</p>}
                 {changeset.diffSummary && <pre className="drawer__code">{changeset.diffSummary}</pre>}
@@ -448,11 +450,13 @@ export default function DetailDrawer({
           </div>
         )}
 
-        {/* 版本历史 / 提交记录（所有详情抽屉通用区块，按对象过滤时间线） */}
-        <section className="drawer__section">
-          <h4>版本历史 / 提交记录</h4>
-          <TimelinePanel targetType={entityType} targetId={entityId} pageSize={10} />
-        </section>
+        {/* 版本历史 / 提交记录（非任务类型的通用区块；任务在"历史"页签内呈现） */}
+        {type !== 'task' && (
+          <section className="drawer__section">
+            <h4>版本历史 / 提交记录</h4>
+            <TimelinePanel targetType={entityType} targetId={entityId} pageSize={10} />
+          </section>
+        )}
       </div>
     </aside>
   );

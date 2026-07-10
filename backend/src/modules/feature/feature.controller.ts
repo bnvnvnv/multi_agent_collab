@@ -45,7 +45,7 @@ async function writeVersionSnapshot(
 
 function toFeature(r: Record<string, unknown>) {
   return {
-    id: r.id, projectId: r.project_id, title: r.title, summary: r.summary,
+    id: r.id, seq: r.seq, projectId: r.project_id, title: r.title, summary: r.summary,
     markdown: r.markdown, structuredJson: r.structured_json, status: r.status,
     version: r.version, createdAt: r.created_at, updatedAt: r.updated_at,
   };
@@ -187,7 +187,8 @@ featureRouter.patch(
       const updated = (
         await client.query(
           `UPDATE features SET title = $2, summary = $3, markdown = $4, structured_json = $5,
-             version = version + 1, updated_by_account_id = $6, updated_at = now()
+             version = version + 1, updated_by_account_id = $6, updated_by_api_key_id = $7,
+             updated_by_agent_id = $8, updated_at = now()
            WHERE id = $1 RETURNING *`,
           [
             row.id,
@@ -196,6 +197,8 @@ featureRouter.patch(
             body.markdown ?? row.markdown,
             JSON.stringify(body.structuredJson ?? row.structured_json ?? {}),
             req.auth.accountId,
+            req.auth.apiKeyId,
+            req.auth.agentId,
           ],
         )
       ).rows[0];
@@ -232,8 +235,9 @@ featureRouter.post(
       const target = assertTransition('feature', row.status, 'deprecate');
       const updated = (
         await client.query(
-          `UPDATE features SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId],
+          `UPDATE features SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
+             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
         )
       ).rows[0];
       await writeTimeline(client, req.auth, {
@@ -246,6 +250,40 @@ featureRouter.post(
       });
       // 上游需求状态重算（功能点废弃后需求可能回到 ready_for_design 等）
       await recomputeUpstreamStatus(client, req.auth, { featureId: row.id });
+      return toFeature(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/**
+ * 重新打开功能点（UI 重设计 §9.5，D2 可重做）：done → task_splitting，
+ * 等待补拆新任务或重开既有任务；无非 done 任务时会重新出现在任务池"拆分"工种。
+ */
+featureRouter.post(
+  '/features/:featureId/reopen',
+  h(async (req, res) => {
+    requireScope(req.auth, 'feature', 'update');
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+    const result = await withTransaction(async (client) => {
+      const row = await loadFeature(client, pathParam(req, 'featureId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      const target = assertTransition('feature', row.status, 'reopen');
+      const updated = (
+        await client.query(
+          `UPDATE features SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
+             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'feature.reopened',
+        targetType: 'feature',
+        targetId: row.id,
+        summary: `重新打开功能点「${row.title}」`,
+        payload: { fromStatus: row.status, toStatus: target, reason },
+      });
       return toFeature(updated);
     });
     res.json(result);

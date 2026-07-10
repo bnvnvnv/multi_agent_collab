@@ -5,6 +5,8 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { LucideIcon } from 'lucide-react';
+import { FileText, Inbox, LayoutDashboard, Monitor, Moon, Network, Scale, Settings, Sun } from 'lucide-react';
 import * as api from './api/client';
 import GlobalSearch from './components/Search/GlobalSearch';
 import ToastContainer from './components/Toast/Toast';
@@ -13,20 +15,38 @@ import { navigate, useHashRoute } from './hooks/useHashRoute';
 import AgentActivityPage from './pages/AgentActivityPage';
 import ApiKeyManagementPage from './pages/ApiKeyManagementPage';
 import CanvasPage from './pages/CanvasPage';
+import DashboardPage from './pages/DashboardPage';
 import GovernancePage from './pages/GovernancePage';
 import LoginPage from './pages/LoginPage';
 import RequirementListPage from './pages/RequirementListPage';
+import WorkPoolPage from './pages/WorkPoolPage';
 import { useSessionStore } from './state/session';
+import { useThemeStore, type ThemeMode } from './state/theme';
 import { toast, useUiStore } from './state/ui';
 
-/** 顶部导航项 */
-const NAV_ITEMS: Array<{ path: string; label: string }> = [
-  { path: '/', label: '画布' },
-  { path: '/requirements', label: '需求列表' },
-  { path: '/governance', label: '冲突与变更' },
-  { path: '/activity', label: 'Agent 活动' },
-  { path: '/keys', label: 'Key 管理' },
+/** 顶部导航（UI 重设计 §4 信息架构）：驾驶舱 / 图谱 / 任务池 / 需求 / 治理 / 设置 */
+const NAV_ITEMS: Array<{ path: string; label: string; icon: LucideIcon }> = [
+  { path: '/', label: '驾驶舱', icon: LayoutDashboard },
+  { path: '/graph', label: '图谱', icon: Network },
+  { path: '/work', label: '任务池', icon: Inbox },
+  { path: '/requirements', label: '需求', icon: FileText },
+  { path: '/governance', label: '治理', icon: Scale },
+  { path: '/keys', label: '设置', icon: Settings },
 ];
+
+/** 主题切换按钮：system → light → dark 循环 */
+function ThemeToggle() {
+  const mode = useThemeStore((s) => s.mode);
+  const cycle = useThemeStore((s) => s.cycle);
+  const icons: Record<ThemeMode, LucideIcon> = { system: Monitor, light: Sun, dark: Moon };
+  const labels: Record<ThemeMode, string> = { system: '跟随系统', light: '浅色', dark: '深色' };
+  const IconComp = icons[mode];
+  return (
+    <button className="btn theme-toggle" title={`主题：${labels[mode]}（点击切换）`} onClick={cycle} aria-label="切换主题">
+      <IconComp />
+    </button>
+  );
+}
 
 /** 新建项目 Modal（顶部栏与空状态共用，经 ui store 打开） */
 function ProjectCreateModal() {
@@ -162,11 +182,13 @@ function TopBar({ currentPath }: { currentPath: string }) {
             href={`#${item.path}`}
             className={`topbar__link${currentPath === item.path ? ' is-active' : ''}`}
           >
+            <item.icon />
             {item.label}
           </a>
         ))}
       </nav>
       <div className="topbar__right">
+        <ThemeToggle />
         <span className="topbar__user" title={account?.id}>{account?.displayName ?? '…'}</span>
         <button
           className="btn btn--sm"
@@ -223,6 +245,12 @@ export default function App() {
 
   let page: React.ReactNode;
   switch (route.path) {
+    case '/graph':
+      page = <CanvasPage />;
+      break;
+    case '/work':
+      page = <WorkPoolPage />;
+      break;
     case '/requirements':
       page = <RequirementListPage />;
       break;
@@ -230,13 +258,14 @@ export default function App() {
       page = <GovernancePage />;
       break;
     case '/activity':
+      // 旧路由保留可达（导航入口已并入驾驶舱）
       page = <AgentActivityPage />;
       break;
     case '/keys':
       page = <ApiKeyManagementPage />;
       break;
     default:
-      page = <CanvasPage />;
+      page = <DashboardPage />;
   }
 
   return (

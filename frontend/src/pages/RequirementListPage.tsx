@@ -5,6 +5,7 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../api/client';
+import { PrioBadge, RefBadge } from '../components/RefBadge';
 import StatusBadge from '../components/StatusBadge/StatusBadge';
 import { navigate } from '../hooks/useHashRoute';
 import { useCanvasStore } from '../state/canvas';
@@ -101,12 +102,15 @@ export default function RequirementListPage() {
           {query.data.items.map((r) => (
             <div key={r.id} className="card req-item">
               <div className="req-item__main">
-                <div className="req-item__title">{r.title}</div>
+                <div className="req-item__title">
+                  <RefBadge entityType="requirement" seq={r.seq} />
+                  {r.title}
+                </div>
                 {r.summary && <div className="req-item__summary">{r.summary}</div>}
                 <div className="req-item__meta">
                   <StatusBadge status={r.status} size="small" />
-                  {r.priority && <span className="chip">优先级：{r.priority}</span>}
-                  <span className="chip">v{r.version}</span>
+                  <PrioBadge priority={r.priority} />
+                  <span className="chip num">v{r.version}</span>
                   {r.updatedAt && <span className="req-item__time">更新于 {formatRelative(r.updatedAt)}</span>}
                 </div>
               </div>
@@ -114,12 +118,12 @@ export default function RequirementListPage() {
                 <button
                   className="btn btn--sm"
                   onClick={() => {
-                    // 跳到画布页并直接打开该需求详情抽屉
+                    // 跳到图谱页并直接打开该需求详情抽屉
                     openDrawer({ entityType: 'requirement', entityId: r.id, label: r.title, status: r.status }, 'view');
-                    navigate('/');
+                    navigate('/graph');
                   }}
                 >
-                  在画布中查看
+                  在图谱中查看
                 </button>
               </div>
             </div>

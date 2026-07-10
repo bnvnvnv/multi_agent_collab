@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole } from '../../common/auth.js';
+import { requireScope, assertProjectRole, assertNotSameActor } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
@@ -200,14 +200,10 @@ ciRouter.post(
       ).rows[0];
       if (!task) throw Errors.notFound('任务', cs.task_id);
       await assertProjectRole(client, req.auth, cs.project_id, 'write');
-      // 护栏：提交者不能给自己的 ChangeSet 回报 CI 结果（三元组任一相同即拒绝）
-      if (
-        cs.submitted_by_account_id === req.auth.accountId ||
-        cs.submitted_by_api_key_id === req.auth.apiKeyId ||
-        (cs.submitted_by_agent_id != null && cs.submitted_by_agent_id === req.auth.agentId)
-      ) {
-        throw Errors.selfReviewForbidden();
-      }
+      // 护栏：提交者不能给自己的 ChangeSet 回报 CI 结果（粒度按项目 review_isolation，D1）
+      await assertNotSameActor(client, cs.project_id, {
+        accountId: cs.submitted_by_account_id, apiKeyId: cs.submitted_by_api_key_id, agentId: cs.submitted_by_agent_id,
+      }, req.auth);
       // 执行绑定（09 §7）：回报的 commit 必须属于该 ChangeSet 声明的 commit 集合——
       // 防止 Runner 跑了分支最新/跑错代码后把结果记到这个变更集头上。
       // git sha 内容寻址保证：Runner 按此 sha checkout 到的代码内容不可伪造。

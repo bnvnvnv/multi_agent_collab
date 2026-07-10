@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, type AuthContext } from '../../common/auth.js';
+import { requireScope, assertProjectRole, assertNotSameActor } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
@@ -36,7 +36,7 @@ async function loadTarget(db: pg.Pool | pg.PoolClient, targetType: string, targe
   return row;
 }
 
-/** 目标"提交人"三元组：changeset 用 submitted_by_*，其余用最后编辑人/创建人。 */
+/** 目标"提交人"三元组：changeset 用 submitted_by_*，其余用最后编辑人（缺失回退创建人）。 */
 function targetSubmitter(targetType: string, row: Record<string, unknown>) {
   if (targetType === 'changeset') {
     return {
@@ -45,24 +45,19 @@ function targetSubmitter(targetType: string, row: Record<string, unknown>) {
       agentId: row.submitted_by_agent_id ?? null,
     };
   }
+  // updated_by 三元组成组使用（避免账户取自最后编辑、Agent 取自创建人的错配）
+  if (row.updated_by_account_id != null) {
+    return {
+      accountId: row.updated_by_account_id,
+      apiKeyId: row.updated_by_api_key_id ?? null,
+      agentId: row.updated_by_agent_id ?? null,
+    };
+  }
   return {
-    accountId: row.updated_by_account_id ?? row.created_by_account_id ?? null,
+    accountId: row.created_by_account_id ?? null,
     apiKeyId: row.created_by_api_key_id ?? null,
     agentId: row.created_by_agent_id ?? null,
   };
-}
-
-function assertNotSelfReview(
-  submitter: { accountId: unknown; apiKeyId: unknown; agentId: unknown },
-  auth: AuthContext,
-): void {
-  if (
-    (submitter.accountId != null && submitter.accountId === auth.accountId) ||
-    (submitter.apiKeyId != null && submitter.apiKeyId === auth.apiKeyId) ||
-    (submitter.agentId != null && submitter.agentId === auth.agentId)
-  ) {
-    throw Errors.selfReviewForbidden();
-  }
 }
 
 function toReview(r: Record<string, unknown>) {
@@ -113,8 +108,11 @@ reviewRouter.post(
           if (!changeset) throw Errors.invalidState('任务没有活跃 ChangeSet，无法评审交付', { taskId: target.id });
           deliveryTaskId = target.id;
         }
-        // 护栏：不得评审自己创建/提交的对象版本
-        assertNotSelfReview(targetSubmitter(changeset ? 'changeset' : body.targetType, changeset ?? target), req.auth);
+        // 护栏：不得评审自己创建/提交的对象版本（粒度按项目 review_isolation，D1）
+        await assertNotSameActor(
+          client, target.project_id,
+          targetSubmitter(changeset ? 'changeset' : body.targetType, changeset ?? target), req.auth,
+        );
 
         const review = (
           await client.query(

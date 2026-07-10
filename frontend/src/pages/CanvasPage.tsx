@@ -12,20 +12,9 @@ import CanvasWorkspace from '../components/Canvas/CanvasWorkspace';
 import DetailDrawer from '../components/DetailDrawer/DetailDrawer';
 import StatusBadge from '../components/StatusBadge/StatusBadge';
 import AgentAvatar from '../components/AgentAvatar/AgentAvatar';
+import { useHashRoute } from '../hooks/useHashRoute';
 import { useCanvasStore } from '../state/canvas';
 import { useSessionStore } from '../state/session';
-
-/** 解析 hash 中的 ?e=entityType:entityId 深链参数 */
-function parseEntityParam(): { entityType: string; entityId: string } | null {
-  const raw = window.location.hash.replace(/^#/, '');
-  const idx = raw.indexOf('?');
-  if (idx < 0) return null;
-  const e = new URLSearchParams(raw.slice(idx + 1)).get('e');
-  if (!e) return null;
-  const sep = e.indexOf(':');
-  if (sep <= 0 || sep === e.length - 1) return null;
-  return { entityType: e.slice(0, sep), entityId: e.slice(sep + 1) };
-}
 
 export default function CanvasPage() {
   const projectId = useSessionStore((s) => s.projectId);
@@ -35,29 +24,41 @@ export default function CanvasPage() {
   const openDrawer = useCanvasStore((s) => s.openDrawer);
   const sseConnected = useCanvasStore((s) => s.sseConnected);
   const onlineAgents = useCanvasStore((s) => s.onlineAgents);
+  const route = useHashRoute();
   /** undefined = 项目总览画布；有值 = 单需求画布 */
   const [requirementId, setRequirementId] = useState<string | undefined>(undefined);
 
-  // 深链进入：挂载时解析 ?e= → 打开抽屉并请求画布定位（画布数据到达后消费）
+  // 深链：?e=entityType:entityId（+ 可选 t=taskId，供变更集/测试/评审抽屉取数）。
+  // 依赖 route 的 e/t 参数而非仅挂载时解析——同页粘贴/点击新深链（hashchange）同样生效；
+  // 抽屉自身的写回走 replaceState（不触发 hashchange），不会形成回环。
+  const eParam = route.query.get('e');
+  const tParam = route.query.get('t');
   useEffect(() => {
-    const target = parseEntityParam();
-    if (!target) return;
+    if (!eParam) return;
+    const sep = eParam.indexOf(':');
+    if (sep <= 0 || sep === eParam.length - 1) return;
+    const target = { entityType: eParam.slice(0, sep), entityId: eParam.slice(sep + 1) };
     const state = useCanvasStore.getState();
     if (state.selected?.entityId === target.entityId) return;
-    state.openDrawer({ entityType: target.entityType, entityId: target.entityId }, 'view');
+    state.openDrawer({ entityType: target.entityType, entityId: target.entityId, taskId: tParam ?? undefined }, 'view');
     state.requestFocus(target.entityType, target.entityId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [eParam, tParam]);
 
   // 选中实体 → 同步到 hash query（replaceState：Esc/关闭不产生历史条目，返回键行为不变）
   useEffect(() => {
     const raw = window.location.hash.replace(/^#/, '') || '/';
     const idx = raw.indexOf('?');
     const path = (idx >= 0 ? raw.slice(0, idx) : raw) || '/';
-    if (path !== '/') return; // 只维护画布页的深链
+    if (path !== '/graph') return; // 只维护图谱页的深链
     const query = new URLSearchParams(idx >= 0 ? raw.slice(idx + 1) : '');
-    if (selected) query.set('e', `${selected.entityType}:${selected.entityId}`);
-    else query.delete('e');
+    if (selected) {
+      query.set('e', `${selected.entityType}:${selected.entityId}`);
+      if (selected.taskId) query.set('t', selected.taskId);
+      else query.delete('t');
+    } else {
+      query.delete('e');
+      query.delete('t');
+    }
     const qs = query.toString();
     window.history.replaceState(null, '', `#${path}${qs ? `?${qs}` : ''}`);
   }, [selected]);
@@ -145,6 +146,7 @@ export default function CanvasPage() {
           initialMode={drawerMode}
           fallbackLabel={selected.label}
           fallbackStatus={selected.status}
+          taskId={selected.taskId}
           onClose={closeDrawer}
         />
       )}

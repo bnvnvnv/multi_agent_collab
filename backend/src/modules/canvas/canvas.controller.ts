@@ -165,21 +165,88 @@ canvasRouter.get(
       await getPool().query(`SELECT * FROM canvas_edges WHERE project_id = $1 ORDER BY created_at`, [projectId])
     ).rows.filter((e) => nodeIds.has(e.source_node_id) && nodeIds.has(e.target_node_id));
 
+    const entityMaps: Record<string, Map<string, Record<string, unknown>>> = {
+      requirement: entities.requirements, feature: entities.features, design_doc: entities.designs,
+      contract: entities.contracts, task: entities.tasks, changeset: entities.changesets, issue: entities.issues,
+    };
+    const rowOf = (entityType: string, entityId: string) => entityMaps[entityType]?.get(entityId);
     const label = (entityType: string, entityId: string): string => {
-      const maps: Record<string, Map<string, Record<string, unknown>>> = {
-        requirement: entities.requirements, feature: entities.features, design_doc: entities.designs,
-        contract: entities.contracts, task: entities.tasks, changeset: entities.changesets, issue: entities.issues,
-      };
-      const row = maps[entityType]?.get(entityId);
+      const row = rowOf(entityType, entityId);
       return (row?.title as string) ?? (row?.name as string) ?? entityId;
     };
-    const statusOf = (entityType: string, entityId: string): string | null => {
-      const maps: Record<string, Map<string, Record<string, unknown>>> = {
-        requirement: entities.requirements, feature: entities.features, design_doc: entities.designs,
-        contract: entities.contracts, task: entities.tasks, changeset: entities.changesets, issue: entities.issues,
-      };
-      return (maps[entityType]?.get(entityId)?.status as string) ?? null;
+
+    // 节点富化（UI 重设计 §5.2）：短编号 / 优先级 / 负责 Agent / 关联 Issue / 子任务进度
+    const assigneeAgentIds = [
+      ...new Set(
+        [...entities.tasks.values()].map((t) => t.assignee_agent_id as string | null).filter((v): v is string => !!v),
+      ),
+    ];
+    const agentNames = new Map<string, string>(
+      assigneeAgentIds.length
+        ? (
+            await getPool().query(`SELECT id, name FROM agent_identities WHERE id = ANY($1::uuid[])`, [assigneeAgentIds])
+          ).rows.map((r: Record<string, string>) => [r.id, r.name])
+        : [],
+    );
+    const CLOSED_ISSUE = new Set(['closed', 'wont_fix', 'duplicate', 'invalid', 'verified']);
+    const openIssuesOf = (taskId: string) =>
+      entities.issueLinks
+        .filter((l) => l.targetType === 'task' && l.targetId === taskId)
+        .map((l) => entities.issues.get(l.issueId))
+        .filter((i): i is NonNullable<typeof i> => !!i && !CLOSED_ISSUE.has(i.status as string))
+        .map((i) => ({ id: i.id, seq: i.seq, severity: i.severity, status: i.status }));
+    const taskIdsUnderFeature = (featureId: string) =>
+      entities.featureTasks.filter((ft) => ft.featureId === featureId).map((ft) => ft.taskId);
+    const taskIdsUnderRequirement = (requirementId: string) => {
+      const ids = new Set<string>();
+      for (const rf of entities.requirementFeatures) {
+        if (rf.requirementId !== requirementId) continue;
+        for (const tid of taskIdsUnderFeature(rf.featureId)) ids.add(tid);
+      }
+      for (const tr of entities.taskRequirements) if (tr.requirementId === requirementId) ids.add(tr.taskId);
+      return [...ids];
     };
+    const progressOf = (taskIds: string[]) => ({
+      done: taskIds.filter((tid) => entities.tasks.get(tid)?.status === 'done').length,
+      total: taskIds.length,
+    });
+    const enrich = (entityType: string, entityId: string): Record<string, unknown> => {
+      const row = rowOf(entityType, entityId);
+      if (!row) return {};
+      const extra: Record<string, unknown> = { seq: row.seq ?? null, priority: row.priority ?? null };
+      if (entityType === 'task') {
+        const agentId = row.assignee_agent_id as string | null;
+        extra.assignee = agentId ? { agentId, name: agentNames.get(agentId) ?? 'Agent' } : null;
+        extra.issues = openIssuesOf(entityId);
+      }
+      if (entityType === 'feature') extra.progress = progressOf(taskIdsUnderFeature(entityId));
+      if (entityType === 'requirement') extra.progress = progressOf(taskIdsUnderRequirement(entityId));
+      return extra;
+    };
+
+    // 派生边（读取时计算，不落库）：任务依赖 + open 冲突——此前只投影归属边，关系图形同虚设
+    const nodeIdOfEntity = new Map<string, string>(nodeRows.map((n) => [n.entity_id as string, n.id as string]));
+    const derivedEdges: Array<Record<string, unknown>> = [];
+    for (const d of entities.taskDependencies) {
+      const source = nodeIdOfEntity.get(d.sourceTaskId);
+      const target = nodeIdOfEntity.get(d.targetTaskId);
+      if (!source || !target) continue;
+      derivedEdges.push({
+        id: `dep-${d.id}`, canvasViewId: view.id, sourceNodeId: source, targetNodeId: target,
+        relationType: 'task_depends_on_task', dependencyType: d.relationType, label: d.description,
+      });
+    }
+    for (const c of entities.conflicts) {
+      const inCanvas = c.taskIds.filter((tid) => nodeIdOfEntity.has(tid));
+      for (let i = 0; i + 1 < inCanvas.length; i += 1) {
+        derivedEdges.push({
+          id: `conf-${c.id}-${i}`, canvasViewId: view.id,
+          sourceNodeId: nodeIdOfEntity.get(inCanvas[i]), targetNodeId: nodeIdOfEntity.get(inCanvas[i + 1]),
+          relationType: 'conflicts_with', severity: c.severity, conflictId: c.id,
+          label: `${c.conflictType}${c.areaIdentifier ? `:${c.areaIdentifier}` : ''}`,
+        });
+      }
+    }
 
     res.json({
       canvasViewId: view.id,
@@ -187,14 +254,18 @@ canvasRouter.get(
       nodes: nodeRows.map((n) => ({
         ...toCanvasNode(n),
         label: label(n.entity_type, n.entity_id),
-        status: statusOf(n.entity_type, n.entity_id),
+        status: (rowOf(n.entity_type, n.entity_id)?.status as string) ?? null,
         aggregatedStatus: entities.aggOf(n.entity_type, n.entity_id),
+        ...enrich(n.entity_type, n.entity_id),
       })),
-      edges: edgeRows.map((e) => ({
-        id: e.id, canvasViewId: e.canvas_view_id ?? null,
-        sourceNodeId: e.source_node_id, targetNodeId: e.target_node_id,
-        relationType: e.relation_type, label: e.label ?? null,
-      })),
+      edges: [
+        ...edgeRows.map((e) => ({
+          id: e.id, canvasViewId: e.canvas_view_id ?? null,
+          sourceNodeId: e.source_node_id, targetNodeId: e.target_node_id,
+          relationType: e.relation_type, label: e.label ?? null,
+        })),
+        ...derivedEdges,
+      ],
     });
   }),
 );

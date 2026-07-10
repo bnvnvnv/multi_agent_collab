@@ -6,25 +6,50 @@
 
 export type StatusTone = 'red' | 'yellow' | 'green' | 'gray' | 'orange' | 'purple';
 
-/** 六色状态 token（对抗审核视觉修正：暖色降饱和，红/橙/黄换新值） */
+/**
+ * 六色状态色：唯一真源是 global.css 的 --c-* token（明暗双主题）。
+ * 组件一律引用 var()（inline style 同样支持），杜绝 TS/CSS 双色板漂移（R2 P1 复发防线）。
+ */
 export const STATUS_COLORS: Record<StatusTone, string> = {
-  red: '#E5484D', // 失败 / 问题
-  yellow: '#D9A514', // 进行中（amber，可直接作文字色）
-  green: '#4CAF7D', // 完成 / 通过
-  gray: '#9AA3AF', // 草稿
-  orange: '#E8863A', // 冲突 / 阻塞 / 过期
-  purple: '#8B6FC9', // 跨需求引用
+  red: 'var(--c-red)',
+  yellow: 'var(--c-yellow)',
+  green: 'var(--c-green)',
+  gray: 'var(--c-gray)',
+  orange: 'var(--c-orange)',
+  purple: 'var(--c-purple)',
 };
 
-/** 状态文字色：暖色加深约 25% 的变体（保证浅色背景上的可读性），与 CSS --c-*-text 一致 */
+/** 状态文字色（加深/提亮档，随主题切换） */
 export const STATUS_TEXT_COLORS: Record<StatusTone, string> = {
-  red: '#B0383C',
-  yellow: '#8A6A0D',
-  green: '#3A8560',
-  gray: '#6B7280',
-  orange: '#AE6329',
-  purple: '#6C55A0',
+  red: 'var(--c-red-text)',
+  yellow: 'var(--c-yellow-text)',
+  green: 'var(--c-green-text)',
+  gray: 'var(--c-gray-text)',
+  orange: 'var(--c-orange-text)',
+  purple: 'var(--c-purple-text)',
 };
+
+/** var() 不生效的场合（React Flow MiniMap 的 fill 属性）用计算样式解析实色 */
+const TONE_FALLBACK: Record<StatusTone, string> = {
+  red: '#E5484D', yellow: '#D9A514', green: '#3FA871',
+  gray: '#8A94A6', orange: '#E8863A', purple: '#8B6FC9',
+};
+export function resolveToneColor(tone: StatusTone): string {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(`--c-${tone}`).trim();
+  return v || TONE_FALLBACK[tone];
+}
+
+/* ------------------------------- 优先级 ------------------------------- */
+
+/** 优先级 → P0-P3 徽标文案（替代 critical/high/medium/low 英文直出） */
+const PRIORITY_LABELS: Record<string, string> = {
+  critical: 'P0', high: 'P1', medium: 'P2', low: 'P3',
+  p0: 'P0', p1: 'P1', p2: 'P2', p3: 'P3',
+};
+export function priorityLabel(priority: string | undefined | null): string | null {
+  if (!priority) return null;
+  return PRIORITY_LABELS[priority.toLowerCase()] ?? priority;
+}
 
 /** 绿色：完成 / 通过 / 冻结类 */
 const GREEN = new Set([
@@ -136,6 +161,26 @@ export function avatarStateFor(status: string | undefined | null): AvatarState {
   return 'idle';
 }
 
+/* ----------------------------- 冲突类型中文 ----------------------------- */
+
+/** 冲突类型 → 中文（08_CONFLICT_DETECTION 分类；治理页与驾驶舱共用） */
+const CONFLICT_TYPE_LABELS: Record<string, string> = {
+  same_api_modify: '同接口并行修改',
+  same_table_modify: '同数据表并行修改',
+  same_class_modify: '同类/共享代码修改',
+  same_page_modify: '同页面并行修改',
+  migration_conflict: '迁移顺序冲突',
+  broad_path_overlap: '目录范围重叠',
+  out_of_scope: '超出任务声明范围',
+  contract_changed: '契约已变更',
+  dependency_not_done: '依赖未完成',
+};
+
+export function conflictTypeLabel(conflictType: string | undefined | null): string {
+  const t = (conflictType ?? '').toLowerCase();
+  return CONFLICT_TYPE_LABELS[t] ?? (conflictType || '冲突');
+}
+
 /* --------------------------- 时间线事件类型中文映射 --------------------------- */
 
 /** eventType → 中文文案（时间线展示；未收录的类型按 "对象中文名 + 动作" 兜底） */
@@ -168,7 +213,10 @@ const EVENT_TYPE_LABELS: Record<string, string> = {
   'change_request.rejected': '变更请求已拒绝', 'change_request.implemented': '变更请求已实施',
   'contract.frozen': '契约已冻结', 'contract.created': '契约已创建',
   'agent.online': 'Agent 上线', 'agent.offline': 'Agent 下线',
-  'project.created': '项目已创建',
+  'project.created': '项目已创建', 'project.settings_updated': '项目设置更新',
+  'requirement.reopened': '需求已重开', 'feature.reopened': '功能点已重开',
+  'work.claimed': '领取工作', 'work.released': '释放工作占用',
+  'issue.updated': '问题已更新',
 };
 
 /** 常见对象前缀中文名（兜底拼装用） */

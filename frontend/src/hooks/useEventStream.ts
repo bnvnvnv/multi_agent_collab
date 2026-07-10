@@ -53,8 +53,10 @@ export function useEventStream(projectId: string | null | undefined): void {
 
     /** 事件分发：按事件类型做最小代价的缓存更新，避免全量重载画布 */
     const handleEvent = (e: RealtimeEvent) => {
-      // 时间线：任何事件都可能追加时间线记录
+      // 时间线：任何事件都可能追加时间线记录；驾驶舱统计与任务池同源刷新（长驻页禁全量轮询）
       queryClient.invalidateQueries({ queryKey: ['timeline'] });
+      queryClient.invalidateQueries({ queryKey: ['project-stats'] });
+      queryClient.invalidateQueries({ queryKey: ['work-queue'] });
 
       // presence 快照：连接建立时全量替换在线列表（消除"晚加入盲区"与断线期间漏掉的 offline）
       if (e.eventType === 'presence.snapshot') {

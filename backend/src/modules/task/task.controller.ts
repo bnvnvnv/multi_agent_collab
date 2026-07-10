@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, type AuthContext } from '../../common/auth.js';
+import { requireScope, assertProjectRole, assertNotSameActor, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
@@ -124,7 +124,7 @@ async function getActiveLease(client: pg.PoolClient, taskId: string) {
  */
 const LEASE_RECOVERABLE_STATUSES = ['claimed', 'in_progress', 'test_failed', 'review_failed'];
 
-async function sweepExpiredLease(client: pg.PoolClient, auth: AuthContext, taskId: string): Promise<boolean> {
+export async function sweepExpiredLease(client: pg.PoolClient, auth: AuthContext, taskId: string): Promise<boolean> {
   const expired = (
     await client.query(
       `UPDATE task_leases SET status = 'expired'
@@ -163,7 +163,7 @@ function assertLeaseHolder(lease: Record<string, unknown>, auth: AuthContext) {
 
 function toTask(r: Record<string, unknown>) {
   return {
-    id: r.id, projectId: r.project_id, title: r.title, summary: r.summary,
+    id: r.id, seq: r.seq, projectId: r.project_id, title: r.title, summary: r.summary,
     markdown: r.markdown, structuredJson: r.structured_json,
     goal: r.goal, boundary: r.boundary_json, completionCriteria: r.completion_criteria,
     testRequirements: r.test_requirements_json, deliverables: r.deliverables_json,
@@ -388,6 +388,35 @@ taskRouter.get(
   }),
 );
 
+/**
+ * 任务关联 Issue（UI 重设计 §9.2）：按 issue_links 查询——评审打回/CI 失败自动建的
+ * Issue 其 source_id 分别是 review/ci_run，此前抽屉按 source_id 过滤导致这两条主要
+ * 失败路径的 Issue 在任务详情里不可见（"人被拦但看不到拦他的东西"）。
+ */
+taskRouter.get(
+  '/tasks/:taskId/issues',
+  h(async (req, res) => {
+    const row = await loadTask(getPool(), pathParam(req, 'taskId'));
+    await assertProjectRole(getPool(), req.auth, row.project_id, 'read');
+    const rows = await getPool().query(
+      `SELECT i.*, il.relation_type FROM issues i
+       JOIN issue_links il ON il.issue_id = i.id AND il.deleted_at IS NULL
+       WHERE il.target_type = 'task' AND il.target_id = $1
+       ORDER BY i.created_at DESC`,
+      [row.id],
+    );
+    res.json({
+      taskId: row.id,
+      items: rows.rows.map((i) => ({
+        id: i.id, seq: i.seq, title: i.title, description: i.description,
+        sourceType: i.source_type, sourceId: i.source_id ?? null,
+        severity: i.severity, status: i.status, relationType: i.relation_type,
+        createdAt: i.created_at, updatedAt: i.updated_at,
+      })),
+    });
+  }),
+);
+
 taskRouter.patch(
   '/tasks/:taskId',
   h(async (req, res) => {
@@ -428,7 +457,8 @@ taskRouter.patch(
         await client.query(
           `UPDATE tasks SET title = $2, summary = $3, markdown = $4, structured_json = $5, goal = $6,
              boundary_json = $7, completion_criteria = $8, test_requirements_json = $9, deliverables_json = $10,
-             priority = $11, status = $12, version = version + 1, updated_by_account_id = $13, updated_at = now()
+             priority = $11, status = $12, version = version + 1, updated_by_account_id = $13,
+             updated_by_api_key_id = $14, updated_by_agent_id = $15, updated_at = now()
            WHERE id = $1 RETURNING *`,
           [
             row.id,
@@ -444,6 +474,8 @@ taskRouter.patch(
             body.priority ?? row.priority,
             nextStatus,
             req.auth.accountId,
+            req.auth.apiKeyId,
+            req.auth.agentId,
           ],
         )
       ).rows[0];
@@ -493,8 +525,9 @@ taskRouter.post(
       const target = assertTransition('task', row.status, 'submit_review');
       const updated = (
         await client.query(
-          `UPDATE tasks SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId],
+          `UPDATE tasks SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
+             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
         )
       ).rows[0];
       await writeTimeline(client, req.auth, {
@@ -519,15 +552,16 @@ taskRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
-      // 评审人不能是提交人（SELF_REVIEW_FORBIDDEN）
-      if (row.updated_by_account_id && row.updated_by_account_id === req.auth.accountId) {
-        throw Errors.selfReviewForbidden();
-      }
+      // 评审人不能是提交人（SELF_REVIEW_FORBIDDEN），粒度按项目 review_isolation（D1）
+      await assertNotSameActor(client, row.project_id, {
+        accountId: row.updated_by_account_id, apiKeyId: row.updated_by_api_key_id, agentId: row.updated_by_agent_id,
+      }, req.auth);
       const target = assertTransition('task', row.status, 'approve');
       const updated = (
         await client.query(
-          `UPDATE tasks SET status = $2, updated_by_account_id = $3, updated_at = now() WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId],
+          `UPDATE tasks SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
+             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
         )
       ).rows[0];
       await writeTimeline(client, req.auth, {
@@ -565,7 +599,7 @@ taskRouter.post(
         if (activeLease || row.status === 'claimed' || row.status === 'in_progress') {
           throw Errors.taskAlreadyClaimed(row.id);
         }
-        const target = assertTransition('task', row.status, 'claim');
+        assertTransition('task', row.status, 'claim'); // 提前校验，保持"先状态后前置"的报错顺序
         // 前置：depends_on（硬依赖）任务必须已 done
         const blocking = await client.query(
           `SELECT d.target_task_id, t.status FROM task_dependencies d
@@ -610,48 +644,65 @@ taskRouter.post(
             })),
           });
         }
-        const lease = (
-          await client.query(
-            `INSERT INTO task_leases (task_id, account_id, api_key_id, agent_id, expires_at)
-             VALUES ($1,$2,$3,$4, now() + make_interval(mins => $5)) RETURNING *`,
-            [row.id, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId, body.leaseMinutes],
-          )
-        ).rows[0];
-        // 领取成功即生成 Context Snapshot（07 §6）
-        const snapshot = (
-          await client.query(
-            `INSERT INTO context_snapshots (project_id, task_id, snapshot_json,
-               created_by_account_id, created_by_api_key_id, created_by_agent_id)
-             VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-            [
-              row.project_id, row.id,
-              JSON.stringify({ ...(await buildContextSnapshotJson(client, row)), claimedAt: new Date().toISOString() }),
-              req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
-            ],
-          )
-        ).rows[0];
-        const updated = (
-          await client.query(
-            `UPDATE tasks SET status = $2, assignee_account_id = $3, assignee_api_key_id = $4,
-               assignee_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
-            [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
-          )
-        ).rows[0];
-        await writeTimeline(client, req.auth, {
-          projectId: row.project_id,
-          eventType: 'task.claimed',
-          targetType: 'task',
-          targetId: row.id,
-          summary: `领取任务「${row.title}」`,
-          payload: { leaseId: lease.id, expiresAt: lease.expires_at, note: body.note },
-        });
-        await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
-        return { task: toTask(updated), leaseId: lease.id, contextSnapshotId: snapshot.id, expiresAt: lease.expires_at };
+        return performClaim(client, req.auth, row, body.leaseMinutes, body.note);
       },
     );
     res.json(result);
   }),
 );
+
+/**
+ * 领取事务内核（/tasks/:id/claim 与 /agent/work-queue/claim-next 共用）：
+ * 前置校验由调用方完成（claim 端点的守卫 / 任务池的 claimable 过滤 + SKIP LOCKED），
+ * 这里执行 状态转移 + 租约 + Context Snapshot + assignee + timeline + 上游重算。
+ * row 必须已被 FOR UPDATE 锁定。
+ */
+export async function performClaim(
+  client: pg.PoolClient,
+  auth: AuthContext,
+  row: Record<string, unknown>,
+  leaseMinutes: number,
+  note?: string,
+) {
+  const target = assertTransition('task', row.status as string, 'claim');
+  const lease = (
+    await client.query(
+      `INSERT INTO task_leases (task_id, account_id, api_key_id, agent_id, expires_at)
+       VALUES ($1,$2,$3,$4, now() + make_interval(mins => $5)) RETURNING *`,
+      [row.id, auth.accountId, auth.apiKeyId, auth.agentId, leaseMinutes],
+    )
+  ).rows[0];
+  // 领取成功即生成 Context Snapshot（07 §6）
+  const snapshot = (
+    await client.query(
+      `INSERT INTO context_snapshots (project_id, task_id, snapshot_json,
+         created_by_account_id, created_by_api_key_id, created_by_agent_id)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+      [
+        row.project_id, row.id,
+        JSON.stringify({ ...(await buildContextSnapshotJson(client, row)), claimedAt: new Date().toISOString() }),
+        auth.accountId, auth.apiKeyId, auth.agentId,
+      ],
+    )
+  ).rows[0];
+  const updated = (
+    await client.query(
+      `UPDATE tasks SET status = $2, assignee_account_id = $3, assignee_api_key_id = $4,
+         assignee_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
+      [row.id, target, auth.accountId, auth.apiKeyId, auth.agentId],
+    )
+  ).rows[0];
+  await writeTimeline(client, auth, {
+    projectId: row.project_id as string,
+    eventType: 'task.claimed',
+    targetType: 'task',
+    targetId: row.id as string,
+    summary: `领取任务「${row.title}」`,
+    payload: { leaseId: lease.id, expiresAt: lease.expires_at, note },
+  });
+  await recomputeUpstreamStatus(client, auth, { taskId: row.id as string });
+  return { task: toTask(updated), leaseId: lease.id, contextSnapshotId: snapshot.id, expiresAt: lease.expires_at };
+}
 
 taskRouter.post(
   '/tasks/:taskId/start',
@@ -750,6 +801,40 @@ taskRouter.post(
         targetId: row.id,
         summary: `重新打开任务「${row.title}」`,
         payload: { fromStatus: row.status, toStatus: target, reason, supersededChangesetIds: superseded.rows.map((r) => r.id) },
+      });
+      await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
+      return toTask(updated);
+    });
+    res.json(result);
+  }),
+);
+
+/**
+ * 人工暂停任务（UI 重设计 §9.6）：活跃状态 → blocked，记录 previous_status 供 unblock 恢复。
+ * 治理动作不要求持有租约（协调者可暂停他人任务）；租约保持不动，unblock 后原持有者继续。
+ */
+taskRouter.post(
+  '/tasks/:taskId/block',
+  h(async (req, res) => {
+    requireScope(req.auth, 'task', 'update');
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+    const result = await withTransaction(async (client) => {
+      const row = await loadTask(client, pathParam(req, 'taskId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      const target = assertTransition('task', row.status, 'block');
+      const updated = (
+        await client.query(
+          `UPDATE tasks SET status = $2, previous_status = $3, updated_at = now() WHERE id = $1 RETURNING *`,
+          [row.id, target, row.status],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'task.blocked',
+        targetType: 'task',
+        targetId: row.id,
+        summary: `暂停任务「${row.title}」${reason ? `：${reason}` : ''}`,
+        payload: { fromStatus: row.status, toStatus: target, reason },
       });
       await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
       return toTask(updated);

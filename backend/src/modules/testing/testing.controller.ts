@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole } from '../../common/auth.js';
+import { requireScope, assertProjectRole, assertNotSameActor } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
@@ -195,14 +195,10 @@ testingRouter.post(
           await client.query(`SELECT * FROM changesets WHERE id = $1 AND task_id = $2`, [body.changesetId, task.id])
         ).rows[0];
         if (!cs) throw Errors.notFound('ChangeSet', body.changesetId);
-        // 护栏：不得测试自己提交的 ChangeSet（同账户 / 同 Key / 同 Agent）
-        if (
-          cs.submitted_by_account_id === req.auth.accountId ||
-          cs.submitted_by_api_key_id === req.auth.apiKeyId ||
-          (cs.submitted_by_agent_id != null && cs.submitted_by_agent_id === req.auth.agentId)
-        ) {
-          throw Errors.selfReviewForbidden();
-        }
+        // 护栏：不得测试自己提交的 ChangeSet（粒度按项目 review_isolation，D1）
+        await assertNotSameActor(client, task.project_id, {
+          accountId: cs.submitted_by_account_id, apiKeyId: cs.submitted_by_api_key_id, agentId: cs.submitted_by_agent_id,
+        }, req.auth);
         // 执行绑定（10_MACHINE_ACCEPTANCE A2）：声明的执行 commit 必须属于该 ChangeSet 的提交集合，
         // 防止对着环境里的旧版本/别的代码跑完把结果记到这个变更集头上
         if (body.executedCommitSha) {

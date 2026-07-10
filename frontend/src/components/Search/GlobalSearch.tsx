@@ -1,8 +1,9 @@
 /**
- * 全局搜索框（顶部栏，P0-9）：Ctrl+K 聚焦；输入时前端内存过滤当前项目的
- * 需求 + 任务（GET /requirements、GET /tasks?projectId 已加载列表）；
- * 命中项点击 → 发出画布定位请求（若不在画布页先跳画布页），
- * 由 CanvasWorkspace 消费：setCenter 定位节点 + 2s 高亮描边。
+ * 全局搜索框（顶部栏，P0-9 / §10-8 全对象扩展）：Ctrl+K 聚焦；
+ * 前端内存过滤当前项目的 需求/功能点/任务/问题/变更请求，支持短编号直达
+ * （REQ-12 / FEAT-3 / TASK-47 / ISS-9 / CR-5）。
+ * 命中项点击：画布实体（需求/功能点/任务）→ 图谱定位 + 抽屉；
+ * 问题 → 直接开抽屉；变更请求 → 治理页。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
@@ -11,13 +12,16 @@ import { navigate, useHashRoute } from '../../hooks/useHashRoute';
 import { useCanvasStore } from '../../state/canvas';
 import { useSessionStore } from '../../state/session';
 import StatusBadge from '../StatusBadge/StatusBadge';
-import { entityIcon, entityLabel } from '../Canvas/canvasMapping';
+import EntityIcon from '../EntityIcon';
+import { entityLabel } from '../Canvas/canvasMapping';
+import { entityRef, parseRefQuery } from '../../utils/refs';
 
 interface SearchHit {
-  entityType: 'requirement' | 'task';
+  entityType: 'requirement' | 'feature' | 'task' | 'issue' | 'change_request';
   entityId: string;
   title: string;
   status: string;
+  seq?: number | null;
 }
 
 export default function GlobalSearch() {
@@ -61,27 +65,68 @@ export default function GlobalSearch() {
     queryFn: () => api.listTasks(projectId!),
     enabled: !!projectId,
   });
+  // 功能点/问题/变更请求：仅在开始输入后才拉取（顶栏常驻组件不做冷加载）
+  const searching = keyword.trim().length > 0;
+  const featQuery = useQuery({
+    queryKey: ['features', projectId],
+    queryFn: () => api.listFeatures(projectId!),
+    enabled: !!projectId && searching,
+  });
+  const issueQuery = useQuery({
+    queryKey: ['issues', projectId, 'search'],
+    queryFn: () => api.listIssues({ projectId: projectId!, pageSize: 100 }),
+    enabled: !!projectId && searching,
+  });
+  const crQuery = useQuery({
+    queryKey: ['change-requests', projectId, 'search'],
+    queryFn: () => api.listChangeRequests(projectId!),
+    enabled: !!projectId && searching,
+  });
 
-  // 前端内存过滤（标题/概述包含关键字，不分大小写）
+  // 前端内存过滤：标题/概述关键字 + 短编号直达（TASK-47 / iss9 / cr-2）
   const hits = useMemo<SearchHit[]>(() => {
     const kw = keyword.trim().toLowerCase();
     if (!kw) return [];
+    const refQuery = parseRefQuery(kw);
     const match = (s?: string | null) => !!s && s.toLowerCase().includes(kw);
-    const reqs: SearchHit[] = (reqQuery.data?.items ?? [])
-      .filter((r) => match(r.title) || match(r.summary))
-      .map((r) => ({ entityType: 'requirement', entityId: r.id, title: r.title, status: r.status }));
-    const tasks: SearchHit[] = (taskQuery.data?.items ?? [])
-      .filter((t) => match(t.title) || match(t.summary))
-      .map((t) => ({ entityType: 'task', entityId: t.id, title: t.title, status: t.status }));
-    return [...reqs, ...tasks].slice(0, 12);
-  }, [keyword, reqQuery.data, taskQuery.data]);
+    const matchRef = (entityType: string, seq?: number | null) =>
+      !!refQuery && refQuery.entityType === entityType && refQuery.seq === seq;
+    const collect = <T,>(
+      items: T[] | undefined,
+      entityType: SearchHit['entityType'],
+      pick: (x: T) => { id: string; title: string; status: string; seq?: number | null; summary?: string | null },
+    ): SearchHit[] =>
+      (items ?? [])
+        .map(pick)
+        .filter((x) => match(x.title) || match(x.summary) || matchRef(entityType, x.seq))
+        .map((x) => ({ entityType, entityId: x.id, title: x.title, status: x.status, seq: x.seq }));
 
+    return [
+      ...collect(reqQuery.data?.items, 'requirement', (r) => r),
+      ...collect(featQuery.data?.items, 'feature', (f) => f),
+      ...collect(taskQuery.data?.items, 'task', (t) => t),
+      ...collect(issueQuery.data?.items, 'issue', (i) => ({ id: i.id, title: i.title, status: i.status, seq: i.seq })),
+      ...collect(crQuery.data?.items, 'change_request', (c) => ({ id: c.id, title: c.title, status: c.status, seq: c.seq })),
+    ].slice(0, 12);
+  }, [keyword, reqQuery.data, taskQuery.data, featQuery.data, issueQuery.data, crQuery.data]);
+
+  const openDrawer = useCanvasStore((s) => s.openDrawer);
   const onSelect = (hit: SearchHit) => {
     setOpen(false);
     setKeyword('');
-    // 发出定位请求；不在画布页时先跳画布页，画布加载完成后消费该请求
+    if (hit.entityType === 'change_request') {
+      navigate('/governance');
+      return;
+    }
+    if (hit.entityType === 'issue') {
+      // Issue 不在画布上：直接开抽屉（抽屉挂在图谱/任务池页）
+      openDrawer({ entityType: 'issue', entityId: hit.entityId, label: hit.title, status: hit.status });
+      if (route.path !== '/graph' && route.path !== '/work') navigate('/graph');
+      return;
+    }
+    // 画布实体：发出定位请求；不在图谱页时先跳图谱页，画布加载完成后消费该请求
     requestFocus(hit.entityType, hit.entityId);
-    if (route.path !== '/') navigate('/');
+    if (route.path !== '/graph') navigate('/graph');
   };
 
   if (!projectId) return null;
@@ -91,7 +136,7 @@ export default function GlobalSearch() {
       <input
         ref={inputRef}
         className="input global-search__input"
-        placeholder="搜索需求 / 任务（Ctrl+K）"
+        placeholder="搜索需求 / 任务 / 问题 / TASK-47（Ctrl+K）"
         value={keyword}
         onChange={(e) => {
           setKeyword(e.target.value);
@@ -109,15 +154,19 @@ export default function GlobalSearch() {
       />
       {open && keyword.trim() && (
         <div className="global-search__dropdown">
-          {hits.length === 0 && <div className="global-search__empty">无匹配的需求或任务</div>}
+          {hits.length === 0 && <div className="global-search__empty">无匹配对象（支持 REQ / FEAT / TASK / ISS / CR 短编号直达）</div>}
           {hits.map((h) => (
             <button
               key={`${h.entityType}:${h.entityId}`}
               className="global-search__item"
               onClick={() => onSelect(h)}
             >
-              <span aria-hidden="true">{entityIcon(h.entityType)}</span>
-              <span className="global-search__item-type">{entityLabel(h.entityType)}</span>
+              <EntityIcon entityType={h.entityType} />
+              {h.seq != null ? (
+                <span className="ref-badge">{entityRef(h.entityType, h.seq)}</span>
+              ) : (
+                <span className="global-search__item-type">{entityLabel(h.entityType)}</span>
+              )}
               <span className="global-search__item-title">{h.title}</span>
               <StatusBadge status={h.status} size="small" />
             </button>

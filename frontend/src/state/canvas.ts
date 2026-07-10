@@ -17,8 +17,8 @@ export interface DrawerTarget {
 
 export type DrawerMode = 'view' | 'edit';
 
-/** 侧栏状态过滤档位 */
-export type CanvasFilter = 'all' | 'red' | 'active' | 'review';
+/** 图谱状态过滤档位（工具栏 chips 与驾驶舱健康度章共用一套） */
+export type CanvasFilter = 'all' | 'red' | 'active' | 'review' | 'ready';
 
 /** 全局搜索的定位请求（画布加载完成后消费：setCenter + 2s 高亮） */
 export interface FocusRequest {

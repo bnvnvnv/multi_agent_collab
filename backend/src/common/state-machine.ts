@@ -54,7 +54,9 @@ const requirementTable: TransitionTable = withInterrupts(
     ready_for_dev: { start_dev: 'developing' },
     developing: { all_verifying: 'verifying' },
     verifying: { complete: 'done' },
-    done: { archive: 'archived' },
+    // reopen（UI 重设计 §9.5，D2 可重做）：落点 ready_for_dev 与上游推导自洽
+    //（designs 已定稿 + 任务存在 → ready_for_dev），后续任务事件重算不会打架
+    done: { archive: 'archived', reopen: 'ready_for_dev' },
     problem: { resolve_problem: RESTORE_PREVIOUS },
     blocked: { unblock: RESTORE_PREVIOUS },
     archived: {},
@@ -79,7 +81,9 @@ const featureTable: TransitionTable = withInterrupts(
     task_splitting: { start_dev: 'developing' },
     developing: { all_passed: 'verifying' },
     verifying: { accept: 'done' },
-    done: {},
+    // reopen（§9.5）：回到 task_splitting 等待补拆/重开任务，与 recompute 的
+    // "设计全通过 + 已有任务 → task_splitting" 行一致
+    done: { reopen: 'task_splitting' },
     problem: { resolve_problem: RESTORE_PREVIOUS },
     blocked: { unblock: RESTORE_PREVIOUS },
     deprecated: {},

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, type AuthContext } from '../../common/auth.js';
+import { requireScope, assertProjectRole, assertNotSameActor, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
@@ -77,7 +77,7 @@ async function loadIssue(db: pg.Pool | pg.PoolClient, id: string, forUpdate = fa
 
 function toIssue(r: Record<string, unknown>) {
   return {
-    id: r.id, projectId: r.project_id, title: r.title, description: r.description,
+    id: r.id, seq: r.seq, projectId: r.project_id, title: r.title, description: r.description,
     sourceType: r.source_type, sourceId: r.source_id ?? null,
     severity: r.severity, status: r.status,
     ownerAccountId: r.owner_account_id ?? null, ownerAgentId: r.owner_agent_id ?? null,
@@ -169,6 +169,61 @@ issueRouter.get(
   }),
 );
 
+/**
+ * 分诊指派（UI 重设计 §9.1 triage 工种的落地动作）：设置修复责任人、校准严重级。
+ * ownerAgentId 需属于 ownerAccountId（缺省 owner 账户 = 当前账户）。
+ */
+issueRouter.post(
+  '/issues/:issueId/assign',
+  h(async (req, res) => {
+    requireScope(req.auth, 'issue', 'update');
+    const body = parseBody(
+      z.object({
+        ownerAccountId: z.string().uuid().optional(),
+        ownerAgentId: z.string().uuid().optional(),
+        severity: severityEnum.optional(),
+        note: z.string().optional(),
+      }).refine((b) => b.ownerAccountId || b.ownerAgentId || b.severity, {
+        message: '至少提供 ownerAccountId / ownerAgentId / severity 之一',
+      }),
+      req.body,
+    );
+    const result = await withTransaction(async (client) => {
+      const row = await loadIssue(client, pathParam(req, 'issueId'), true);
+      await assertProjectRole(client, req.auth, row.project_id, 'write');
+      let ownerAccountId = body.ownerAccountId ?? (row.owner_account_id as string | null);
+      const ownerAgentId = body.ownerAgentId ?? (row.owner_agent_id as string | null);
+      if (body.ownerAgentId) {
+        const agent = (
+          await client.query(`SELECT account_id FROM agent_identities WHERE id = $1`, [body.ownerAgentId])
+        ).rows[0];
+        if (!agent) throw Errors.notFound('Agent 身份', body.ownerAgentId);
+        ownerAccountId = body.ownerAccountId ?? (agent.account_id as string);
+      }
+      const updated = (
+        await client.query(
+          `UPDATE issues SET owner_account_id = $2, owner_agent_id = $3, severity = $4, updated_at = now()
+           WHERE id = $1 RETURNING *`,
+          [row.id, ownerAccountId, ownerAgentId, body.severity ?? row.severity],
+        )
+      ).rows[0];
+      await writeTimeline(client, req.auth, {
+        projectId: row.project_id,
+        eventType: 'issue.updated',
+        targetType: 'issue',
+        targetId: row.id,
+        summary: `Issue「${row.title}」完成分诊${body.severity && body.severity !== row.severity ? `（严重级 ${row.severity} → ${body.severity}）` : ''}`,
+        payload: {
+          ownerAccountId, ownerAgentId,
+          severity: updated.severity, previousSeverity: row.severity, note: body.note,
+        },
+      });
+      return toIssue(updated);
+    });
+    res.json(result);
+  }),
+);
+
 issueRouter.post(
   '/issues/:issueId/resolve',
   h(async (req, res) => {
@@ -216,14 +271,10 @@ issueRouter.post(
       const row = await loadIssue(client, pathParam(req, 'issueId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       const meta = (row.metadata ?? {}) as Record<string, unknown>;
-      // 验证人不得是 resolve 人
-      if (
-        meta.resolvedByAccountId === req.auth.accountId ||
-        meta.resolvedByApiKeyId === req.auth.apiKeyId ||
-        (meta.resolvedByAgentId != null && meta.resolvedByAgentId === req.auth.agentId)
-      ) {
-        throw Errors.selfReviewForbidden();
-      }
+      // 验证人不得是 resolve 人（粒度按项目 review_isolation，D1）
+      await assertNotSameActor(client, row.project_id, {
+        accountId: meta.resolvedByAccountId, apiKeyId: meta.resolvedByApiKeyId, agentId: meta.resolvedByAgentId,
+      }, req.auth);
       if (body.passed) {
         // resolved → verified，验证通过后自动关闭（verified → closed）
         const verified = assertTransition('issue', row.status, 'verify_pass');
