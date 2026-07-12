@@ -55,29 +55,60 @@ describe('需求：CRUD、版本与评审链路', () => {
     expect(stale.body.code).toBe('VERSION_CONFLICT');
   });
 
-  it('submit-review → approve（他人评审）→ ready_for_design；自评审 403', async () => {
+  it('submit-review 创建 Revision 评审轮次；评论不闭轮，批准后推进状态；自评审 403', async () => {
     const r = await createRequirement(app, projectId, '待评审需求');
     const submitted = await request(app).post(`/api/v1/requirements/${r.id}/submit-review`).set(DEV_AUTH);
     expect(submitted.status).toBe(200);
     expect(submitted.body.status).toBe('submitted_for_review');
+    expect(submitted.body.reviewRound).toEqual(expect.objectContaining({
+      targetType: 'requirement',
+      targetId: r.id,
+      revisionNumber: 1,
+      roundNumber: 1,
+      status: 'open',
+    }));
 
-    // 提交人自己 approve → SELF_REVIEW_FORBIDDEN
-    const selfApprove = await request(app).post(`/api/v1/requirements/${r.id}/approve`).set(DEV_AUTH);
+    const current = await request(app)
+      .get('/api/v1/review-rounds/current')
+      .query({ targetType: 'requirement', targetId: r.id })
+      .set(DEV_AUTH);
+    expect(current.status).toBe(200);
+    expect(current.body.id).toBe(submitted.body.reviewRound.id);
+
+    const selfApprove = await request(app)
+      .post('/api/v1/reviews')
+      .set(DEV_AUTH)
+      .send({ reviewRoundId: submitted.body.reviewRound.id, status: 'approved' });
     expect(selfApprove.status).toBe(403);
     expect(selfApprove.body.code).toBe('SELF_REVIEW_FORBIDDEN');
 
-    const approved = await request(app).post(`/api/v1/requirements/${r.id}/approve`).set(reviewer.auth);
-    expect(approved.status).toBe(200);
-    expect(approved.body.status).toBe('ready_for_design');
+    const commented = await request(app)
+      .post('/api/v1/reviews')
+      .set(reviewer.auth)
+      .send({ reviewRoundId: submitted.body.reviewRound.id, status: 'commented', comments: '补充建议' });
+    expect(commented.status).toBe(201);
+    expect(commented.body.reviewRound.status).toBe('open');
+
+    const approved = await request(app)
+      .post('/api/v1/reviews')
+      .set(reviewer.auth)
+      .send({ reviewRoundId: submitted.body.reviewRound.id, status: 'approved' });
+    expect(approved.status).toBe(201);
+    expect(approved.body.reviewRound.status).toBe('approved');
+    const after = await request(app).get(`/api/v1/requirements/${r.id}`).set(DEV_AUTH);
+    expect(after.body.status).toBe('ready_for_design');
+
+    const noCurrent = await request(app)
+      .get('/api/v1/review-rounds/current')
+      .query({ targetType: 'requirement', targetId: r.id })
+      .set(DEV_AUTH);
+    expect(noCurrent.status).toBe(409);
   });
 
-  it('非法状态转移返回 409 INVALID_STATE（draft 直接 approve）', async () => {
+  it('已删除绕过评审轮次的 direct approve 路由', async () => {
     const r = await createRequirement(app, projectId, '未提交的需求');
     const res = await request(app).post(`/api/v1/requirements/${r.id}/approve`).set(reviewer.auth);
-    expect(res.status).toBe(409);
-    expect(res.body.code).toBe('INVALID_STATE');
-    expect(res.body.message).toContain('draft');
-    expect(res.body.details.allowedCommands).toContain('submit_review');
+    expect(res.status).toBe(404);
   });
 
   it('DELETE 软删后列表与详情不可见', async () => {

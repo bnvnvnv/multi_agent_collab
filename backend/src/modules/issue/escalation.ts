@@ -5,7 +5,7 @@ import { assertTransition, allowedCommands } from '../../common/state-machine.js
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { insertIssue } from './issue.controller.js';
 
-/** 打回循环升级上限（对抗审核 P1）：supersede / verify_fail 达到该次数即自动阻塞任务。 */
+/** supersede / verify_fail 达到该次数时自动升级问题并阻塞任务。 */
 export const ESCALATION_LIMIT = 3;
 
 /**

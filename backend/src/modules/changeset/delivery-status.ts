@@ -33,13 +33,24 @@ export async function requiredCaseLatestRuns(
   return (
     await db.query(
       `SELECT tc.id, tc.title, (tc.execution_spec IS NOT NULL) AS machine_verifiable,
-              (SELECT tr.status FROM test_runs tr
-                WHERE tr.test_case_id = tc.id AND tr.changeset_id = $2
-                ORDER BY tr.executed_at DESC LIMIT 1) AS latest_status,
-              (SELECT tr.executed_commit_sha IS NOT NULL AND tr.machine_evidence IS NOT NULL FROM test_runs tr
-                WHERE tr.test_case_id = tc.id AND tr.changeset_id = $2
-                ORDER BY tr.executed_at DESC LIMIT 1) AS latest_machine
+              latest.status AS latest_status, latest.machine_verified AS latest_machine
        FROM test_cases tc
+       LEFT JOIN LATERAL (
+           SELECT tr.status,
+                  (tr.status = 'passed'
+                   AND tr.trust_status = 'verified'
+                   AND tr.executed_commit_sha IS NOT NULL
+                   AND ra.status = 'verified'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM runner_attestation_trust_revocations revocation
+                      WHERE revocation.attestation_id = ra.id
+                   )) AS machine_verified
+             FROM test_runs tr
+             LEFT JOIN runner_attestations ra ON ra.id = tr.attestation_id
+            WHERE tr.test_case_id = tc.id AND tr.changeset_id = $2
+            ORDER BY tr.executed_at DESC, tr.id DESC
+            LIMIT 1
+       ) latest ON true
        WHERE tc.task_id = $1 AND tc.is_required AND tc.status = 'active'`,
       [taskId, changesetId],
     )
@@ -56,8 +67,8 @@ export async function computeDeliveryStatus(db: pg.Pool | pg.PoolClient, taskId:
   const cs = await getActiveChangeset(db, taskId);
   if (!cs) return null;
   // CI 门：项目开启 CI 时，活跃 ChangeSet 的最新 CiRun 必须 passed 才能进入评审/测试推导；
-  // 评审/测试结果先到也不能越过 CI。failed 的回退（→ in_progress + Issue）由 ci-runs 端点
-  // 显式执行（in_progress 不在推导范围）；此处对 failed 兜底停在 ci_running（等待重跑）。
+  // 评审/测试结果先到也不能越过 CI。failed 的回退与 Issue 由可信 Runner Attestation
+  // 投影显式执行；此处对非 passed 结果兜底停在 ci_running（等待新 Job）。
   const ciRequired = (
     await db.query(
       `SELECT p.ci_required FROM projects p JOIN tasks t ON t.project_id = p.id WHERE t.id = $1`,
@@ -66,7 +77,17 @@ export async function computeDeliveryStatus(db: pg.Pool | pg.PoolClient, taskId:
   ).rows[0]?.ci_required;
   if (ciRequired) {
     const latestCi = (
-      await db.query(`SELECT status FROM ci_runs WHERE changeset_id = $1 ORDER BY created_at DESC LIMIT 1`, [cs.id])
+      await db.query(
+        `SELECT cr.status FROM ci_runs cr
+         JOIN runner_attestations ra ON ra.id = cr.attestation_id AND ra.status = 'verified'
+         WHERE cr.changeset_id = $1 AND cr.trust_status = 'verified'
+           AND NOT EXISTS (
+             SELECT 1 FROM runner_attestation_trust_revocations revocation
+              WHERE revocation.attestation_id = ra.id
+           )
+         ORDER BY cr.created_at DESC LIMIT 1`,
+        [cs.id],
+      )
     ).rows[0];
     if (latestCi?.status !== 'passed') return 'ci_running';
   }
@@ -74,7 +95,7 @@ export async function computeDeliveryStatus(db: pg.Pool | pg.PoolClient, taskId:
   if (cases.some((c) => c.latest_status === 'failed')) return 'test_failed';
   if (cs.review_status === 'changes_requested' || cs.review_status === 'rejected') return 'review_failed';
   if (cs.review_status !== 'approved') return 'code_reviewing';
-  if (!cases.every((c) => c.latest_status === 'passed')) return 'testing';
+  if (cases.length === 0 || !cases.every((c) => c.latest_status === 'passed')) return 'testing';
   return 'passed';
 }
 
@@ -93,7 +114,7 @@ export async function recomputeDeliveryStatus(
   if (!task || !DELIVERY_STATES.includes(task.status)) return task;
   const next = await computeDeliveryStatus(client, taskId);
   if (!next || next === task.status) return task;
-  // 防"补跑洗白"（对抗审核 T4）：任务已 test_failed/review_failed 时，仅靠对当前 ChangeSet
+  // 防止“补跑洗白”：任务已 test_failed/review_failed 时，仅靠对当前 ChangeSet
   // 补一条 passed run / 补一条 approved 评审不足以翻绿——还需其来源 Issue 已了结
   //（open/fixing 状态的关联 Issue 存在即维持失败态）；提交新 ChangeSet（resume）不受此限，
   // 因为那时任务已离开失败态。

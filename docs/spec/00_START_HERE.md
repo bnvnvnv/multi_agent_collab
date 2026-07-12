@@ -5,6 +5,9 @@
 
 这是一套用于启动本地 Agents 实现“多 Agent 协作开发系统”的完整文档包。文档包分为产品、架构、后端、前端、Agent Skill、工程实施、测试验收、运维和模板九大部分。
 
+仓库根目录的 [`AGENTS.md`](../../AGENTS.md) 是唯一 Agent 执行规则入口；本文其余相对路径均以
+`docs/spec/` 为根。
+
 ## 1. 你要构建的系统是什么
 
 本系统是一个面向多 Agent 并行研发的协作平台，按"一次交付完整端到端系统"定位构建。它通过统一事实源和协作图谱解决以下问题：
@@ -103,6 +106,8 @@ Agent 不应该直接 PATCH 状态。
 3. `03_backend/03_DATABASE_SCHEMA.sql`
 4. `03_backend/04_API_DESIGN.md`
 5. `03_backend/05_OPENAPI.yaml`
+6. `03_backend/09_CI_INTEGRATION.md`
+7. `03_backend/10_MACHINE_ACCEPTANCE.md`
 
 ### 阶段 4：实现 Agent Skill
 
@@ -115,6 +120,7 @@ Agent 不应该直接 PATCH 状态。
 1. `04_frontend/01_FRONTEND_UX_SPEC.md`
 2. `04_frontend/02_CANVAS_INTERACTION_SPEC.md`
 3. `04_frontend/03_NODE_VISUAL_SPEC.md`
+4. `04_frontend/05_UI_DESIGN_SYSTEM.md`
 
 ### 阶段 6：工程化验收
 
@@ -123,13 +129,20 @@ Agent 不应该直接 PATCH 状态。
 3. `07_testing_acceptance/03_E2E_SCENARIOS.md`
 4. `07_testing_acceptance/05_ENGINEERING_ACCEPTANCE_CHECKLIST.md`
 
+### 阶段 7：部署与运维
+
+1. `08_operations/01_DEPLOYMENT_GUIDE.md`
+2. `08_operations/03_BACKUP_AND_RECOVERY.md`
+3. `08_operations/05_OBSERVABILITY.md`
+4. `08_operations/06_FRONTEND_RELEASE.md`
+
 ## 4. 给本地 Agent 的启动命令建议
 
 如果你使用支持读取仓库文档的本地 Agent，可以这样下达任务：
 
 ```text
-请先阅读 AGENTS.md 和 00_START_HERE.md，然后基于 06_engineering/02_ENGINEERING_TASK_BREAKDOWN.md 按 Phase 顺序实现完整系统（全部 Phase 均为交付范围）。
-要求严格遵守 03_backend/05_OPENAPI.yaml、03_backend/03_DATABASE_SCHEMA.sql 和 07_testing_acceptance/02_ACCEPTANCE_CRITERIA.md。
+请先阅读 AGENTS.md 和 docs/spec/00_START_HERE.md，然后基于 docs/spec/06_engineering/02_ENGINEERING_TASK_BREAKDOWN.md 按 Phase 顺序实现完整系统（全部 Phase 均为交付范围）。
+要求严格遵守 docs/spec/03_backend/05_OPENAPI.yaml、docs/spec/03_backend/03_DATABASE_SCHEMA.sql 和 docs/spec/07_testing_acceptance/02_ACCEPTANCE_CRITERIA.md。
 每完成一个模块，更新实现状态并运行对应测试。
 ```
 
@@ -164,4 +177,4 @@ Agent 不应该直接 PATCH 状态。
 - JSON：示例数据和上下文包；
 - CSV：验收测试用例矩阵。
 
-所有内容均可直接复制到工程仓库的 `/docs` 目录。
+当前仓库将文档包维护在 `docs/spec/`，并通过 `npm run check:docs` 校验 manifest 与 checksum。

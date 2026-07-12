@@ -18,6 +18,23 @@ export interface ListResponse<T> {
   pageSize: number;
 }
 
+export type SearchEntityType = 'requirement' | 'feature' | 'task' | 'issue' | 'change_request';
+
+export interface SearchResultItem {
+  entityType: SearchEntityType;
+  entityId: string;
+  projectId: string;
+  seq: number;
+  title: string;
+  summary: string | null;
+  status: string;
+}
+
+export interface SearchResponse {
+  items: SearchResultItem[];
+  nextCursor: string | null;
+}
+
 /** Agent 展示身份（永不包含裸 key） */
 export interface AgentIdentity {
   id: string;
@@ -42,6 +59,7 @@ export interface ApiKeyInfo {
   id: string;
   name: string;
   scopes?: string[];
+  projectIds?: string[];
   status?: string;
   expiresAt?: string | null;
   lastUsedAt?: string | null;
@@ -55,6 +73,12 @@ export interface ApiKeyInfo {
 export interface RegisterResponse {
   account: Account;
   apiKey: ApiKeyInfo;
+}
+
+/** POST /sessions：API Key 仅在该请求中使用，后续鉴权依赖 HttpOnly Cookie。 */
+export interface BrowserSessionResponse {
+  account: Account;
+  expiresAt: string;
 }
 
 /** 项目 */
@@ -89,10 +113,65 @@ export interface Requirement extends BaseDoc {
 }
 
 /** 功能点 */
-export type Feature = BaseDoc;
+export interface Feature extends BaseDoc {
+  requirementIds?: string[];
+}
 
 /** 设计文档 */
-export type DesignDoc = BaseDoc;
+export interface DesignDoc extends BaseDoc {
+  featureIds?: string[];
+}
+
+export type ContractType = 'api' | 'data' | 'page' | 'job' | 'integration';
+
+export interface Contract {
+  id: string;
+  projectId: string;
+  designDocId?: string | null;
+  contractType: ContractType;
+  name: string;
+  status: string;
+  version: number;
+  markdown?: string | null;
+  schemaJson?: Record<string, unknown> | null;
+  activeBaselineId?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ImpactAreaInput {
+  areaType: 'api' | 'class' | 'table' | 'page' | 'job' | 'config' | 'path';
+  areaKey: string;
+  changeType: 'create' | 'modify' | 'delete' | 'read';
+  description?: string;
+}
+
+export interface TaskDraftSuggestion {
+  taskName: string;
+  description: string;
+  goal: string;
+  boundary: { inScope: string[]; outOfScope: string[] };
+  completionCriteria: string[];
+  estimatedComplexity: 'simple' | 'medium' | 'complex';
+  estimatedHours: number;
+  impactAreas: ImpactAreaInput[];
+  dependencies: string[];
+  suggestedDependencies: string[];
+  reasoning: string;
+}
+
+export interface SplitSuggestionResponse {
+  designDocId: string;
+  designVersion: number;
+  strategies: Array<{
+    strategy: string;
+    confidence: number;
+    taskCount: number;
+    parallelizable: boolean;
+    suggestions: TaskDraftSuggestion[];
+  }>;
+  recommended: string;
+}
 
 /** 任务 */
 export interface Task extends BaseDoc {
@@ -106,6 +185,20 @@ export interface Task extends BaseDoc {
   assigneeAccountId?: string | null;
   assigneeApiKeyId?: string | null;
   assigneeAgentId?: string | null;
+}
+
+export interface ReviewRound {
+  id: string;
+  projectId: string;
+  targetType: 'requirement' | 'feature' | 'design_doc' | 'contract' | 'task' | 'changeset';
+  targetId: string;
+  targetStage?: FeatureReviewStage | null;
+  revisionId: string;
+  revisionNumber: number;
+  roundNumber: number;
+  status: 'open' | 'approved' | 'changes_requested' | 'rejected' | 'superseded';
+  submittedAt: string;
+  closedAt?: string | null;
 }
 
 /**
@@ -123,7 +216,132 @@ export type EntityDetail = BaseDoc & {
   repositoryIds?: string[];
 };
 
-/** 画布节点（GET /canvas 返回形状，UI 重设计后端富化字段见 canvas.controller enrich） */
+export type CanvasWorkflowPhase =
+  | 'requirement'
+  | 'feature'
+  | 'design'
+  | 'development'
+  | 'verification'
+  | 'acceptance';
+
+export type FeatureReviewStage = Exclude<CanvasWorkflowPhase, 'requirement'>;
+
+export interface FeatureStageReviewInvalidReason {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export interface CanvasDetailTarget {
+  entityType: string;
+  entityId: string;
+  taskId?: string;
+}
+
+export interface CanvasReviewSummary {
+  rounds: number;
+  latestRound: number | null;
+  /** 数据库中最新评审轮的原始结论，仅用于审计历史。 */
+  latestStatus: string | null;
+  /** 服务端按当前证据与前序批准链重算后的结论。 */
+  effectiveStatus?: string | null;
+  /** 缺失时代表旧服务契约，前端不得据此把 approved 当作当前有效。 */
+  isCurrent?: boolean;
+  invalidReason?: FeatureStageReviewInvalidReason | null;
+}
+
+export interface FeatureStageReviewSummary extends CanvasReviewSummary {
+  latestReviewRoundId: string | null;
+  effectiveStatus: string | null;
+  isCurrent: boolean;
+  invalidReason: FeatureStageReviewInvalidReason | null;
+  revisionId: string | null;
+  revisionNumber: number | null;
+  evidenceHash: string | null;
+  contentHash: string | null;
+  basisReviewRoundId: string | null;
+  submittedAt: string | null;
+  closedAt: string | null;
+}
+
+export interface FeatureStageGateBlocker {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export interface FeatureStageGate {
+  featureId: string;
+  stage: FeatureReviewStage;
+  predecessorStage: FeatureReviewStage | null;
+  allowed: boolean;
+  approvedReviewRoundId: string | null;
+  blockers: FeatureStageGateBlocker[];
+}
+
+export interface FeatureStageReviewSummaryResponse {
+  featureId: string;
+  stage: FeatureReviewStage;
+  review: FeatureStageReviewSummary;
+  entryGate: FeatureStageGate;
+}
+
+export interface FeatureStageReviewContributor {
+  accountId: string | null;
+  apiKeyId: string | null;
+  agentId: string | null;
+  sourceType: string;
+  sourceId: string;
+}
+
+export interface FeatureStageReviewRevision {
+  id: string;
+  revisionNumber: number;
+  basisReviewRoundId: string | null;
+  evidenceHash: string;
+  contentHash: string;
+  snapshot: Record<string, unknown>;
+  contributors: FeatureStageReviewContributor[];
+  submittedBy: {
+    accountId: string;
+    apiKeyId: string;
+    agentId: string | null;
+  };
+  createdAt: string;
+}
+
+export interface FeatureStageReviewSubmission {
+  featureId: string;
+  stage: FeatureReviewStage;
+  revision: FeatureStageReviewRevision;
+  reviewRound: ReviewRound;
+}
+
+export interface CanvasWorkflowMetric {
+  key: string;
+  label: string;
+  value: number;
+  total?: number;
+}
+
+export interface CanvasWorkflowWorker {
+  agentId: string | null;
+  name: string;
+  role: 'analyst' | 'design' | 'dev' | 'test' | 'review';
+  state: 'idle' | 'busy' | 'error' | 'celebrate';
+}
+
+export interface CanvasWorkflowData {
+  phase: CanvasWorkflowPhase;
+  phaseLabel: string;
+  detailTarget: CanvasDetailTarget;
+  review: CanvasReviewSummary;
+  metrics: CanvasWorkflowMetric[];
+  workers: CanvasWorkflowWorker[];
+  issues?: Array<{ id: string; seq?: number | null; severity: string; status: string | null }>;
+}
+
+/** 画布节点（GET /canvas 返回形状，UI 设计系统后端富化字段见 canvas.controller enrich） */
 export interface CanvasNodeDto {
   id: string;
   entityType: string;
@@ -141,9 +359,20 @@ export interface CanvasNodeDto {
   /** 任务：负责 Agent（小人接线数据源） */
   assignee?: { agentId: string; name: string } | null;
   /** 任务：未了结关联 Issue（"有红必有出处"角标） */
-  issues?: Array<{ id: string; seq?: number | null; severity: string; status: string }>;
+  issues?: Array<{ id: string; seq?: number | null; severity: string; status: string | null }>;
   /** 需求/功能点：子任务进度（进度环数据源） */
   progress?: { done: number; total: number };
+  /** 交付叶子节点的所属任务，用于直接打开独立详情。 */
+  taskId?: string | null;
+  /** 产品画布阶段投影。阶段节点自身不是事实实体，详情必须跳转到 detailTarget。 */
+  workflow?: CanvasWorkflowData;
+  phase?: CanvasWorkflowPhase;
+  phaseLabel?: string;
+  detailTarget?: CanvasDetailTarget;
+  review?: CanvasReviewSummary;
+  metrics?: CanvasWorkflowMetric[];
+  workers?: CanvasWorkflowWorker[];
+  context?: Record<string, unknown>;
 }
 
 /** 画布边（归属边落库 + 依赖/冲突派生边，字段与后端 canvas.controller 返回形状一致） */
@@ -160,8 +389,17 @@ export interface CanvasEdgeDto {
 
 /** 画布数据 */
 export interface CanvasData {
-  canvasViewId?: string;
-  layoutType?: string;
+  canvasViewId: string;
+  layoutType: string;
+  /** 当前项目事实图 revision；实时失效后可据此确认投影已追平。 */
+  projectionRevision: number;
+  /** 当前有界窗口信息。加载更多会提高 nodeLimit 并整批重取，避免客户端分页拼接漂移。 */
+  pageInfo: {
+    total: number;
+    returned: number;
+    hasMore: boolean;
+    nextLimit: number | null;
+  };
   nodes: CanvasNodeDto[];
   edges: CanvasEdgeDto[];
 }
@@ -205,24 +443,30 @@ export interface ProjectStats {
   attention: AttentionItem[];
 }
 
-/* ------------------------- 统一任务池（GET /agent/work-queue，§9.1） ------------------------- */
+/* ------------------------- Agent 工作池（GET /agent/work-queue，§9.1） ------------------------- */
 
-export type WorkType = 'dev' | 'review' | 'test' | 'split' | 'triage';
+export type WorkType = 'analysis' | 'design' | 'dev' | 'review' | 'test' | 'acceptance' | 'split' | 'triage';
 export type WorkReadiness = 'ready' | 'blocked' | 'held';
 
-/** 工作项统一信封（五工种同一队列语义） */
+/** 工作项统一信封（所有工种使用同一队列、占用和交接语义） */
 export interface WorkItem {
   workType: WorkType;
-  ref: { type: 'task' | 'changeset' | 'feature' | 'issue'; id: string; seq: number };
+  ref: {
+    type: 'requirement' | 'feature' | 'design_doc' | 'contract' | 'task' | 'changeset' | 'issue';
+    id: string;
+    seq: number;
+  };
   title: string;
   priority?: string | null;
   status: string;
   readiness: WorkReadiness;
   claimableByMe: boolean;
-  notClaimableReason?: 'self' | 'blocked' | 'held';
+  notClaimableReason?: 'self' | 'blocked' | 'held' | 'forbidden';
   blockedBy?: Array<{ type?: string; reason?: string; title?: string; seq?: number | null; [k: string]: unknown }>;
   holder?: { displayName: string; agentName: string | null; isMe: boolean } | null;
   holdExpiresAt?: string | null;
+  /** 仅当前精确 Principal 持有时返回。 */
+  assignmentId?: string;
   since: string;
   /** review/test 附属任务引用 */
   task?: { id: string; seq: number; title: string } | null;
@@ -231,6 +475,16 @@ export interface WorkItem {
     changesetId?: string;
     pendingCases?: Array<{ id: string; title: string }>;
     severity?: string;
+    reviewRoundId?: string;
+    targetType?: string;
+    targetStage?: FeatureReviewStage | null;
+    revisionNumber?: number;
+    reviewStatus?: string;
+    effectiveStatus?: string | null;
+    isCurrent?: boolean;
+    invalidReason?: FeatureStageReviewInvalidReason | null;
+    designDocs?: Array<{ id: string; title: string; status: string; version: number }>;
+    [key: string]: unknown;
   };
 }
 
@@ -295,16 +549,68 @@ export interface StreamTokenResponse {
 export interface RealtimeEvent {
   eventType: string;
   projectId?: string;
+  sequence?: string | number;
+  schemaVersion?: number;
+  occurredAt?: string;
   targetType?: string;
   targetId?: string;
   summary?: string;
   /** 后端解析后的展示身份（可能是字符串或对象），前端永不展示裸 key */
   actor?: unknown;
   /** presence 事件（agent.online/offline）的身份字段（events.controller writePresenceEvent） */
+  accountId?: string;
   accountName?: string;
+  agentId?: string | null;
   agentName?: string | null;
+  at?: string;
   /** presence.snapshot：连接建立时下发的当前在线列表（消除晚加入盲区） */
-  agents?: Array<{ displayName?: string; accountName?: string; agentName?: string | null }>;
+  agents?: Array<{
+    accountId?: string;
+    displayName?: string;
+    accountName?: string;
+    agentName?: string | null;
+  }>;
+  canvasId?: string | null;
+  nodeId?: string;
+  position?: { x: number; y: number };
+  status?: string;
+  toStatus?: string;
+  version?: number;
+  documentType?: string;
+  documentId?: string;
+  ttlSeconds?: number;
+  editors?: DocumentEditSession[];
+}
+
+export type DocumentType = 'requirement' | 'feature' | 'design_doc' | 'contract' | 'task';
+
+export interface DocumentEditSession {
+  editorSessionId: string;
+  documentType: DocumentType;
+  documentId: string;
+  editor: {
+    accountId: string;
+    accountName: string;
+    apiKeyId: string;
+    agentId?: string | null;
+    agentName?: string | null;
+    agentRole?: string | null;
+  };
+  acquiredAt: string;
+  heartbeatAt: string;
+  expiresAt: string;
+}
+
+export interface DocumentEditSnapshot {
+  projectId: string;
+  ttlSeconds: number;
+  editors: DocumentEditSession[];
+}
+
+export interface DocumentEditSessionResult {
+  acquired: boolean;
+  session: DocumentEditSession;
+  snapshot: DocumentEditSnapshot;
 }
 
 /** 并行冲突（GET /graph/projects/{id}/conflicts items，含双方任务摘要） */
@@ -373,10 +679,13 @@ export interface TestRun {
 /** 评审（GET /reviews?targetType&targetId items） */
 export interface Review {
   id: string;
+  reviewRoundId: string;
+  roundNumber?: number;
   projectId: string;
   targetType: string;
   targetId: string;
   targetVersion?: number | null;
+  revisionId?: string;
   status: string;
   comments?: string | null;
   commentsJson?: Record<string, unknown>;
@@ -390,7 +699,75 @@ export interface IssueLink {
   relationType?: string | null;
 }
 
-/** 问题（GET /issues/{id}，详情含 links） */
+export type IssueEvidenceType =
+  | 'git_verification'
+  | 'runner_attestation'
+  | 'ci_run'
+  | 'test_run'
+  | 'changeset';
+
+/** Issue 解决/复验所引用的服务端可核验证据。 */
+export interface IssueEvidenceRef {
+  type: IssueEvidenceType;
+  id: string;
+}
+
+export interface IssueResolution {
+  id: string;
+  issueId: string;
+  resolutionNumber: number;
+  resolution: string;
+  fixedChangesetId?: string | null;
+  evidenceRefs: IssueEvidenceRef[];
+  trustStatus: 'trusted' | 'legacy_untrusted';
+  resolvedByAccountId?: string | null;
+  resolvedByApiKeyId?: string | null;
+  resolvedByAgentId?: string | null;
+  createdAt: string;
+}
+
+export interface IssueVerification {
+  id: string;
+  issueId: string;
+  resolutionId: string;
+  verdict: 'passed' | 'failed';
+  note?: string | null;
+  evidenceRefs: IssueEvidenceRef[];
+  trustStatus: 'trusted' | 'legacy_untrusted';
+  verifiedByAccountId?: string | null;
+  verifiedByApiKeyId?: string | null;
+  verifiedByAgentId?: string | null;
+  createdAt: string;
+}
+
+export interface IssueRiskAcceptance {
+  id: string;
+  issueId: string;
+  verdict: 'wont_fix' | 'duplicate' | 'invalid';
+  reason: string;
+  acceptedByAccountId?: string | null;
+  acceptedByApiKeyId?: string | null;
+  acceptedByAgentId?: string | null;
+  createdAt: string;
+}
+
+export interface ResolveIssueRequest {
+  resolution: string;
+  fixedChangesetId?: string;
+  evidenceRefs?: IssueEvidenceRef[];
+}
+
+export interface VerifyIssueRequest {
+  passed: boolean;
+  note?: string;
+  evidenceRefs: [IssueEvidenceRef, ...IssueEvidenceRef[]];
+}
+
+export type CloseIssueRequest =
+  | { reason: 'wont_fix' | 'duplicate' | 'invalid'; note: string }
+  | { reason?: never; note?: string };
+
+/** 问题（GET /issues/{id}，详情含结构化解决、复验、风险接受与 links） */
 export interface Issue {
   id: string;
   seq?: number | null;
@@ -404,6 +781,10 @@ export interface Issue {
   ownerAccountId?: string | null;
   ownerAgentId?: string | null;
   metadata?: Record<string, unknown>;
+  currentResolutionId?: string | null;
+  currentResolution?: IssueResolution | null;
+  verifications?: IssueVerification[];
+  riskAcceptances?: IssueRiskAcceptance[];
   createdAt?: string;
   updatedAt?: string;
   closedAt?: string | null;

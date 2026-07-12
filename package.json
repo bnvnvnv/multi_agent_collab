@@ -7,6 +7,8 @@
     "test:backend": "npm --prefix backend test",
     "test:e2e": "npm --prefix e2e test",
     "build:frontend": "npm --prefix frontend run build",
-    "dev": "echo \"后端: npm --prefix backend run dev (http://localhost:3000/api/v1) | 前端: npm --prefix frontend run dev | Skill 冒烟: cd skill/python && python smoke_online.py\" && npm --prefix backend run dev"
+    "check:docs": "node scripts/check-docs-metadata.mjs",
+    "check:openapi": "node scripts/check-openapi-routes.mjs",
+    "dev": "echo \"后端: npm --prefix backend run dev (http://localhost:3000/api/v1) | 前端: npm --prefix frontend run dev | Skill 在线冒烟仅用于启用公开注册的隔离环境，见 skill/README.md\" && npm --prefix backend run dev"
   }
 }

@@ -14,19 +14,19 @@ describe('场景 7：幂等创建', () => {
 
     // 1. 首次创建
     const first = ok(
-      await call('POST', '/requirements', { actor: ctx.dev, body, headers: { 'idempotency-key': key } }),
+      await call('POST', '/requirements', { actor: ctx.analyst, body, headers: { 'idempotency-key': key } }),
       201, '首次创建',
     );
 
     // 2-3. 模拟网络超时后用相同 key 重试 → 返回同一需求
     const retry = ok(
-      await call('POST', '/requirements', { actor: ctx.dev, body, headers: { 'idempotency-key': key } }),
+      await call('POST', '/requirements', { actor: ctx.analyst, body, headers: { 'idempotency-key': key } }),
       201, '幂等重试',
     );
     expect(retry.id).toBe(first.id);
 
     // 期望：不重复创建
-    const list = ok(await call('GET', `/requirements?projectId=${ctx.projectId}`, { actor: ctx.dev }));
+    const list = ok(await call('GET', `/requirements?projectId=${ctx.projectId}`, { actor: ctx.analyst }));
     const sameTitle = list.items.filter((r: any) => r.title === '幂等创建的需求');
     expect(sameTitle).toHaveLength(1);
 
@@ -37,7 +37,7 @@ describe('场景 7：幂等创建', () => {
 
     // 护栏：同 key 不同请求体 → 409 IDEMPOTENCY_KEY_REUSED
     const misuse = await call('POST', '/requirements', {
-      actor: ctx.dev,
+      actor: ctx.analyst,
       body: { ...body, title: '不同的请求体' },
       headers: { 'idempotency-key': key },
     });

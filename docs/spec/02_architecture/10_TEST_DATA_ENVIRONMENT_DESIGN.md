@@ -2,6 +2,13 @@
 
 版本：v0.2
 
+> 实现说明（2026-07-11）：当前权威 Provider 为 `docker-postgres`。环境记录是资源槽；claim
+> 会实际启动并健康检查 PostgreSQL 容器，release/租约回收会实际销毁容器。数据库凭证使用
+> AES-256-GCM 加密保存并绑定 environment id + generation，只能按租约领取一次。未配置 Provider
+> 时所有外部操作 fail-closed。PostgreSQL 容器不发布宿主端口，后端和 Runner 通过带受管标签的
+> internal bridge 访问；同幂等键并发 claim 会等待首个操作并回放同一结果。该 Provider 不支持
+> 外部服务 Mock，带 mocks 的快照会被明确拒绝。
+
 ## 1. 设计目标
 
 解决测试可重复性和数据管理问题：
@@ -130,10 +137,8 @@ async function applySnapshot(envId: string, snapshotId: string, options: ApplyOp
     }
   }
   
-  // 3. 配置Mock
-  for (const mock of snapshot.mocks) {
-    await mockService.configure(mock);
-  }
+  // 3. Provider 能力必须覆盖快照声明；当前 docker-postgres 对 mocks fail-closed
+  if (snapshot.mocks.length > 0) throw new CapabilityNotConfigured('external_service_mocks');
   
   // 4. 验证
   if (options.validateAfterApply) {
@@ -557,6 +562,11 @@ async function createReproductionPackage(testRun: TestRun) {
 ```
 
 ### 6.3 使用复现包
+
+当前仅实现复现包的不可变元数据、真实环境供应和快照恢复。任意测试命令必须交给受信 Runner
+执行；后端不得直接执行客户端提交的命令。因此 `POST /test-runs/reproduce` 当前固定返回
+`501 CAPABILITY_NOT_CONFIGURED(test_reproduction_runner)`，下列流程是未来 Runner Job 契约，
+不能作为当前已交付能力。
 
 ```http
 POST /api/v1/test-runs/reproduce

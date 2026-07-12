@@ -6,131 +6,207 @@ import { requireScope, assertProjectRole } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency } from '../../common/infra.js';
-import { loadProjectEntities } from '../graph/aggregate.js';
+import {
+  CANVAS_PROJECTION_VERSION,
+  buildGraphProjection,
+  materializeGraphProjection,
+  rootProjection,
+} from '../graph/projection.js';
+import { workflowCanvasProjection } from '../graph/workflow-projection.js';
 
 export const canvasRouter = Router();
 
-/**
- * 画布投影（canvas_views / canvas_nodes / canvas_edges）。
- *
- * 时间线说明：05_EVENT_AND_TIMELINE_MODEL 中画布仅定义 canvas.node.moved 一种事件，
- * 且节点拖拽属于高频展示层操作（08 §10.3 last-write-wins），只写 event_outbox 供 SSE 广播，
- * 不写 timeline_events；画布视图/布局属于展示层配置，无业务事件定义，不写时间线。
- */
+const DEFAULT_NODE_LIMIT = 300;
+const MAX_NODE_LIMIT = 2_000;
+const CANVAS_NODE_COLUMNS = [
+  'id',
+  'project_id',
+  'canvas_view_id',
+  'entity_type',
+  'entity_id',
+  'x',
+  'y',
+  'width',
+  'height',
+  'collapsed',
+  'visual_status',
+  'z_index',
+  'updated_at',
+  'projection_data',
+  'projection_sort_key',
+] as const;
+const CANVAS_ENTITY_TYPES = new Set([
+  'requirement',
+  'feature',
+  'design_doc',
+  'contract',
+  'task',
+  'changeset',
+  'commit',
+  'test_case',
+  'test_run',
+  'review',
+  'issue',
+  'change_request',
+  'decision',
+  'repository',
+  'impact_area',
+  'design_phase',
+  'development_phase',
+  'verification_phase',
+  'acceptance_phase',
+]);
+
+function parseNodeLimit(value: unknown): number {
+  if (value === undefined) return DEFAULT_NODE_LIMIT;
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) {
+    throw Errors.validation('nodeLimit 必须是正整数', { min: 1, max: MAX_NODE_LIMIT });
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed > MAX_NODE_LIMIT) {
+    throw Errors.validation(`nodeLimit 必须在 1 到 ${MAX_NODE_LIMIT} 之间`, { min: 1, max: MAX_NODE_LIMIT });
+  }
+  return parsed;
+}
+
+function parseFocus(
+  entityTypeValue: unknown,
+  entityIdValue: unknown,
+): { entityType: string; entityId: string } | null {
+  const hasType = entityTypeValue !== undefined;
+  const hasId = entityIdValue !== undefined;
+  if (hasType !== hasId) {
+    throw Errors.validation('focusEntityType 与 focusEntityId 必须同时提供');
+  }
+  if (!hasType) return null;
+  if (typeof entityTypeValue !== 'string' || !CANVAS_ENTITY_TYPES.has(entityTypeValue)) {
+    throw Errors.validation('focusEntityType 不受支持', { allowed: [...CANVAS_ENTITY_TYPES] });
+  }
+  const parsedId = z.string().uuid().safeParse(entityIdValue);
+  if (!parsedId.success) throw Errors.validation('focusEntityId 必须是 UUID');
+  return { entityType: entityTypeValue, entityId: parsedId.data };
+}
 
 function toCanvasView(r: Record<string, unknown>) {
   return {
-    id: r.id, projectId: r.project_id, name: r.name, viewType: r.view_type,
-    rootEntityType: r.root_entity_type ?? null, rootEntityId: r.root_entity_id ?? null,
-    layoutType: r.layout_type, createdAt: r.created_at,
+    id: r.id,
+    projectId: r.project_id,
+    name: r.name,
+    viewType: r.view_type,
+    rootEntityType: r.root_entity_type ?? null,
+    rootEntityId: r.root_entity_id ?? null,
+    layoutType: r.layout_type,
+    createdAt: r.created_at,
   };
 }
 
 function toCanvasNode(r: Record<string, unknown>) {
   return {
-    id: r.id, projectId: r.project_id, canvasViewId: r.canvas_view_id ?? null,
-    entityType: r.entity_type, entityId: r.entity_id,
+    id: r.id,
+    projectId: r.project_id,
+    canvasViewId: r.canvas_view_id,
+    entityType: r.entity_type,
+    entityId: r.entity_id,
     position: { x: Number(r.x), y: Number(r.y) },
-    width: Number(r.width), height: Number(r.height),
-    collapsed: r.collapsed, visualStatus: r.visual_status, zIndex: r.z_index,
+    width: Number(r.width),
+    height: Number(r.height),
+    collapsed: r.collapsed,
+    visualStatus: r.visual_status,
+    zIndex: r.z_index,
     updatedAt: r.updated_at,
   };
 }
 
-/** 项目默认画布视图（seed 已建 default；缺失则创建）。 */
-async function ensureDefaultView(client: pg.PoolClient, projectId: string): Promise<Record<string, unknown>> {
-  const existing = (
-    await client.query(`SELECT * FROM canvas_views WHERE project_id = $1 ORDER BY created_at LIMIT 1`, [projectId])
-  ).rows[0];
+async function ensureProjectView(client: pg.PoolClient, projectId: string): Promise<Record<string, unknown>> {
+  const loadExisting = async () => (
+    await client.query(
+      `SELECT * FROM canvas_views
+       WHERE project_id = $1 AND view_type = 'project'
+         AND root_entity_type IS NULL AND root_entity_id IS NULL
+       ORDER BY (name = 'default') DESC, created_at, id
+       LIMIT 1`,
+      [projectId],
+    )
+  ).rows[0] as Record<string, unknown> | undefined;
+  const existing = await loadExisting();
   if (existing) return existing;
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`canvas:project:${projectId}`]);
+  const concurrent = await loadExisting();
+  if (concurrent) return concurrent;
   return (
     await client.query(
-      `INSERT INTO canvas_views (project_id, name, view_type, layout_type) VALUES ($1,'default','project','radial') RETURNING *`,
+      `INSERT INTO canvas_views (project_id, name, view_type, layout_type)
+       VALUES ($1,'default','project','layered') RETURNING *`,
       [projectId],
     )
   ).rows[0];
 }
 
-/**
- * 增量投影（R2 P0-5）：从业务对象生成默认投影，把**尚未上图**的需求/功能点/任务补为
- * 画布节点与归属边。此前仅空画布投影一次，首投之后新建的实体永远不上图。
- * - 已有节点保留用户拖拽后的坐标，只补缺失节点（径向布局：需求居中、功能点 320、任务 640）；
- * - 幂等：节点靠 (view, entity) 唯一索引兜底，边按 (source, target, relation) 三元组去重。
- */
-async function projectDefaultCanvas(client: pg.PoolClient, projectId: string, viewId: string): Promise<void> {
-  const entities = await loadProjectEntities(client, projectId);
-  interface NodeDraft { entityType: string; entityId: string; x: number; y: number }
-  const drafts: NodeDraft[] = [];
-  const edgeDrafts: Array<{ sourceEntityId: string; targetEntityId: string; relationType: string }> = [];
-
-  let reqIndex = 0;
-  for (const requirement of entities.requirements.values()) {
-    const cx = 500 + reqIndex * 1400;
-    const cy = 420;
-    drafts.push({ entityType: 'requirement', entityId: requirement.id, x: cx, y: cy });
-    const featureIds = entities.requirementFeatures
-      .filter((rf) => rf.requirementId === requirement.id)
-      .map((rf) => rf.featureId);
-    featureIds.forEach((fid, j) => {
-      const angle = (2 * Math.PI * j) / Math.max(featureIds.length, 1);
-      drafts.push({
-        entityType: 'feature', entityId: fid,
-        x: Math.round(cx + 320 * Math.cos(angle)), y: Math.round(cy + 320 * Math.sin(angle)),
-      });
-      edgeDrafts.push({ sourceEntityId: requirement.id, targetEntityId: fid, relationType: 'requirement_has_feature' });
-      const taskIds = entities.featureTasks.filter((ft) => ft.featureId === fid).map((ft) => ft.taskId);
-      taskIds.forEach((tid, k) => {
-        const taskAngle = angle + (k - (taskIds.length - 1) / 2) * 0.35;
-        drafts.push({
-          entityType: 'task', entityId: tid,
-          x: Math.round(cx + 640 * Math.cos(taskAngle)), y: Math.round(cy + 640 * Math.sin(taskAngle)),
-        });
-        edgeDrafts.push({ sourceEntityId: fid, targetEntityId: tid, relationType: 'feature_has_task' });
-      });
-    });
-    reqIndex += 1;
-  }
-
-  // 已上图实体保留原节点（含用户拖拽后的坐标），只补缺失的
-  const nodeIdByEntity = new Map<string, string>(
-    (
-      await client.query(`SELECT id, entity_id FROM canvas_nodes WHERE project_id = $1`, [projectId])
-    ).rows.map((n: Record<string, unknown>) => [n.entity_id as string, n.id as string]),
-  );
-  for (const d of drafts) {
-    if (nodeIdByEntity.has(d.entityId)) continue; // 已上图或同一实体多归属（如任务挂多个功能点）
-    const inserted = (
-      await client.query(
-        `INSERT INTO canvas_nodes (project_id, canvas_view_id, entity_type, entity_id, x, y, visual_status)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)
-         ON CONFLICT (COALESCE(canvas_view_id, '00000000-0000-0000-0000-000000000000'::uuid), entity_type, entity_id)
-         DO UPDATE SET updated_at = now() RETURNING id`,
-        [projectId, viewId, d.entityType, d.entityId, d.x, d.y, entities.aggOf(d.entityType, d.entityId)],
-      )
-    ).rows[0];
-    nodeIdByEntity.set(d.entityId, inserted.id);
-  }
-  const existingEdges = new Set(
-    (
-      await client.query(
-        `SELECT source_node_id, target_node_id, relation_type FROM canvas_edges WHERE project_id = $1`,
-        [projectId],
-      )
-    ).rows.map((e: Record<string, unknown>) => `${e.source_node_id}|${e.target_node_id}|${e.relation_type}`),
-  );
-  for (const e of edgeDrafts) {
-    const sourceNodeId = nodeIdByEntity.get(e.sourceEntityId);
-    const targetNodeId = nodeIdByEntity.get(e.targetEntityId);
-    if (!sourceNodeId || !targetNodeId) continue;
-    const key = `${sourceNodeId}|${targetNodeId}|${e.relationType}`;
-    if (existingEdges.has(key)) continue;
-    existingEdges.add(key);
+async function ensureRequirementView(
+  client: pg.PoolClient,
+  projectId: string,
+  requirementId: string,
+): Promise<Record<string, unknown>> {
+  const requirement = (
     await client.query(
-      `INSERT INTO canvas_edges (project_id, canvas_view_id, source_node_id, target_node_id, relation_type)
-       VALUES ($1,$2,$3,$4,$5)`,
-      [projectId, viewId, sourceNodeId, targetNodeId, e.relationType],
-    );
+      `SELECT id FROM requirements WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL`,
+      [requirementId, projectId],
+    )
+  ).rows[0];
+  if (!requirement) throw Errors.notFound('需求', requirementId);
+  const loadExisting = async () => (
+    await client.query(
+      `SELECT * FROM canvas_views
+       WHERE project_id = $1 AND root_entity_type = 'requirement' AND root_entity_id = $2
+       ORDER BY created_at, id LIMIT 1`,
+      [projectId, requirementId],
+    )
+  ).rows[0] as Record<string, unknown> | undefined;
+  const existing = await loadExisting();
+  if (existing) return existing;
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`canvas:requirement:${projectId}:${requirementId}`]);
+  const concurrent = await loadExisting();
+  if (concurrent) return concurrent;
+  return (
+    await client.query(
+      `INSERT INTO canvas_views
+         (project_id, name, view_type, root_entity_type, root_entity_id, layout_type)
+       VALUES ($1,$2,'requirement','requirement',$3,'layered') RETURNING *`,
+      [projectId, `requirement:${requirementId}`, requirementId],
+    )
+  ).rows[0];
+}
+
+async function resolveCanvasView(
+  client: pg.PoolClient,
+  projectId: string,
+  canvasViewId: string | null,
+  requirementId: string | null,
+): Promise<Record<string, unknown>> {
+  if (!canvasViewId) {
+    return requirementId
+      ? ensureRequirementView(client, projectId, requirementId)
+      : ensureProjectView(client, projectId);
   }
+  const view = (
+    await client.query(
+      `SELECT * FROM canvas_views WHERE id = $1 AND project_id = $2`,
+      [canvasViewId, projectId],
+    )
+  ).rows[0];
+  if (!view) throw Errors.notFound('画布视图', canvasViewId);
+  if (
+    requirementId &&
+    (view.root_entity_type !== 'requirement' || String(view.root_entity_id) !== requirementId)
+  ) {
+    throw Errors.validation('canvasViewId 与 requirementId 不属于同一需求视图', {
+      canvasViewId,
+      requirementId,
+      rootEntityType: view.root_entity_type,
+      rootEntityId: view.root_entity_id,
+    });
+  }
+  return view;
 }
 
 canvasRouter.get(
@@ -140,132 +216,165 @@ canvasRouter.get(
     if (!projectId) throw Errors.validation('缺少 projectId 查询参数');
     await assertProjectRole(getPool(), req.auth, projectId, 'read');
     const requirementId = typeof req.query.requirementId === 'string' ? req.query.requirementId : null;
+    const canvasViewId = typeof req.query.canvasViewId === 'string' ? req.query.canvasViewId : null;
+    const nodeLimit = parseNodeLimit(req.query.nodeLimit);
+    const focus = parseFocus(req.query.focusEntityType, req.query.focusEntityId);
 
-    // 增量投影（R2 P0-5）：每次读取都把未上图的实体补进画布；已有节点/边不动，幂等
-    const view = await withTransaction(async (client) => {
-      const v = await ensureDefaultView(client, projectId);
-      await projectDefaultCanvas(client, projectId, v.id as string);
-      return v;
-    });
-
-    const entities = await loadProjectEntities(getPool(), projectId);
-    let nodeRows = (
-      await getPool().query(`SELECT * FROM canvas_nodes WHERE project_id = $1 ORDER BY created_at`, [projectId])
-    ).rows;
-    if (requirementId) {
-      // 需求过滤：需求自身 + 其功能点 + 功能点任务
-      const keep = new Set<string>([requirementId]);
-      for (const rf of entities.requirementFeatures) if (rf.requirementId === requirementId) keep.add(rf.featureId);
-      for (const ft of entities.featureTasks) if (keep.has(ft.featureId)) keep.add(ft.taskId);
-      for (const tr of entities.taskRequirements) if (tr.requirementId === requirementId) keep.add(tr.taskId);
-      nodeRows = nodeRows.filter((n) => keep.has(n.entity_id));
-    }
-    const nodeIds = new Set(nodeRows.map((n) => n.id));
-    const edgeRows = (
-      await getPool().query(`SELECT * FROM canvas_edges WHERE project_id = $1 ORDER BY created_at`, [projectId])
-    ).rows.filter((e) => nodeIds.has(e.source_node_id) && nodeIds.has(e.target_node_id));
-
-    const entityMaps: Record<string, Map<string, Record<string, unknown>>> = {
-      requirement: entities.requirements, feature: entities.features, design_doc: entities.designs,
-      contract: entities.contracts, task: entities.tasks, changeset: entities.changesets, issue: entities.issues,
-    };
-    const rowOf = (entityType: string, entityId: string) => entityMaps[entityType]?.get(entityId);
-    const label = (entityType: string, entityId: string): string => {
-      const row = rowOf(entityType, entityId);
-      return (row?.title as string) ?? (row?.name as string) ?? entityId;
-    };
-
-    // 节点富化（UI 重设计 §5.2）：短编号 / 优先级 / 负责 Agent / 关联 Issue / 子任务进度
-    const assigneeAgentIds = [
-      ...new Set(
-        [...entities.tasks.values()].map((t) => t.assignee_agent_id as string | null).filter((v): v is string => !!v),
-      ),
-    ];
-    const agentNames = new Map<string, string>(
-      assigneeAgentIds.length
+    const materialized = await withTransaction(async (client) => {
+      const view = await resolveCanvasView(client, projectId, canvasViewId, requirementId);
+      let revisionRow = (
+        await client.query(`SELECT revision FROM project_graph_revisions WHERE project_id = $1`, [projectId])
+      ).rows[0];
+      if (!revisionRow) {
+        await client.query(
+          `INSERT INTO project_graph_revisions (project_id, revision)
+           VALUES ($1, 1) ON CONFLICT (project_id) DO NOTHING`,
+          [projectId],
+        );
+        revisionRow = (
+          await client.query(`SELECT revision FROM project_graph_revisions WHERE project_id = $1`, [projectId])
+        ).rows[0];
+      }
+      if (!revisionRow) throw new Error(`Project graph revision missing: ${projectId}`);
+      const revision = String(revisionRow.revision);
+      if (
+        view.materialized_revision === null
+        || String(view.materialized_revision) !== revision
+        || Number(view.projection_version ?? 0) !== CANVAS_PROJECTION_VERSION
+      ) {
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`canvas:materialize:${String(view.id)}`]);
+        const currentView = (
+          await client.query(
+            `SELECT materialized_revision, projection_version
+               FROM canvas_views WHERE id = $1 AND project_id = $2`,
+            [view.id, projectId],
+          )
+        ).rows[0];
+        if (
+          currentView.materialized_revision === null
+          || String(currentView.materialized_revision) !== revision
+          || Number(currentView.projection_version ?? 0) !== CANVAS_PROJECTION_VERSION
+        ) {
+          const projectGraph = await buildGraphProjection(client, projectId);
+          const projectWorkflow = workflowCanvasProjection(projectGraph);
+          const rootType = (view.root_entity_type as string | null) ?? null;
+          const rootId = (view.root_entity_id as string | null) ?? null;
+          const projection = rootType && rootId
+            ? workflowCanvasProjection(rootProjection(projectGraph, rootType, rootId))
+            : projectWorkflow;
+          await materializeGraphProjection(client, projectId, String(view.id), projection, {
+            revision,
+            projectionVersion: CANVAS_PROJECTION_VERSION,
+            projectProjection: projectWorkflow,
+          });
+        }
+      }
+      const total = Number(
+        (
+          await client.query(
+            `SELECT count(*)::int AS total FROM canvas_nodes
+             WHERE project_id = $1 AND canvas_view_id = $2`,
+            [projectId, view.id],
+          )
+        ).rows[0].total,
+      );
+      const nodeColumns = CANVAS_NODE_COLUMNS.join(', ');
+      const nodes = focus
         ? (
-            await getPool().query(`SELECT id, name FROM agent_identities WHERE id = ANY($1::uuid[])`, [assigneeAgentIds])
-          ).rows.map((r: Record<string, string>) => [r.id, r.name])
-        : [],
-    );
-    const CLOSED_ISSUE = new Set(['closed', 'wont_fix', 'duplicate', 'invalid', 'verified']);
-    const openIssuesOf = (taskId: string) =>
-      entities.issueLinks
-        .filter((l) => l.targetType === 'task' && l.targetId === taskId)
-        .map((l) => entities.issues.get(l.issueId))
-        .filter((i): i is NonNullable<typeof i> => !!i && !CLOSED_ISSUE.has(i.status as string))
-        .map((i) => ({ id: i.id, seq: i.seq, severity: i.severity, status: i.status }));
-    const taskIdsUnderFeature = (featureId: string) =>
-      entities.featureTasks.filter((ft) => ft.featureId === featureId).map((ft) => ft.taskId);
-    const taskIdsUnderRequirement = (requirementId: string) => {
-      const ids = new Set<string>();
-      for (const rf of entities.requirementFeatures) {
-        if (rf.requirementId !== requirementId) continue;
-        for (const tid of taskIdsUnderFeature(rf.featureId)) ids.add(tid);
-      }
-      for (const tr of entities.taskRequirements) if (tr.requirementId === requirementId) ids.add(tr.taskId);
-      return [...ids];
-    };
-    const progressOf = (taskIds: string[]) => ({
-      done: taskIds.filter((tid) => entities.tasks.get(tid)?.status === 'done').length,
-      total: taskIds.length,
-    });
-    const enrich = (entityType: string, entityId: string): Record<string, unknown> => {
-      const row = rowOf(entityType, entityId);
-      if (!row) return {};
-      const extra: Record<string, unknown> = { seq: row.seq ?? null, priority: row.priority ?? null };
-      if (entityType === 'task') {
-        const agentId = row.assignee_agent_id as string | null;
-        extra.assignee = agentId ? { agentId, name: agentNames.get(agentId) ?? 'Agent' } : null;
-        extra.issues = openIssuesOf(entityId);
-      }
-      if (entityType === 'feature') extra.progress = progressOf(taskIdsUnderFeature(entityId));
-      if (entityType === 'requirement') extra.progress = progressOf(taskIdsUnderRequirement(entityId));
-      return extra;
-    };
-
-    // 派生边（读取时计算，不落库）：任务依赖 + open 冲突——此前只投影归属边，关系图形同虚设
-    const nodeIdOfEntity = new Map<string, string>(nodeRows.map((n) => [n.entity_id as string, n.id as string]));
-    const derivedEdges: Array<Record<string, unknown>> = [];
-    for (const d of entities.taskDependencies) {
-      const source = nodeIdOfEntity.get(d.sourceTaskId);
-      const target = nodeIdOfEntity.get(d.targetTaskId);
-      if (!source || !target) continue;
-      derivedEdges.push({
-        id: `dep-${d.id}`, canvasViewId: view.id, sourceNodeId: source, targetNodeId: target,
-        relationType: 'task_depends_on_task', dependencyType: d.relationType, label: d.description,
-      });
-    }
-    for (const c of entities.conflicts) {
-      const inCanvas = c.taskIds.filter((tid) => nodeIdOfEntity.has(tid));
-      for (let i = 0; i + 1 < inCanvas.length; i += 1) {
-        derivedEdges.push({
-          id: `conf-${c.id}-${i}`, canvasViewId: view.id,
-          sourceNodeId: nodeIdOfEntity.get(inCanvas[i]), targetNodeId: nodeIdOfEntity.get(inCanvas[i + 1]),
-          relationType: 'conflicts_with', severity: c.severity, conflictId: c.id,
-          label: `${c.conflictType}${c.areaIdentifier ? `:${c.areaIdentifier}` : ''}`,
+            await client.query(
+              `WITH base AS (
+                 SELECT id FROM canvas_nodes
+                 WHERE project_id = $1 AND canvas_view_id = $2
+                 ORDER BY projection_sort_key, id
+                 LIMIT $3
+               ), focus AS (
+                 SELECT id FROM canvas_nodes
+                 WHERE project_id = $1 AND canvas_view_id = $2
+                   AND entity_type = $4 AND entity_id = $5
+               ), neighbor_ids AS (
+                 SELECT CASE
+                   WHEN edge.source_node_id = focus.id THEN edge.target_node_id
+                   ELSE edge.source_node_id
+                 END AS id
+                 FROM focus
+                 JOIN canvas_edges edge
+                   ON edge.canvas_view_id = $2
+                  AND (edge.source_node_id = focus.id OR edge.target_node_id = focus.id)
+               ), candidates AS (
+                 SELECT id, 0 AS priority FROM focus
+                 UNION ALL SELECT id, 1 AS priority FROM neighbor_ids
+                 UNION ALL SELECT id, 2 AS priority FROM base
+               ), deduplicated AS (
+                 SELECT id, min(priority) AS priority FROM candidates GROUP BY id
+               )
+               SELECT ${CANVAS_NODE_COLUMNS.map((column) => `node.${column}`).join(', ')}
+               FROM deduplicated candidate
+               JOIN canvas_nodes node ON node.id = candidate.id
+               ORDER BY candidate.priority, node.projection_sort_key, node.id
+               LIMIT $3`,
+              [projectId, view.id, nodeLimit, focus.entityType, focus.entityId],
+            )
+          ).rows
+        : (
+            await client.query(
+              `SELECT ${nodeColumns} FROM canvas_nodes
+               WHERE project_id = $1 AND canvas_view_id = $2
+               ORDER BY projection_sort_key, id LIMIT $3`,
+              [projectId, view.id, nodeLimit],
+            )
+          ).rows;
+      if (
+        focus &&
+        !nodes.some(
+          (node) => String(node.entity_type) === focus.entityType && String(node.entity_id) === focus.entityId,
+        )
+      ) {
+        throw Errors.validation('聚焦实体不属于当前画布视图', {
+          canvasViewId: view.id,
+          focusEntityType: focus.entityType,
+          focusEntityId: focus.entityId,
         });
       }
-    }
+      const nodeIds = nodes.map((node) => String(node.id));
+      const edges = (
+        await client.query(
+          `SELECT id, canvas_view_id, source_node_id, target_node_id, relation_type, label, style_json
+           FROM canvas_edges
+           WHERE project_id = $1 AND canvas_view_id = $2
+             AND source_node_id = ANY($3::uuid[]) AND target_node_id = ANY($3::uuid[])
+           ORDER BY created_at, id`,
+          [projectId, view.id, nodeIds],
+        )
+      ).rows;
+      return { view, revision, total, nodes, edges };
+    });
 
     res.json({
-      canvasViewId: view.id,
-      layoutType: view.layout_type,
-      nodes: nodeRows.map((n) => ({
-        ...toCanvasNode(n),
-        label: label(n.entity_type, n.entity_id),
-        status: (rowOf(n.entity_type, n.entity_id)?.status as string) ?? null,
-        aggregatedStatus: entities.aggOf(n.entity_type, n.entity_id),
-        ...enrich(n.entity_type, n.entity_id),
+      canvasViewId: materialized.view.id,
+      layoutType: materialized.view.layout_type,
+      projectionRevision: Number(materialized.revision),
+      pageInfo: {
+        total: materialized.total,
+        returned: materialized.nodes.length,
+        hasMore: materialized.total > materialized.nodes.length,
+        nextLimit:
+          materialized.total > nodeLimit && nodeLimit < MAX_NODE_LIMIT
+            ? Math.min(materialized.total, nodeLimit * 2, MAX_NODE_LIMIT)
+            : null,
+      },
+      nodes: materialized.nodes.map((row) => ({
+        ...toCanvasNode(row),
+        ...((row.projection_data as Record<string, unknown> | null) ?? {}),
       })),
-      edges: [
-        ...edgeRows.map((e) => ({
-          id: e.id, canvasViewId: e.canvas_view_id ?? null,
-          sourceNodeId: e.source_node_id, targetNodeId: e.target_node_id,
-          relationType: e.relation_type, label: e.label ?? null,
-        })),
-        ...derivedEdges,
-      ],
+      edges: materialized.edges.map((row) => ({
+        id: row.id,
+        canvasViewId: row.canvas_view_id,
+        sourceNodeId: row.source_node_id,
+        targetNodeId: row.target_node_id,
+        relationType: row.relation_type,
+        label: row.label ?? null,
+        ...((row.style_json as Record<string, unknown> | null) ?? {}),
+      })),
     });
   }),
 );
@@ -276,17 +385,17 @@ canvasRouter.get(
     const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
     if (!projectId) throw Errors.validation('缺少 projectId 查询参数');
     await assertProjectRole(getPool(), req.auth, projectId, 'read');
-    const p = parsePagination(req);
+    const pagination = parsePagination(req);
     const total = (
       await getPool().query(`SELECT count(*)::int AS n FROM canvas_views WHERE project_id = $1`, [projectId])
     ).rows[0].n;
     const rows = (
       await getPool().query(
-        `SELECT * FROM canvas_views WHERE project_id = $1 ORDER BY created_at LIMIT $2 OFFSET $3`,
-        [projectId, p.pageSize, p.offset],
+        `SELECT * FROM canvas_views WHERE project_id = $1 ORDER BY created_at, id LIMIT $2 OFFSET $3`,
+        [projectId, pagination.pageSize, pagination.offset],
       )
     ).rows;
-    res.json(listResponse(rows.map(toCanvasView), total, p));
+    res.json(listResponse(rows.map(toCanvasView), total, pagination));
   }),
 );
 
@@ -307,21 +416,19 @@ canvasRouter.post(
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
     const { result } = await withIdempotency(req, 'canvas:view:create', async (client) => {
-        const row = (
-          await client.query(
-            `INSERT INTO canvas_views (project_id, name, view_type, root_entity_type, root_entity_id, layout_type)
-             VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-            [body.projectId, body.name, body.viewType, body.rootEntityType ?? null, body.rootEntityId ?? null, body.layoutType],
-          )
-        ).rows[0];
-        return toCanvasView(row);
-      },
-    );
+      const row = (
+        await client.query(
+          `INSERT INTO canvas_views (project_id, name, view_type, root_entity_type, root_entity_id, layout_type)
+           VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+          [body.projectId, body.name, body.viewType, body.rootEntityType ?? null, body.rootEntityId ?? null, body.layoutType],
+        )
+      ).rows[0];
+      return toCanvasView(row);
+    });
     res.status(201).json(result);
   }),
 );
 
-/** 更新画布布局：layoutType + 批量节点位置；节点移动只写 outbox（canvas.node.moved）。 */
 canvasRouter.patch(
   '/canvas/views/:canvasViewId/layout',
   h(async (req, res) => {
@@ -331,37 +438,82 @@ canvasRouter.patch(
         layoutType: z.string().optional(),
         nodes: z
           .array(z.object({ nodeId: z.string().uuid(), x: z.number(), y: z.number() }))
+          .max(MAX_NODE_LIMIT)
           .default([]),
       }),
       req.body ?? {},
     );
+    const uniqueNodeIds = new Set(body.nodes.map((node) => node.nodeId));
+    if (uniqueNodeIds.size !== body.nodes.length) {
+      throw Errors.validation('批量布局中 nodeId 不能重复');
+    }
     const result = await withTransaction(async (client) => {
-      const view = (
-        await client.query(`SELECT * FROM canvas_views WHERE id = $1 FOR UPDATE`, [pathParam(req, 'canvasViewId')])
-      ).rows[0];
-      if (!view) throw Errors.notFound('画布视图', pathParam(req, 'canvasViewId'));
+      const viewId = pathParam(req, 'canvasViewId');
+      const view = (await client.query(`SELECT * FROM canvas_views WHERE id = $1 FOR UPDATE`, [viewId])).rows[0];
+      if (!view) throw Errors.notFound('画布视图', viewId);
       await assertProjectRole(client, req.auth, view.project_id, 'write');
+      if (body.nodes.length) {
+        const existing = (
+          await client.query(
+            `SELECT id FROM canvas_nodes
+             WHERE canvas_view_id = $1 AND project_id = $2 AND id = ANY($3::uuid[])
+             FOR UPDATE`,
+            [view.id, view.project_id, [...uniqueNodeIds]],
+          )
+        ).rows as Array<{ id: string }>;
+        const existingIds = new Set(existing.map((row) => String(row.id)));
+        const missingId = body.nodes.find((node) => !existingIds.has(node.nodeId))?.nodeId;
+        if (missingId) throw Errors.notFound('该视图中的画布节点', missingId);
+      }
       const updated = (
         await client.query(`UPDATE canvas_views SET layout_type = $2 WHERE id = $1 RETURNING *`, [
           view.id,
           body.layoutType ?? view.layout_type,
         ])
       ).rows[0];
-      for (const n of body.nodes) {
-        const node = (
-          await client.query(`UPDATE canvas_nodes SET x = $2, y = $3, updated_at = now()
-             WHERE id = $1 AND project_id = $4 RETURNING *`, [n.nodeId, n.x, n.y, view.project_id])
-        ).rows[0];
-        if (!node) throw Errors.notFound('画布节点', n.nodeId);
-        await writeNodeMovedOutbox(client, req.auth.accountId, req.auth.accountName, node);
+      if (body.nodes.length) {
+        await client.query(
+          `WITH input AS (
+             SELECT * FROM jsonb_to_recordset($3::jsonb) AS item(node_id uuid, x numeric, y numeric)
+           ), moved AS (
+             UPDATE canvas_nodes node
+             SET x = input.x, y = input.y, updated_at = now()
+             FROM input
+             WHERE node.id = input.node_id
+               AND node.canvas_view_id = $1 AND node.project_id = $2
+             RETURNING node.*
+           ), emitted AS (
+             INSERT INTO event_outbox (event_type, payload)
+             SELECT 'canvas.node.moved', jsonb_build_object(
+               'eventType', 'canvas.node.moved',
+               'projectId', moved.project_id,
+               'canvasId', moved.canvas_view_id,
+               'nodeId', moved.id,
+               'entityType', moved.entity_type,
+               'entityId', moved.entity_id,
+               'position', jsonb_build_object('x', moved.x, 'y', moved.y),
+               'movedBy', jsonb_build_object('accountId', $4::text, 'displayName', $5::text),
+               'movedAt', now()
+             )
+             FROM moved
+             RETURNING id
+           )
+           SELECT (SELECT count(*) FROM moved) AS moved_count,
+                  (SELECT count(*) FROM emitted) AS emitted_count`,
+          [
+            view.id,
+            view.project_id,
+            JSON.stringify(body.nodes.map((node) => ({ node_id: node.nodeId, x: node.x, y: node.y }))),
+            req.auth.accountId,
+            req.auth.accountName,
+          ],
+        );
       }
       return toCanvasView(updated);
     });
     res.json(result);
   }),
 );
-
-/** canvas.node.moved 只进 outbox 广播，不写 timeline（高频事件，last-write-wins）。 */
 async function writeNodeMovedOutbox(
   client: pg.PoolClient,
   accountId: string,
@@ -372,7 +524,7 @@ async function writeNodeMovedOutbox(
     JSON.stringify({
       eventType: 'canvas.node.moved',
       projectId: node.project_id,
-      canvasId: node.canvas_view_id ?? null,
+      canvasId: node.canvas_view_id,
       nodeId: node.id,
       entityType: node.entity_type,
       entityId: node.entity_id,
@@ -399,20 +551,24 @@ canvasRouter.patch(
       req.body ?? {},
     );
     const result = await withTransaction(async (client) => {
-      const node = (
-        await client.query(`SELECT * FROM canvas_nodes WHERE id = $1 FOR UPDATE`, [pathParam(req, 'canvasNodeId')])
-      ).rows[0];
-      if (!node) throw Errors.notFound('画布节点', pathParam(req, 'canvasNodeId'));
+      const nodeId = pathParam(req, 'canvasNodeId');
+      const node = (await client.query(`SELECT * FROM canvas_nodes WHERE id = $1 FOR UPDATE`, [nodeId])).rows[0];
+      if (!node) throw Errors.notFound('画布节点', nodeId);
       await assertProjectRole(client, req.auth, node.project_id, 'write');
       const updated = (
         await client.query(
-          `UPDATE canvas_nodes SET x = $2, y = $3, width = $4, height = $5, collapsed = $6, z_index = $7, updated_at = now()
-           WHERE id = $1 RETURNING *`,
+          `UPDATE canvas_nodes
+           SET x = $2, y = $3, width = $4, height = $5, collapsed = $6, z_index = $7, updated_at = now()
+           WHERE id = $1 AND canvas_view_id = $8 RETURNING *`,
           [
             node.id,
-            body.x ?? Number(node.x), body.y ?? Number(node.y),
-            body.width ?? Number(node.width), body.height ?? Number(node.height),
-            body.collapsed ?? node.collapsed, body.zIndex ?? node.z_index,
+            body.x ?? Number(node.x),
+            body.y ?? Number(node.y),
+            body.width ?? Number(node.width),
+            body.height ?? Number(node.height),
+            body.collapsed ?? node.collapsed,
+            body.zIndex ?? node.z_index,
+            node.canvas_view_id,
           ],
         )
       ).rows[0];

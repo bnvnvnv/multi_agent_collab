@@ -1,0 +1,26 @@
+# Optional single-node Docker/PostgreSQL TestEnvironment provider.
+# Enable explicitly:
+#   DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
+#   TEST_ENV_ENCRYPTION_KEY=<64-hex-chars> \
+#   docker compose -f docker-compose.yml -f docker-compose.testenv.yml up -d --build
+services:
+  backend:
+    environment:
+      TEST_ENV_PROVIDER: docker-postgres
+      TEST_ENV_ENCRYPTION_KEY: ${TEST_ENV_ENCRYPTION_KEY:?TEST_ENV_ENCRYPTION_KEY is required}
+      TEST_ENV_DOCKER_NETWORK: macs-testenv-internal
+      TEST_ENV_POSTGRES_IMAGE: ${TEST_ENV_POSTGRES_IMAGE:-postgres:16.4-alpine}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - ${DOCKER_GID:?DOCKER_GID is required}
+    networks:
+      - default
+      - testenv
+
+networks:
+  testenv:
+    name: macs-testenv-internal
+    internal: true
+    labels:
+      macs.test-environment-network: "true"

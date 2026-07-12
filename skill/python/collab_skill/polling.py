@@ -58,7 +58,7 @@ def wait_for_action(client, task_id, until_status=None, predicate=None,
         ``matched=True`` 表示命中 until_status/predicate；``rejected=True`` 表示进入
         test_failed / review_failed / changes_requested（应读取 Issue 与评审意见后修复）。
 
-    说明：优先调用 ``GET /agent/tasks/next-actions``（Phase 5 端点）；该端点 404 时
+    说明：优先调用 ``GET /agent/tasks/{taskId}/next-actions``；该端点 404 时
     自动回落到 ``get_task`` 读取任务状态。
     """
     sleep = sleep or time.sleep
@@ -73,7 +73,7 @@ def wait_for_action(client, task_id, until_status=None, predicate=None,
         info = None
         if use_next_actions:
             try:
-                info = client.get_next_actions(project_id=project_id, task_id=task_id)
+                info = client.get_next_actions(task_id)
             except NotFoundError:
                 # Phase 5 端点未就绪：降级为 get_task 轮询
                 use_next_actions = False

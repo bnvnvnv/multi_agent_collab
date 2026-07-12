@@ -110,7 +110,10 @@ async function recomputeFeatureStatus(client: pg.PoolClient, auth: AuthContext, 
 
   let next: string;
   if (taskStatuses.some((s) => TASK_PROBLEM_STATES.includes(s))) next = 'problem';
-  else if (taskStatuses.length > 0 && taskStatuses.every((s) => s === 'done')) next = 'done';
+  else if (taskStatuses.length > 0 && taskStatuses.every((s) => s === 'done')) {
+    const { latestApprovedFeatureStage } = await import('../modules/review/feature-stage-review.js');
+    next = await latestApprovedFeatureStage(client, featureId, 'acceptance') ? 'done' : 'verifying';
+  }
   else if (taskStatuses.length > 0 && taskStatuses.every((s) => s === 'passed' || s === 'done')) next = 'verifying';
   else if (taskStatuses.some((s) => TASK_DEV_STATES.includes(s))) next = 'developing';
   else if (designStatuses.length > 0 && designStatuses.every((s) => s === 'approved' || s === 'frozen')) {
@@ -170,10 +173,22 @@ async function recomputeRequirementStatus(
       [requirementId],
     )
   ).rows.map((r) => r.status as string);
+  const featureStatuses = (
+    await client.query(
+      `SELECT feature.status FROM features feature
+       JOIN requirement_features link ON link.feature_id = feature.id AND link.deleted_at IS NULL
+       WHERE link.requirement_id = $1 AND feature.deleted_at IS NULL AND feature.status <> 'deprecated'`,
+      [requirementId],
+    )
+  ).rows.map((row) => row.status as string);
 
   let next: string;
   if (taskStatuses.some((s) => TASK_PROBLEM_STATES.includes(s))) next = 'problem';
-  else if (taskStatuses.length > 0 && taskStatuses.every((s) => s === 'done')) next = 'done';
+  else if (
+    featureStatuses.length > 0
+    && featureStatuses.every((status) => status === 'done')
+    && (taskStatuses.length === 0 || taskStatuses.every((status) => status === 'done'))
+  ) next = 'done';
   else if (taskStatuses.length > 0 && taskStatuses.every((s) => s === 'passed' || s === 'done')) next = 'verifying';
   else if (taskStatuses.some((s) => TASK_DEV_STATES.includes(s))) next = 'developing';
   else if (designStatuses.some((s) => DESIGN_UNSETTLED_STATES.includes(s) || s === 'submitted_for_review'))

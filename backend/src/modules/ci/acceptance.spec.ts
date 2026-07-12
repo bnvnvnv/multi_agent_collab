@@ -5,37 +5,35 @@ import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/set
 import { getPool } from '../../database/db.js';
 import {
   registerMember,
-  createRequirement,
-  approveRequirement,
-  createFeature,
-  createDesignDoc,
-  approveDesignDoc,
+  approveFeatureStage,
+  prepareFeatureDesignApproved,
+  freezeContract,
   createTask,
   approveTask,
   submitChangeset,
+  submitReviewDecision,
   type Actor,
 } from '../../test/helpers.js';
 
 let app: Express;
 let projectId: string;
 let reviewer: Actor;
+let tester: Actor;
 
 beforeAll(async () => {
   app = await createTestApp();
   projectId = (await seedIds()).projectId;
   reviewer = await registerMember(app, projectId, 'ma-reviewer');
+  tester = await registerMember(app, projectId, 'ma-tester', 'tester');
 });
 afterAll(destroyTestApp);
 
 /** 全要素 api 契约（machineVerifiable）+ 冻结 + 锁定该契约的 in_progress 任务。 */
 async function preparedMachineTask(title: string) {
-  const requirement = await createRequirement(app, projectId, `${title}-需求`);
-  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
-  await approveRequirement(app, reviewer, requirement.id);
-  const design = await createDesignDoc(app, projectId, [feature.id], `${title}-设计`);
+  const prepared = await prepareFeatureDesignApproved(app, projectId, reviewer, title);
   const contract = await request(app).post('/api/v1/contracts').set(DEV_AUTH).send({
     projectId,
-    designDocId: design.id,
+    designDocId: prepared.design.id,
     contractType: 'api',
     name: `${title}-契约`,
     schemaJson: {
@@ -46,20 +44,25 @@ async function preparedMachineTask(title: string) {
     },
   });
   expect(contract.status).toBe(201);
-  await approveDesignDoc(app, reviewer, design.id);
-  const frozen = await request(app).post(`/api/v1/contracts/${contract.body.id}/freeze`).set(DEV_AUTH);
-  expect(frozen.status).toBe(200);
-  const task = await createTask(app, projectId, [feature.id], {
+  const frozen = await freezeContract(app, reviewer, contract.body.id);
+  // 新增机器契约会使上一轮设计阶段快照过期，必须基于完整冻结事实重新评审。
+  await approveFeatureStage(app, prepared.designStageReviewer, prepared.feature.id, 'design');
+  const task = await createTask(app, projectId, [prepared.feature.id], {
     title: `${title}-任务`,
-    requirementIds: [requirement.id],
-    designDocIds: [design.id],
-    contractLinks: [{ contractId: contract.body.id }],
+    requirementIds: [prepared.requirement.id],
+    designDocIds: [prepared.design.id],
+    contractLinks: [{ contractBaselineId: frozen.baseline.id, relationType: 'implements' }],
   });
   await approveTask(app, reviewer, task.id);
   const claimed = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH).send({});
   expect(claimed.status).toBe(200);
-  await request(app).post(`/api/v1/tasks/${task.id}/start`).set(DEV_AUTH);
-  return { task, contract: contract.body, contextSnapshotId: claimed.body.contextSnapshotId as string };
+  const started = await request(app).post(`/api/v1/tasks/${task.id}/start`).set(DEV_AUTH);
+  expect(started.status).toBe(200);
+  const contextSnapshotId = claimed.body.contextSnapshotId as string;
+  const changeset = await submitChangeset(app, task.id, contextSnapshotId);
+  await submitReviewDecision(app, reviewer, changeset.reviewRound.id, 'approved');
+  await approveFeatureStage(app, reviewer, prepared.feature.id, 'development');
+  return { ...prepared, task, contract: contract.body, changeset, contextSnapshotId };
 }
 
 const specFor = (contractId: string) => ({
@@ -93,7 +96,7 @@ describe('机器验收（10_MACHINE_ACCEPTANCE）', () => {
     expect(ok.body.executionSpec.calls.length).toBe(1);
   });
 
-  it('机器验收门（A3）：人工声明 passed 不放行；执行 commit 错配 409（A2）；机器证据 + 正确 commit 才 done', async () => {
+  it('机器验收门：普通凭证提交 machineEvidence 仍是 legacy_untrusted，不能放行', async () => {
     const cfg = await request(app)
       .post(`/api/v1/projects/${projectId}/ci-config`)
       .set(DEV_AUTH)
@@ -102,24 +105,17 @@ describe('机器验收（10_MACHINE_ACCEPTANCE）', () => {
     expect(cfg.body.machineAcceptanceRequired).toBe(true);
     expect(cfg.body.ciRequired).toBe(false); // 两门独立配置
 
-    const { task, contract, contextSnapshotId } = await preparedMachineTask('ma-gate');
-    const tc = await request(app).post(`/api/v1/tasks/${task.id}/test-cases`).set(reviewer.auth).send({
+    const { task, contract, changeset: cs } = await preparedMachineTask('ma-gate');
+    const tc = await request(app).post(`/api/v1/tasks/${task.id}/test-cases`).set(tester.auth).send({
       title: 'ma-gate 必测', steps: ['调用支付'], expectedResult: 'paid',
       executionSpec: specFor(contract.id),
     });
     expect(tc.status).toBe(201);
 
-    const cs = await submitChangeset(app, task.id, contextSnapshotId);
-    const review = await request(app)
-      .post('/api/v1/reviews')
-      .set(reviewer.auth)
-      .send({ targetType: 'changeset', targetId: cs.id, targetVersion: 1, status: 'approved' });
-    expect(review.status).toBe(201);
-
     // 人工声明 passed（无机器证据）：required_tests_passed 满足，但机器验收门拦下
     const declared = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
-      .set(reviewer.auth)
+      .set(tester.auth)
       .send({ testCaseId: tc.body.id, changesetId: cs.id, status: 'passed', actualResult: '人工声明' });
     expect(declared.status).toBe(201);
     const gated = await request(app).post(`/api/v1/tasks/${task.id}/complete`).set(DEV_AUTH);
@@ -129,7 +125,7 @@ describe('机器验收（10_MACHINE_ACCEPTANCE）', () => {
     // 执行 commit 不属于该 ChangeSet → 409（环境版本脱锚防线）
     const mismatch = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
-      .set(reviewer.auth)
+      .set(tester.auth)
       .send({
         testCaseId: tc.body.id, changesetId: cs.id, status: 'passed',
         executedCommitSha: 'deadbeef-not-here', machineEvidence: { calls: [] },
@@ -137,10 +133,10 @@ describe('机器验收（10_MACHINE_ACCEPTANCE）', () => {
     expect(mismatch.status).toBe(409);
     expect(mismatch.body.code).toBe('EXECUTION_COMMIT_MISMATCH');
 
-    // 机器执行（executedCommitSha ∈ 变更集 + machineEvidence）→ 放行
+    // 即使普通凭证同时提供 commit 与 machineEvidence，也不能伪装成可信 Runner。
     const machine = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
-      .set(reviewer.auth)
+      .set(tester.auth)
       .send({
         testCaseId: tc.body.id, changesetId: cs.id, status: 'passed',
         executedCommitSha: cs.commits[0].sha,
@@ -149,21 +145,20 @@ describe('机器验收（10_MACHINE_ACCEPTANCE）', () => {
       });
     expect(machine.status).toBe(201);
     expect(machine.body.executedCommitSha).toBe(cs.commits[0].sha);
+    expect(machine.body.trustStatus).toBe('legacy_untrusted');
 
-    const done = await request(app).post(`/api/v1/tasks/${task.id}/complete`).set(DEV_AUTH);
-    expect(done.status).toBe(200);
-    expect(done.body.status).toBe('done');
+    const stillGated = await request(app).post(`/api/v1/tasks/${task.id}/complete`).set(DEV_AUTH);
+    expect(stillGated.status).toBe(409);
+    expect(stillGated.body.details.missingConditions).toContain('machine_acceptance_passed');
   });
 
-  it('acceptance/pending 队列：机器 passed 前可见、之后消失', async () => {
-    const { task, contract, contextSnapshotId } = await preparedMachineTask('ma-queue');
-    const tc = await request(app).post(`/api/v1/tasks/${task.id}/test-cases`).set(reviewer.auth).send({
+  it('acceptance/pending 兼容视图：普通 machineEvidence 不会把可信 Job 标成完成', async () => {
+    const { task, contract, changeset: cs } = await preparedMachineTask('ma-queue');
+    const tc = await request(app).post(`/api/v1/tasks/${task.id}/test-cases`).set(tester.auth).send({
       title: 'ma-queue 必测', steps: ['调用支付'], expectedResult: 'paid',
       executionSpec: specFor(contract.id),
     });
-    const cs = await submitChangeset(app, task.id, contextSnapshotId);
-
-    const pending = await request(app).get('/api/v1/acceptance/pending').query({ projectId }).set(reviewer.auth);
+    const pending = await request(app).get('/api/v1/acceptance/pending').query({ projectId }).set(tester.auth);
     expect(pending.status).toBe(200);
     const job = pending.body.items.find((j: { taskId: string }) => j.taskId === task.id);
     expect(job).toBeTruthy();
@@ -173,13 +168,13 @@ describe('机器验收（10_MACHINE_ACCEPTANCE）', () => {
 
     const machine = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
-      .set(reviewer.auth)
+      .set(tester.auth)
       .send({
         testCaseId: tc.body.id, changesetId: cs.id, status: 'passed',
         executedCommitSha: cs.commits[0].sha, machineEvidence: { calls: [] },
       });
     expect(machine.status).toBe(201);
-    const after = await request(app).get('/api/v1/acceptance/pending').query({ projectId }).set(reviewer.auth);
-    expect(after.body.items.some((j: { taskId: string }) => j.taskId === task.id)).toBe(false);
+    const after = await request(app).get('/api/v1/acceptance/pending').query({ projectId }).set(tester.auth);
+    expect(after.body.items.some((j: { taskId: string }) => j.taskId === task.id)).toBe(true);
   });
 });

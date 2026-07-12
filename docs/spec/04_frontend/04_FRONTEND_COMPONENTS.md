@@ -1,38 +1,36 @@
 # 前端组件拆分
 
-版本：v0.3
+版本：v0.4
+日期：2026-07-12
 
 ## 1. 推荐目录
 
 ```text
 frontend/
   src/
-    app/
     pages/
-      LoginPage/
-      ProjectHome/
-      RequirementListPage/
-      RequirementCanvas/
-      TaskList/
-      IssueCenter/
-      ReviewCenter/
-      AgentActivityPage/
-      ApiKeyManagementPage/
-      Settings/
+      LoginPage.tsx
+      DashboardPage.tsx
+      CanvasPage.tsx
+      WorkPoolPage.tsx
+      RequirementListPage.tsx
+      PlanningPage.tsx
+      GovernancePage.tsx
+      ApiKeyManagementPage.tsx
     components/
       Canvas/
-      NodeCards/
+        CanvasWorkspace.tsx
+        NodeCard.tsx
+        OfficeWorkstation.tsx
       DetailDrawer/
-      MarkdownEditor/
       Timeline/
       StatusBadge/
       AgentAvatar/
-      ReviewPanel/
-      TestPanel/
-      IssuePanel/
+      Search/
     api/
     state/
-    types/
+    realtime/
+    storage/
     utils/
 ```
 
@@ -43,9 +41,10 @@ frontend/
 职责：
 
 - 加载画布数据；
-- 渲染节点和边；
+- 渲染固定的“需求提出 -> 功能点 -> 方案设计 -> 编码实现 -> 测试用例 -> 完整验收”投影；
 - 管理缩放、拖动、选择；
-- 处理实时事件。
+- 处理实时事件和有界节点窗口；
+- synthetic 阶段节点的点击、双击和键盘操作统一解析服务端 `detailTarget`。
 
 Props：
 
@@ -60,10 +59,20 @@ type CanvasWorkspaceProps = {
 
 职责：
 
-- 根据 entityType 渲染不同节点；
-- 显示状态颜色；
-- 显示 Agent 小人；
-- 支持折叠/展开。
+- 渲染业务主流程阶段，而不是逐个渲染 TaskContract、TestCase、Review 或 Issue；
+- 显示阶段名称、状态、评审轮次、证据计数和问题摘要；
+- 渲染一至三个 `OfficeWorkstation`；
+- 打回、测试失败和返工只更新原节点表达，不生成额外节点。
+
+### OfficeWorkstation
+
+职责：
+
+- 以完整工位表达阶段中的 Agent：坐姿 Q 版人物、椅子、桌面、显示器和键盘缺一不可；
+- 支持 idle、busy、error、celebrate 四态，celebrate 播放后回 idle；
+- 保持固定尺寸，人员状态变化不能推动节点或画布布局；
+- 提供包含 Agent 名称、工种和状态的可访问名称；
+- 视口外和 `prefers-reduced-motion` 下暂停非必要动画。
 
 ### DetailDrawer
 
@@ -79,7 +88,7 @@ Props：
 
 ```ts
 type DetailDrawerProps = {
-  entityType: string          // requirement | task | issue | ...
+  entityType: string          // requirement | feature | task | issue | ...；不得传 synthetic phase type
   entityId: string
   initialMode?: 'view' | 'edit'  // 画布节点双击时传 'edit'
   onClose: () => void
@@ -162,9 +171,8 @@ type TimelinePanelProps = {
 
 职责：
 
-- 展示 Agent / 用户头像与在线状态（响应 agent.online / agent.offline 事件）；
-- 支持 Q 版小人四态动画：idle（呼吸）/ busy（敲键盘循环）/ error（顿足冒汗）/ celebrate（跳跃撒花一次性后回 idle），与节点状态绑定（素材与动画规范见 03_NODE_VISUAL_SPEC.md）；
-- 用于在线用户头像列表和节点软锁头像展示；
+- 提供 Q 版人物本体和四态动画，供 `OfficeWorkstation` 组合使用；
+- 小尺寸独立使用只限在线主体列表、编辑软锁和账户身份，不得在主画布用孤立头像替代工位；
 - 展示名来自后端解析后的身份对象，永不展示裸 API Key。
 
 ### ReviewPanel
@@ -213,9 +221,22 @@ getRequirementGraph
 getCanvas
 updateCanvasNode
 submitReview
-claimTask
+getWorkQueue
+claimNextWork
+completeWorkAssignment
 completeTask
 ```
+
+`WorkItem.extra.assignmentKind` 必须定义为精确联合类型：
+
+```text
+task_test | verification_stage_close | acceptance_stage_close | task_complete
+```
+
+WorkPool 卡片和领取 Modal 按该字段分派命令：两个 Task 类型链接 Task Context/Gate，两个 stage_close
+链接 Feature Stage Gate/Summary。完成 stage_close assignment 后只显示等待独立评审；不得直接调用
+`completeTask`。只有 acceptance current/approved 后返回的 `task_complete` 才按
+`completeTask → completeWorkAssignment` 执行。
 
 ## 5. 错误处理
 
@@ -233,9 +254,10 @@ completeTask
 
 - 项目列表；
 - 需求列表；
-- 单需求画布；
+- 单需求办公室主画布；
+- Agent 工作池；
 - 节点详情；
 - Markdown 编辑；
 - 时间线；
-- Issue 中心；
+- 治理中心；
 - API Key 管理。

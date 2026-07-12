@@ -1,5 +1,5 @@
 /**
- * 人类可读短编号（UI 重设计 §3.5）：REQ-12 / FEAT-3 / TASK-47 / ISS-9 / CR-5。
+ * 人类可读短编号（UI 设计系统 §3.5）：REQ-12 / FEAT-3 / TASK-47 / ISS-9 / CR-5。
  * seq 由后端 migration 008 下发；无 seq 的实体（changeset/design 等）返回 null，不显示徽标。
  */
 

@@ -16,6 +16,21 @@ export interface EntityRow extends Record<string, unknown> {
   id: string;
 }
 
+/** Internal claim facts used only to derive the compact canvas worker summaries. */
+export interface ActiveWorkerClaim {
+  sourceId: string;
+  workType: string;
+  targetType: string;
+  targetId: string;
+  reviewTargetType: string | null;
+  reviewTargetId: string | null;
+  reviewTargetStage: string | null;
+  agentId: string | null;
+  displayName: string;
+  agentRole: string | null;
+  claimedAt: unknown;
+}
+
 export interface ProjectEntities {
   requirements: Map<string, EntityRow>;
   features: Map<string, EntityRow>;
@@ -34,6 +49,8 @@ export interface ProjectEntities {
     id: string; sourceTaskId: string; targetTaskId: string; relationType: string; description: string | null;
   }>;
   conflicts: Array<{ id: string; conflictType: string; severity: string; taskIds: string[]; areaType: string | null; areaIdentifier: string | null }>;
+  /** Active, unexpired execution claims. Account and credential identifiers are deliberately omitted. */
+  activeWorkerClaims: ActiveWorkerClaim[];
   /** 自身颜色。 */
   colorOf(entityType: string, id: string): ColorCategory;
   /** 上卷聚合颜色。 */
@@ -43,24 +60,71 @@ export interface ProjectEntities {
 export async function loadProjectEntities(db: Queryable, projectId: string): Promise<ProjectEntities> {
   const rowsToMap = (rows: EntityRow[]) => new Map(rows.map((r) => [r.id, r]));
   const requirements = rowsToMap(
-    (await db.query(`SELECT * FROM requirements WHERE project_id = $1 AND deleted_at IS NULL`, [projectId])).rows,
+    (
+      await db.query(
+        `SELECT id, title, status, priority, seq, created_at
+         FROM requirements WHERE project_id = $1 AND deleted_at IS NULL`,
+        [projectId],
+      )
+    ).rows,
   );
   const features = rowsToMap(
-    (await db.query(`SELECT * FROM features WHERE project_id = $1 AND deleted_at IS NULL`, [projectId])).rows,
+    (
+      await db.query(
+        `SELECT id, title, status, seq, created_at
+         FROM features WHERE project_id = $1 AND deleted_at IS NULL`,
+        [projectId],
+      )
+    ).rows,
   );
   const designs = rowsToMap(
-    (await db.query(`SELECT * FROM design_docs WHERE project_id = $1 AND deleted_at IS NULL`, [projectId])).rows,
+    (
+      await db.query(
+        `SELECT id, title, status, created_at
+         FROM design_docs WHERE project_id = $1 AND deleted_at IS NULL`,
+        [projectId],
+      )
+    ).rows,
   );
   const contracts = rowsToMap(
-    (await db.query(`SELECT * FROM contracts WHERE project_id = $1 AND deleted_at IS NULL`, [projectId])).rows,
+    (
+      await db.query(
+        `SELECT id, design_doc_id, name, status, created_at
+         FROM contracts WHERE project_id = $1 AND deleted_at IS NULL`,
+        [projectId],
+      )
+    ).rows,
   );
   const tasks = rowsToMap(
-    (await db.query(`SELECT * FROM tasks WHERE project_id = $1 AND deleted_at IS NULL`, [projectId])).rows,
+    (
+      await db.query(
+        `SELECT task.id, task.title, task.status, task.priority, task.seq,
+                task.assignee_agent_id, agent.name AS assignee_agent_name, task.created_at
+         FROM tasks task
+         LEFT JOIN agent_identities agent ON agent.id = task.assignee_agent_id
+         WHERE task.project_id = $1 AND task.deleted_at IS NULL`,
+        [projectId],
+      )
+    ).rows,
   );
   const changesets = rowsToMap(
-    (await db.query(`SELECT * FROM changesets WHERE project_id = $1`, [projectId])).rows,
+    (
+      await db.query(
+        `SELECT id, task_id, repository_id, diff_summary, status, seq, submitted_at
+         FROM changesets WHERE project_id = $1`,
+        [projectId],
+      )
+    ).rows,
   );
-  const issues = rowsToMap((await db.query(`SELECT * FROM issues WHERE project_id = $1`, [projectId])).rows);
+  const issues = rowsToMap(
+    (
+      await db.query(
+        `SELECT id, title, status, severity, seq, source_type, source_id, created_at
+         FROM issues WHERE project_id = $1`,
+        [projectId],
+      )
+    ).rows,
+  );
 
   const requirementFeatures = (
     await db.query(
@@ -103,7 +167,11 @@ export async function loadProjectEntities(db: Queryable, projectId: string): Pro
     )
   ).rows.map((r: Record<string, string>) => ({ issueId: r.issue_id, targetType: r.target_type, targetId: r.target_id }));
   const taskDependencies = (
-    await db.query(`SELECT * FROM task_dependencies WHERE project_id = $1`, [projectId])
+    await db.query(
+      `SELECT id, source_task_id, target_task_id, relation_type, description
+       FROM task_dependencies WHERE project_id = $1`,
+      [projectId],
+    )
   ).rows.map((r: Record<string, unknown>) => ({
     id: r.id as string,
     sourceTaskId: r.source_task_id as string,
@@ -112,7 +180,11 @@ export async function loadProjectEntities(db: Queryable, projectId: string): Pro
     description: (r.description as string | null) ?? null,
   }));
   const conflicts = (
-    await db.query(`SELECT * FROM conflicts WHERE project_id = $1 AND status = 'open'`, [projectId])
+    await db.query(
+      `SELECT id, conflict_type, severity, task_ids, area_type, area_identifier
+       FROM conflicts WHERE project_id = $1 AND status IN ('open','acknowledged')`,
+      [projectId],
+    )
   ).rows.map((r: Record<string, unknown>) => ({
     id: r.id as string,
     conflictType: r.conflict_type as string,
@@ -120,6 +192,55 @@ export async function loadProjectEntities(db: Queryable, projectId: string): Pro
     taskIds: (r.task_ids as string[]) ?? [],
     areaType: (r.area_type as string | null) ?? null,
     areaIdentifier: (r.area_identifier as string | null) ?? null,
+  }));
+  const activeWorkerClaims = (
+    await db.query(
+      `SELECT active.*
+       FROM (
+         SELECT wa.id AS source_id, wa.work_type, wa.target_type, wa.target_id,
+                round.target_type AS review_target_type, round.target_id AS review_target_id,
+                round.target_stage AS review_target_stage,
+                wa.agent_id,
+                COALESCE(agent.name, account.display_name, '未命名执行者') AS display_name,
+                agent.role AS agent_role, wa.created_at AS claimed_at
+         FROM work_assignments wa
+         LEFT JOIN accounts account ON account.id = wa.account_id
+         LEFT JOIN agent_identities agent ON agent.id = wa.agent_id
+         LEFT JOIN review_rounds round
+           ON wa.work_type = 'review'
+          AND wa.work_key = concat('review:', round.target_id::text, ':', round.id::text)
+         WHERE wa.project_id = $1 AND wa.status = 'active' AND wa.expires_at > now()
+
+         UNION ALL
+
+         SELECT lease.id AS source_id, 'dev'::text AS work_type, 'task'::text AS target_type,
+                task.id AS target_id, NULL::text AS review_target_type,
+                NULL::uuid AS review_target_id, NULL::text AS review_target_stage,
+                COALESCE(lease.agent_id, task.assignee_agent_id) AS agent_id,
+                COALESCE(lease_agent.name, assignee.name, account.display_name, '未命名执行者') AS display_name,
+                COALESCE(lease_agent.role, assignee.role) AS agent_role, lease.locked_at AS claimed_at
+         FROM task_leases lease
+         JOIN tasks task ON task.id = lease.task_id AND task.project_id = $1 AND task.deleted_at IS NULL
+         LEFT JOIN accounts account ON account.id = lease.account_id
+         LEFT JOIN agent_identities lease_agent ON lease_agent.id = lease.agent_id
+         LEFT JOIN agent_identities assignee ON assignee.id = task.assignee_agent_id
+         WHERE lease.status = 'active' AND lease.expires_at > now()
+       ) active
+       ORDER BY active.claimed_at, active.source_id`,
+      [projectId],
+    )
+  ).rows.map((r: Record<string, unknown>) => ({
+    sourceId: r.source_id as string,
+    workType: r.work_type as string,
+    targetType: r.target_type as string,
+    targetId: r.target_id as string,
+    reviewTargetType: (r.review_target_type as string | null) ?? null,
+    reviewTargetId: (r.review_target_id as string | null) ?? null,
+    reviewTargetStage: (r.review_target_stage as string | null) ?? null,
+    agentId: (r.agent_id as string | null) ?? null,
+    displayName: r.display_name as string,
+    agentRole: (r.agent_role as string | null) ?? null,
+    claimedAt: r.claimed_at,
   }));
 
   const mapFor = (entityType: string): Map<string, EntityRow> => {
@@ -140,6 +261,34 @@ export async function loadProjectEntities(db: Queryable, projectId: string): Pro
     return row ? statusColor(entityType, row.status as string) : 'gray';
   };
 
+  const append = (index: Map<string, string[]>, key: string, value: string) => {
+    const values = index.get(key) ?? [];
+    values.push(value);
+    index.set(key, values);
+  };
+  const changesetIdsByTask = new Map<string, string[]>();
+  const issueIdsByTask = new Map<string, string[]>();
+  const contractIdsByDesign = new Map<string, string[]>();
+  const designIdsByFeature = new Map<string, string[]>();
+  const taskIdsByFeature = new Map<string, string[]>();
+  const featureIdsByRequirement = new Map<string, string[]>();
+  const taskIdsByRequirement = new Map<string, string[]>();
+  for (const changeset of changesets.values()) append(changesetIdsByTask, String(changeset.task_id), changeset.id);
+  for (const link of issueLinks) {
+    if (link.targetType === 'task') append(issueIdsByTask, link.targetId, link.issueId);
+  }
+  for (const contract of contracts.values()) {
+    if (contract.design_doc_id) append(contractIdsByDesign, String(contract.design_doc_id), contract.id);
+  }
+  for (const relation of featureDesigns) append(designIdsByFeature, relation.featureId, relation.designDocId);
+  for (const relation of featureTasks) append(taskIdsByFeature, relation.featureId, relation.taskId);
+  for (const relation of requirementFeatures) {
+    append(featureIdsByRequirement, relation.requirementId, relation.featureId);
+  }
+  for (const relation of taskRequirements) {
+    append(taskIdsByRequirement, relation.requirementId, relation.taskId);
+  }
+
   // 聚合缓存：task / design / feature / requirement 自底向上计算
   const aggCache = new Map<string, ColorCategory>();
   const aggOf = (entityType: string, id: string): ColorCategory => {
@@ -151,36 +300,37 @@ export async function loadProjectEntities(db: Queryable, projectId: string): Pro
       case 'task': {
         const colors: ColorCategory[] = [colorOf('task', id)];
         // superseded 为被新提交替代的历史 ChangeSet，不参与聚合（否则灰色会永久压过修复后的绿色）
-        for (const cs of changesets.values()) {
-          if (cs.task_id === id && cs.status !== 'superseded') colors.push(colorOf('changeset', cs.id));
+        for (const changesetId of changesetIdsByTask.get(id) ?? []) {
+          if (changesets.get(changesetId)?.status !== 'superseded') {
+            colors.push(colorOf('changeset', changesetId));
+          }
         }
         // wont_fix/duplicate/invalid 为已了结的灰色 Issue，同样不参与聚合
-        for (const l of issueLinks) {
-          if (l.targetType !== 'task' || l.targetId !== id) continue;
-          const issueStatus = issues.get(l.issueId)?.status as string | undefined;
+        for (const issueId of issueIdsByTask.get(id) ?? []) {
+          const issueStatus = issues.get(issueId)?.status as string | undefined;
           if (issueStatus && ['wont_fix', 'duplicate', 'invalid'].includes(issueStatus)) continue;
-          colors.push(colorOf('issue', l.issueId));
+          colors.push(colorOf('issue', issueId));
         }
         result = rollupColors(colors);
         break;
       }
       case 'design_doc': {
         const colors: ColorCategory[] = [colorOf('design_doc', id)];
-        for (const c of contracts.values()) if (c.design_doc_id === id) colors.push(colorOf('contract', c.id));
+        for (const contractId of contractIdsByDesign.get(id) ?? []) colors.push(colorOf('contract', contractId));
         result = rollupColors(colors);
         break;
       }
       case 'feature': {
         const colors: ColorCategory[] = [colorOf('feature', id)];
-        for (const fd of featureDesigns) if (fd.featureId === id) colors.push(aggOf('design_doc', fd.designDocId));
-        for (const ft of featureTasks) if (ft.featureId === id) colors.push(aggOf('task', ft.taskId));
+        for (const designDocId of designIdsByFeature.get(id) ?? []) colors.push(aggOf('design_doc', designDocId));
+        for (const taskId of taskIdsByFeature.get(id) ?? []) colors.push(aggOf('task', taskId));
         result = rollupColors(colors);
         break;
       }
       case 'requirement': {
         const colors: ColorCategory[] = [colorOf('requirement', id)];
-        for (const rf of requirementFeatures) if (rf.requirementId === id) colors.push(aggOf('feature', rf.featureId));
-        for (const tr of taskRequirements) if (tr.requirementId === id) colors.push(aggOf('task', tr.taskId));
+        for (const featureId of featureIdsByRequirement.get(id) ?? []) colors.push(aggOf('feature', featureId));
+        for (const taskId of taskIdsByRequirement.get(id) ?? []) colors.push(aggOf('task', taskId));
         result = rollupColors(colors);
         break;
       }
@@ -194,7 +344,7 @@ export async function loadProjectEntities(db: Queryable, projectId: string): Pro
   return {
     requirements, features, designs, contracts, tasks, changesets, issues,
     requirementFeatures, featureDesigns, featureTasks, taskRequirements,
-    issueLinks, taskDependencies, conflicts,
+    issueLinks, taskDependencies, conflicts, activeWorkerClaims,
     colorOf, aggOf,
   };
 }

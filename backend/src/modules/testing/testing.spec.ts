@@ -1,12 +1,15 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
+import { getPool } from '../../database/db.js';
 import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/setup.js';
 import {
   registerMember,
   prepareInProgressTask,
   submitChangeset,
   createTestCase,
+  approveFeatureStage,
+  submitReviewDecision,
   type Actor,
 } from '../../test/helpers.js';
 
@@ -14,6 +17,14 @@ let app: Express;
 let projectId: string;
 let reviewer: Actor;
 let tester: Actor;
+
+async function prepareDevelopmentApproved(title: string) {
+  const prepared = await prepareInProgressTask(app, projectId, reviewer, title);
+  const changeset = await submitChangeset(app, prepared.task.id, prepared.contextSnapshotId);
+  await submitReviewDecision(app, reviewer, changeset.reviewRound.id, 'approved');
+  await approveFeatureStage(app, reviewer, prepared.feature.id, 'development');
+  return { ...prepared, changeset };
+}
 
 beforeAll(async () => {
   app = await createTestApp();
@@ -25,7 +36,7 @@ afterAll(destroyTestApp);
 
 describe('测试用例与测试执行', () => {
   it('创建测试用例 → 201（默认 required），GET 列表可见', async () => {
-    const { task } = await prepareInProgressTask(app, projectId, reviewer, 'tc-crud');
+    const { task } = await prepareDevelopmentApproved('tc-crud');
     const tc = await createTestCase(app, tester, task.id, { title: '优惠券失效用例', priority: 'high' });
     expect(tc.isRequired).toBe(true);
     expect(tc.priority).toBe('high');
@@ -37,8 +48,7 @@ describe('测试用例与测试执行', () => {
   });
 
   it('提交人自测自己的 ChangeSet → 403 SELF_REVIEW_FORBIDDEN', async () => {
-    const { task, contextSnapshotId } = await prepareInProgressTask(app, projectId, reviewer, 'tr-self');
-    const cs = await submitChangeset(app, task.id, contextSnapshotId);
+    const { task, changeset: cs } = await prepareDevelopmentApproved('tr-self');
     const tc = await createTestCase(app, tester, task.id);
     const res = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
@@ -49,8 +59,7 @@ describe('测试用例与测试执行', () => {
   });
 
   it('failed → 自动建 Issue（source=test_run）且任务 → test_failed；GET ?status=failed 可过滤', async () => {
-    const { task, contextSnapshotId } = await prepareInProgressTask(app, projectId, reviewer, 'tr-fail');
-    const cs = await submitChangeset(app, task.id, contextSnapshotId);
+    const { task, contextSnapshotId, changeset: cs } = await prepareDevelopmentApproved('tr-fail');
     const tc = await createTestCase(app, tester, task.id);
     const run = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
@@ -96,13 +105,8 @@ describe('测试用例与测试执行', () => {
   });
 
   it('passed 且评审已 approved → 任务推导为 passed', async () => {
-    const { task, contextSnapshotId } = await prepareInProgressTask(app, projectId, reviewer, 'tr-pass');
-    const cs = await submitChangeset(app, task.id, contextSnapshotId);
+    const { task, changeset: cs } = await prepareDevelopmentApproved('tr-pass');
     const tc = await createTestCase(app, tester, task.id);
-    await request(app)
-      .post('/api/v1/reviews')
-      .set(reviewer.auth)
-      .send({ targetType: 'changeset', targetId: cs.id, targetVersion: 1, status: 'approved' });
     // 评审通过但 required 测试未跑 → testing
     const before = await request(app).get(`/api/v1/tasks/${task.id}`).set(DEV_AUTH);
     expect(before.body.status).toBe('testing');
@@ -113,11 +117,14 @@ describe('测试用例与测试执行', () => {
       .send({ testCaseId: tc.id, changesetId: cs.id, status: 'passed' });
     expect(run.status).toBe(201);
     expect(run.body.taskStatus).toBe('passed');
+
+    await createTestCase(app, tester, task.id, { title: '后补边界用例' });
+    const afterRequiredCaseAdded = await request(app).get(`/api/v1/tasks/${task.id}`).set(DEV_AUTH);
+    expect(afterRequiredCaseAdded.body.status).toBe('testing');
   });
 
   it('测试证据：POST /test-runs/{id}/evidences → 201', async () => {
-    const { task, contextSnapshotId } = await prepareInProgressTask(app, projectId, reviewer, 'tr-evi');
-    const cs = await submitChangeset(app, task.id, contextSnapshotId);
+    const { task, changeset: cs } = await prepareDevelopmentApproved('tr-evi');
     const tc = await createTestCase(app, tester, task.id);
     const run = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
@@ -130,5 +137,37 @@ describe('测试用例与测试执行', () => {
     expect(evidence.status).toBe(201);
     expect(evidence.body.evidenceType).toBe('log');
     expect(evidence.body.testRunId).toBe(run.body.id);
+  });
+
+  it('done Task 禁止追加 TestCase/TestRun，必须先显式 reopen', async () => {
+    const { task, changeset: cs } = await prepareDevelopmentApproved('tr-terminal');
+    const tc = await createTestCase(app, tester, task.id);
+    const existingRun = await request(app)
+      .post(`/api/v1/tasks/${task.id}/test-runs`)
+      .set(tester.auth)
+      .send({ testCaseId: tc.id, changesetId: cs.id, status: 'passed' });
+    expect(existingRun.status).toBe(201);
+    await getPool().query(`UPDATE tasks SET status = 'done', updated_at = now() WHERE id = $1`, [task.id]);
+
+    const lateCase = await request(app)
+      .post(`/api/v1/tasks/${task.id}/test-cases`)
+      .set(tester.auth)
+      .send({ title: '终态后补用例', steps: ['执行'], expectedResult: '拒绝' });
+    expect(lateCase.status).toBe(409);
+    expect(lateCase.body.code).toBe('INVALID_STATE');
+
+    const lateRun = await request(app)
+      .post(`/api/v1/tasks/${task.id}/test-runs`)
+      .set(tester.auth)
+      .send({ testCaseId: tc.id, changesetId: cs.id, status: 'passed' });
+    expect(lateRun.status).toBe(409);
+    expect(lateRun.body.code).toBe('INVALID_STATE');
+
+    const lateEvidence = await request(app)
+      .post(`/api/v1/test-runs/${existingRun.body.id}/evidences`)
+      .set(tester.auth)
+      .send({ evidenceType: 'log', contentText: '迟到日志' });
+    expect(lateEvidence.status).toBe(409);
+    expect(lateEvidence.body.code).toBe('INVALID_STATE');
   });
 });

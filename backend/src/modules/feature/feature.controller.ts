@@ -2,12 +2,13 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, type AuthContext } from '../../common/auth.js';
+import { requireScope, assertProjectRole, assertProjectCapability, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
+import { markTasksContextStale } from '../../common/context-stale.js';
 
 export const featureRouter = Router();
 
@@ -68,6 +69,7 @@ featureRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
+    await assertProjectCapability(getPool(), req.auth, body.projectId, 'feature:create');
     const { result } = await withIdempotency(req, 'feature:create', async (client) => {
         const requirements = await client.query(
           `SELECT id, status FROM requirements WHERE project_id = $1 AND deleted_at IS NULL AND id = ANY($2::uuid[])`,
@@ -179,6 +181,7 @@ featureRouter.patch(
     const result = await withTransaction(async (client) => {
       const row = await loadFeature(client, pathParam(req, 'featureId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'feature:update');
       if (NON_EDITABLE_STATUSES.includes(row.status)) {
         throw Errors.invalidState(`功能点当前状态为 ${row.status}，不允许编辑内容`, { currentStatus: row.status });
       }
@@ -217,13 +220,27 @@ featureRouter.patch(
         summary: `更新功能点「${updated.title}」至 v${updated.version}`,
         payload: { version: updated.version },
       });
-      return toFeature(updated);
+      const downstream = await client.query(
+        `SELECT task_id FROM feature_tasks WHERE feature_id = $1 AND deleted_at IS NULL`,
+        [row.id],
+      );
+      const staleTaskIds = await markTasksContextStale(
+        client,
+        req.auth,
+        row.project_id,
+        downstream.rows.map((item) => item.task_id as string),
+        {
+          summary: (title) => `功能点「${updated.title}」更新至 v${updated.version}：工作项「${title}」上下文过期`,
+          payload: { featureId: row.id, featureVersion: updated.version },
+        },
+      );
+      return { ...toFeature(updated), staleTaskIds };
     });
     res.json(result);
   }),
 );
 
-/** 废弃功能点（04_STATUS_MACHINES §2：deprecate 可从活跃/done/problem/blocked 触发；对抗审核 P1 补端点）。 */
+/** 废弃功能点（04_STATUS_MACHINES §2：deprecate 可从活跃/done/problem/blocked 触发）。 */
 featureRouter.post(
   '/features/:featureId/deprecate',
   h(async (req, res) => {
@@ -232,6 +249,7 @@ featureRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadFeature(client, pathParam(req, 'featureId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'feature:update');
       const target = assertTransition('feature', row.status, 'deprecate');
       const updated = (
         await client.query(
@@ -257,7 +275,7 @@ featureRouter.post(
 );
 
 /**
- * 重新打开功能点（UI 重设计 §9.5，D2 可重做）：done → task_splitting，
+ * 重新打开功能点（UI 设计系统 §9.5，D2 可重做）：done → task_splitting，
  * 等待补拆新任务或重开既有任务；无非 done 任务时会重新出现在任务池"拆分"工种。
  */
 featureRouter.post(
@@ -268,6 +286,7 @@ featureRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadFeature(client, pathParam(req, 'featureId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'feature:update');
       const target = assertTransition('feature', row.status, 'reopen');
       const updated = (
         await client.query(

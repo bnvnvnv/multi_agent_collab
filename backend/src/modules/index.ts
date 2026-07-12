@@ -1,5 +1,9 @@
 import type { Express } from 'express';
-import { authMiddleware } from '../common/auth.js';
+import { authMiddleware, readScopeMiddleware } from '../common/auth.js';
+import {
+  authenticatedRateLimitMiddleware,
+  registrationRateLimitMiddleware,
+} from '../common/rate-limit.js';
 import { publicAuthRouter, authRouter } from './auth/auth.controller.js';
 import { projectRouter } from './project/project.controller.js';
 import { requirementRouter } from './requirement/requirement.controller.js';
@@ -10,6 +14,7 @@ import { taskRouter } from './task/task.controller.js';
 import { changesetRouter } from './changeset/changeset.controller.js';
 import { testingRouter } from './testing/testing.controller.js';
 import { reviewRouter } from './review/review.controller.js';
+import { featureStageReviewRouter } from './review/feature-stage-review.controller.js';
 import { issueRouter } from './issue/issue.controller.js';
 import { changeRequestRouter } from './change-request/change-request.controller.js';
 import { conflictRouter } from './conflict/conflict.controller.js';
@@ -23,16 +28,27 @@ import { workQueueRouter } from './work-queue/work-queue.controller.js';
 import { testEnvRouter } from './test-env/test-env.controller.js';
 import { ciRouter } from './ci/ci.controller.js';
 import { decisionRouter } from './decision/decision.controller.js';
+import { auditRouter } from './audit/audit.controller.js';
+import { runnerRouter } from './runner/runner.controller.js';
+import { documentEditRouter } from './document-edit/document-edit.controller.js';
+import { searchRouter } from './search/search.controller.js';
 
 const BASE = '/api/v1';
 
 /** 各业务模块挂载。/accounts 注册无需鉴权，其余全部经 authMiddleware。 */
 export function registerModules(app: Express): void {
+  app.use(BASE, registrationRateLimitMiddleware);
   app.use(BASE, publicAuthRouter);
   // SSE 端点挂在 authMiddleware 之前：浏览器 EventSource 用一次性 stream token 鉴权（处理器内完成）
   app.use(BASE, publicEventsRouter);
   app.use(BASE, authMiddleware);
+  app.use(BASE, authenticatedRateLimitMiddleware);
+  app.use(BASE, readScopeMiddleware);
   app.use(BASE, authRouter);
+  app.use(BASE, auditRouter);
+  app.use(BASE, runnerRouter);
+  app.use(BASE, documentEditRouter);
+  app.use(BASE, searchRouter);
   app.use(BASE, projectRouter);
   // Phase 3: requirements/features/designs/contracts/tasks/workflow
   app.use(BASE, requirementRouter);
@@ -44,6 +60,7 @@ export function registerModules(app: Express): void {
   app.use(BASE, changesetRouter);
   app.use(BASE, testingRouter);
   app.use(BASE, reviewRouter);
+  app.use(BASE, featureStageReviewRouter);
   app.use(BASE, issueRouter);
   app.use(BASE, changeRequestRouter);
   app.use(BASE, conflictRouter);
@@ -54,7 +71,7 @@ export function registerModules(app: Express): void {
   app.use(BASE, canvasRouter);
   app.use(BASE, eventsRouter);
   app.use(BASE, splittingRouter);
-  // 统一任务池（UI 重设计 §9.1：五工种 work-queue + claim-next）
+  // 统一任务池（UI 设计系统 §9.1：五工种 work-queue + claim-next）
   app.use(BASE, workQueueRouter);
   app.use(BASE, testEnvRouter);
   // Phase 11: CI 集成（09_CI_INTEGRATION：机器验证门）

@@ -1,9 +1,10 @@
 /**
- * 画布 UI 状态（zustand）：选中节点 / 详情抽屉 / 在线 Agent / SSE 连接状态 /
+ * 画布 UI 状态（zustand）：选中节点 / 详情抽屉 /
  * 状态过滤 chips / 全局搜索的"定位到节点"请求。
  * 业务数据一律走 React Query，此处只放轻量交互态。
  */
 import { create } from 'zustand';
+import type { FeatureReviewStage } from '../api/types';
 
 /** 抽屉目标：来自画布节点或列表页点击 */
 export interface DrawerTarget {
@@ -13,6 +14,9 @@ export interface DrawerTarget {
   status?: string;
   /** 关联上下文（test_run/review/changeset 等需借助 taskId 经列表接口取单条） */
   taskId?: string;
+  /** synthetic 阶段节点的真实 Feature 子资源，用于读取服务端阶段评审有效性。 */
+  featureId?: string;
+  reviewStage?: FeatureReviewStage;
 }
 
 export type DrawerMode = 'view' | 'edit';
@@ -34,10 +38,6 @@ interface CanvasUIState {
   drawerMode: DrawerMode;
   /** 编辑器脏标记：抽屉内有未保存草稿（R2 P0-6：关闭/切换抽屉前必须确认） */
   editorDirty: boolean;
-  /** 在线 Agent：展示名 -> 上线时间 ISO（由 agent.online/offline 事件维护） */
-  onlineAgents: Record<string, string>;
-  /** SSE 连接状态（底部状态栏展示） */
-  sseConnected: boolean;
   /** 状态过滤（不匹配节点降透明度） */
   statusFilter: CanvasFilter;
   /** 待消费的节点定位请求 */
@@ -46,11 +46,6 @@ interface CanvasUIState {
   closeDrawer: () => void;
   setDrawerMode: (mode: DrawerMode) => void;
   setEditorDirty: (dirty: boolean) => void;
-  agentOnline: (name: string) => void;
-  agentOffline: (name: string) => void;
-  /** presence.snapshot：全量替换在线列表（连接/重连时校准） */
-  setOnlineAgents: (names: string[]) => void;
-  setSseConnected: (connected: boolean) => void;
   setStatusFilter: (filter: CanvasFilter) => void;
   requestFocus: (entityType: string, entityId: string) => void;
   clearFocusRequest: () => void;
@@ -67,14 +62,15 @@ export const useCanvasStore = create<CanvasUIState>()((set) => ({
   selected: null,
   drawerMode: 'view',
   editorDirty: false,
-  onlineAgents: {},
-  sseConnected: false,
   statusFilter: 'all',
   focusRequest: null,
   openDrawer: (target, mode = 'view') =>
     set((s) => {
       // 打开同一目标且不改模式 = 无副作用；其余情况会卸载编辑器，需过脏保护
-      const sameTarget = s.selected?.entityType === target.entityType && s.selected?.entityId === target.entityId;
+      const sameTarget = s.selected?.entityType === target.entityType
+        && s.selected?.entityId === target.entityId
+        && s.selected?.featureId === target.featureId
+        && s.selected?.reviewStage === target.reviewStage;
       if (sameTarget && mode === s.drawerMode) return s;
       if (!confirmDiscard(s.editorDirty)) return s;
       return { selected: target, drawerMode: mode, editorDirty: false };
@@ -88,17 +84,6 @@ export const useCanvasStore = create<CanvasUIState>()((set) => ({
       return { drawerMode, editorDirty: drawerMode === 'edit' ? s.editorDirty : false };
     }),
   setEditorDirty: (editorDirty) => set({ editorDirty }),
-  agentOnline: (name) =>
-    set((s) => ({ onlineAgents: { ...s.onlineAgents, [name]: new Date().toISOString() } })),
-  agentOffline: (name) =>
-    set((s) => {
-      const next = { ...s.onlineAgents };
-      delete next[name];
-      return { onlineAgents: next };
-    }),
-  setOnlineAgents: (names) =>
-    set({ onlineAgents: Object.fromEntries(names.map((n) => [n, new Date().toISOString()])) }),
-  setSseConnected: (sseConnected) => set({ sseConnected }),
   setStatusFilter: (statusFilter) => set({ statusFilter }),
   requestFocus: (entityType, entityId) =>
     set({ focusRequest: { entityType, entityId, ts: Date.now() } }),

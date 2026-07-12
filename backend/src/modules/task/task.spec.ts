@@ -5,14 +5,10 @@ import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/set
 import { getPool } from '../../database/db.js';
 import {
   registerMember,
-  createRequirement,
-  approveRequirement,
-  createFeature,
-  createDesignDoc,
-  approveDesignDoc,
-  createContract,
+  prepareFeatureDesignApproved,
   createTask,
   approveTask,
+  submitReviewDecision,
   taskPayload,
   type Actor,
 } from '../../test/helpers.js';
@@ -21,25 +17,24 @@ import { assertTransition, RESTORE_PREVIOUS } from '../../common/state-machine.j
 let app: Express;
 let projectId: string;
 let reviewer: Actor;
+let collaborator: Actor;
 
 beforeAll(async () => {
   app = await createTestApp();
   projectId = (await seedIds()).projectId;
   reviewer = await registerMember(app, projectId, 'task-reviewer');
+  collaborator = await registerMember(app, projectId, 'task-collaborator', 'developer');
 });
 afterAll(destroyTestApp);
 
 /** 准备到"设计已通过 + 契约已冻结"的功能点，返回创建任务所需的上下文。 */
 async function preparedFeature(title: string) {
-  const requirement = await createRequirement(app, projectId, `${title}-需求`);
-  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
-  await approveRequirement(app, reviewer, requirement.id);
-  const design = await createDesignDoc(app, projectId, [feature.id], `${title}-设计`);
-  const contract = await createContract(app, projectId, design.id, `${title}-契约`);
-  await approveDesignDoc(app, reviewer, design.id);
-  const frozen = await request(app).post(`/api/v1/contracts/${contract.id}/freeze`).set(DEV_AUTH);
-  expect(frozen.status).toBe(200);
-  return { requirement, feature, design, contract };
+  const prepared = await prepareFeatureDesignApproved(app, projectId, reviewer, title);
+  return {
+    ...prepared,
+    contractBaseline: prepared.frozenContract.baseline,
+    contractBaselineId: prepared.frozenContract.baseline.id as string,
+  };
 }
 
 async function getStatus(kind: 'requirements' | 'features' | 'tasks', id: string): Promise<string> {
@@ -49,13 +44,85 @@ async function getStatus(kind: 'requirements' | 'features' | 'tasks', id: string
 }
 
 describe('任务：全链路 happy path', () => {
+  it('详情返回完整任务契约关系与不可变 Contract Baseline 元数据', async () => {
+    const { requirement, feature, design, contract, contractBaseline } = await preparedFeature('详情');
+    const upstream = await createTask(app, projectId, [feature.id], { title: '详情-上游任务' });
+    const task = await createTask(app, projectId, [feature.id], {
+      title: '详情-目标任务',
+      requirementIds: [requirement.id],
+      designDocIds: [design.id],
+      contractLinks: [{ contractBaselineId: contractBaseline.id, relationType: 'implements' }],
+      impactAreas: [
+        {
+          areaType: 'api',
+          areaKey: 'POST:/api/task-detail',
+          changeType: 'create',
+          description: '新增任务详情接口投影',
+        },
+      ],
+      dependencies: [
+        {
+          dependsOnTaskId: upstream.id,
+          dependencyType: 'prefers',
+          description: '优先复用上游实现',
+        },
+      ],
+    });
+
+    const detail = await request(app).get(`/api/v1/tasks/${task.id}`).set(DEV_AUTH);
+    expect(detail.status).toBe(200);
+    expect(detail.body.featureIds).toEqual([feature.id]);
+    expect(detail.body.requirementIds).toEqual([requirement.id]);
+    expect(detail.body.designDocIds).toEqual([design.id]);
+    expect(detail.body.contractLinks).toEqual([
+      {
+        contractId: contract.id,
+        contractBaselineId: contractBaseline.id,
+        contractVersionId: contractBaseline.contractVersionId,
+        revisionNumber: 1,
+        baselineNumber: contractBaseline.baselineNumber,
+        relationType: 'implements',
+        name: contract.name,
+        contractType: contract.contractType,
+        contractStatus: 'frozen',
+        contentHash: contractBaseline.contentHash,
+        status: contractBaseline.status,
+        frozenAt: contractBaseline.frozenAt,
+      },
+    ]);
+    expect(detail.body.impactAreas).toEqual([
+      {
+        id: expect.any(String),
+        areaType: 'api',
+        areaKey: 'POST:/api/task-detail',
+        changeType: 'create',
+        description: '新增任务详情接口投影',
+      },
+      {
+        id: expect.any(String),
+        areaType: 'path',
+        areaKey: 'src/**',
+        changeType: 'modify',
+        description: null,
+      },
+    ]);
+    expect(detail.body.dependencies).toEqual([
+      {
+        id: expect.any(String),
+        dependsOnTaskId: upstream.id,
+        dependencyType: 'prefers',
+        description: '优先复用上游实现',
+      },
+    ]);
+  });
+
   it('需求→功能点→设计→契约 freeze→任务→submit→approve→claim→start，上游状态随之推导', async () => {
-    const { requirement, feature, design, contract } = await preparedFeature('主链路');
+    const { requirement, feature, design, contractBaselineId } = await preparedFeature('主链路');
 
     const task = await createTask(app, projectId, [feature.id], {
       requirementIds: [requirement.id],
       designDocIds: [design.id],
-      contractLinks: [{ contractId: contract.id }],
+      contractLinks: [{ contractBaselineId }],
     });
     expect(task.status).toBe('draft');
     // 设计已通过且开始建任务 → task_splitting；需求 → ready_for_dev
@@ -64,7 +131,7 @@ describe('任务：全链路 happy path', () => {
 
     // impact_areas / task_dependencies 已落库
     const areas = await getPool().query(`SELECT * FROM impact_areas WHERE task_id = $1`, [task.id]);
-    expect(areas.rows.length).toBe(1);
+    expect(areas.rows.length).toBe(2);
     const versions = await getPool().query(`SELECT version FROM task_versions WHERE task_id = $1`, [task.id]);
     expect(versions.rows.map((v) => v.version)).toEqual([1]);
 
@@ -90,6 +157,47 @@ describe('任务：全链路 happy path', () => {
 describe('任务：状态机与租约约束', () => {
   it('draft 直接 claim → 409 INVALID_STATE；乐观锁冲突 → 409 VERSION_CONFLICT', async () => {
     const { feature } = await preparedFeature('约束');
+    const invalidPath = await request(app)
+      .post('/api/v1/tasks')
+      .set(DEV_AUTH)
+      .send(taskPayload(projectId, [feature.id], {
+        title: '非法 path scope',
+        impactAreas: [{ areaType: 'path', areaKey: 'src/*/*', changeType: 'modify' }],
+      }));
+    expect(invalidPath.status).toBe(400);
+    expect(invalidPath.body.code).toBe('VALIDATION_ERROR');
+
+    const apiOnlyPayload = taskPayload(projectId, [feature.id], { title: 'API-only 任务' });
+    const apiOnly = await request(app)
+      .post('/api/v1/tasks')
+      .set(DEV_AUTH)
+      .send({
+        ...apiOnlyPayload,
+        impactAreas: [{ areaType: 'api', areaKey: 'POST:/api/task/api-only', changeType: 'create' }],
+      });
+    expect(apiOnly.status).toBe(201);
+    const gatedReview = await request(app)
+      .post(`/api/v1/tasks/${apiOnly.body.id}/submit-review`)
+      .set(DEV_AUTH);
+    expect(gatedReview.status).toBe(400);
+    expect(gatedReview.body.details.missing).toContain('writable_path_scope_present');
+    const supplemented = await request(app)
+      .patch(`/api/v1/tasks/${apiOnly.body.id}`)
+      .set(DEV_AUTH)
+      .send({
+        expectedVersion: 1,
+        impactAreas: [
+          { areaType: 'api', areaKey: 'POST:/api/task/api-only', changeType: 'create' },
+          { areaType: 'path', areaKey: 'src/task/api-only/**', changeType: 'modify' },
+        ],
+      });
+    expect(supplemented.status).toBe(200);
+    expect(supplemented.body.version).toBe(2);
+    const submittedReview = await request(app)
+      .post(`/api/v1/tasks/${apiOnly.body.id}/submit-review`)
+      .set(DEV_AUTH);
+    expect(submittedReview.status).toBe(200);
+
     const task = await createTask(app, projectId, [feature.id]);
 
     const claim = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH);
@@ -111,16 +219,20 @@ describe('任务：状态机与租约约束', () => {
     expect(stale.body.code).toBe('VERSION_CONFLICT');
   });
 
-  it('任务自评审 approve → 403；他人 approve → ready', async () => {
+  it('任务 ReviewRound 自评审 → 403；他人评审通过 → ready', async () => {
     const { feature } = await preparedFeature('自评审');
     const task = await createTask(app, projectId, [feature.id]);
-    await request(app).post(`/api/v1/tasks/${task.id}/submit-review`).set(DEV_AUTH);
-    const self = await request(app).post(`/api/v1/tasks/${task.id}/approve`).set(DEV_AUTH);
+    const submitted = await request(app).post(`/api/v1/tasks/${task.id}/submit-review`).set(DEV_AUTH);
+    const self = await request(app)
+      .post('/api/v1/reviews')
+      .set(DEV_AUTH)
+      .send({ reviewRoundId: submitted.body.reviewRound.id, status: 'approved' });
     expect(self.status).toBe(403);
     expect(self.body.code).toBe('SELF_REVIEW_FORBIDDEN');
-    const other = await request(app).post(`/api/v1/tasks/${task.id}/approve`).set(reviewer.auth);
-    expect(other.status).toBe(200);
-    expect(other.body.status).toBe('ready');
+    const other = await submitReviewDecision(app, reviewer, submitted.body.reviewRound.id);
+    expect(other.reviewRound.status).toBe('approved');
+    const ready = await request(app).get(`/api/v1/tasks/${task.id}`).set(DEV_AUTH);
+    expect(ready.body.status).toBe('ready');
   });
 
   it('二次 claim → 409 TASK_ALREADY_CLAIMED；release 后可重新 claim', async () => {
@@ -145,9 +257,9 @@ describe('任务：状态机与租约约束', () => {
     expect(released.body.status).toBe('ready');
     expect(released.body.assigneeAccountId).toBeNull();
 
-    const reclaimed = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(reviewer.auth);
+    const reclaimed = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(collaborator.auth);
     expect(reclaimed.status).toBe(200);
-    expect(reclaimed.body.task.assigneeAccountId).toBe(reviewer.accountId);
+    expect(reclaimed.body.task.assigneeAccountId).toBe(collaborator.accountId);
   });
 
   it('依赖任务未 done 时 claim 被拒（INVALID_STATE），依赖 done 后可领取', async () => {
@@ -162,7 +274,11 @@ describe('任务：状态机与租约约束', () => {
     const rejected = await request(app).post(`/api/v1/tasks/${downstream.id}/claim`).set(DEV_AUTH);
     expect(rejected.status).toBe(409);
     expect(rejected.body.code).toBe('INVALID_STATE');
-    expect(rejected.body.details.blockingTasks[0].taskId).toBe(upstream.id);
+    expect(rejected.body.details.missingConditions).toContain('hard_dependencies_done');
+    const dependencyCheck = rejected.body.details.checks.find(
+      (check: { code: string }) => check.code === 'hard_dependencies_done',
+    );
+    expect(dependencyCheck.details.blockingTasks[0].taskId).toBe(upstream.id);
 
     // 上游完成后（Phase 3 无 complete 端点，直接置 done）可领取
     await getPool().query(`UPDATE tasks SET status = 'done' WHERE id = $1`, [upstream.id]);

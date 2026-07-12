@@ -106,6 +106,10 @@ export async function runSeed(pool: pg.Pool): Promise<void> {
       [project.id, account.id],
     );
     await client.query(
+      `INSERT INTO api_key_project_scopes (api_key_id, project_id) VALUES ($1, $2)`,
+      [apiKey.id, project.id],
+    );
+    await client.query(
       `INSERT INTO repositories (project_id, name, git_url)
        VALUES ($1, 'order-service', 'https://git.example.local/demo/order-service.git')`,
       [project.id],
@@ -121,14 +125,12 @@ export async function runSeed(pool: pg.Pool): Promise<void> {
     );
     await client.query(
       `INSERT INTO test_environments (project_id, pool_id, name, env_type, connection)
-       SELECT $1, id, 'env-' || n, 'postgres',
-              jsonb_build_object('host','localhost','port',5433,'database','test_env_' || n)
+       SELECT $1, id, 'env-' || n, 'docker', '{}'::jsonb
        FROM test_environment_pools, generate_series(1,3) AS n
        WHERE project_id = $1`,
       [project.id],
     );
     await client.query('COMMIT');
-    console.log('Seed 完成: demo-owner / coupon-demo / order-service / dev-key / local-dev-agent');
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
@@ -140,12 +142,14 @@ export async function runSeed(pool: pg.Pool): Promise<void> {
 // 独立运行：npm run seed
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const { initDb, closeDb } = await import('./db.js');
-  const { startEmbeddedPostgres } = await import('./embedded.js');
   const { runMigrations } = await import('./migrate.js');
-  const url = process.env.DATABASE_URL ?? (await startEmbeddedPostgres());
+  const url = process.env.DATABASE_URL ?? (
+    await (await import('./embedded.js')).startEmbeddedPostgres()
+  );
   const pool = await initDb(url);
   await runMigrations(pool);
   await runSeed(pool);
+  console.log('Seed completed');
   await closeDb();
   process.exit(0);
 }

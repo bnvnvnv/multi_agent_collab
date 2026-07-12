@@ -1,4 +1,4 @@
--- 009: 统一任务池（UI 重设计 §9.1/§9.7，产品决策 D1/D3）
+-- 009: 统一任务池（UI 设计系统 §9.1/§9.7，产品决策 D1/D3）
 -- 1) projects.review_isolation：自评隔离粒度。D1 确认单账号多 Agent 为一等公民，
 --    默认 agent 级——仅禁止"同一 Agent 身份"自评；api_key 级把同 Key 视为同一执行者；
 --    account 级为最严（历史行为）。双方都无 Agent 身份时按 Key 比较兜底（见 common/auth.ts）。

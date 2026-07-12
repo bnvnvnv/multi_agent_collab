@@ -1,5 +1,5 @@
 /**
- * 类型化 fetch 封装：BASE=/api/v1、Authorization 注入、统一错误抛 ApiError({code,message,details})。
+ * 类型化 fetch 封装：BASE=/api/v1、Cookie Session + CSRF、统一错误抛 ApiError。
  * 401 时清空会话并跳登录页。组件一律通过本模块调用后端，禁止自行拼 URL。
  */
 import { useSessionStore } from '../state/session';
@@ -7,29 +7,47 @@ import type {
   Account,
   ApiErrorBody,
   ApiKeyInfo,
+  BrowserSessionResponse,
   CanvasData,
   ChangeRequest,
   ChangeSet,
   ClaimNextResponse,
+  CloseIssueRequest,
   Conflict,
+  Contract,
+  ContractType,
   DesignDoc,
+  DocumentEditSessionResult,
+  DocumentEditSnapshot,
+  DocumentType,
   EntityDetail,
   Feature,
+  FeatureReviewStage,
+  FeatureStageReviewSubmission,
+  FeatureStageReviewSummaryResponse,
   GraphData,
   Issue,
+  IssueEvidenceRef,
   ListResponse,
+  ImpactAreaInput,
   Project,
   ProjectStats,
   RegisterResponse,
   Requirement,
+  ResolveIssueRequest,
   Review,
+  ReviewRound,
+  SearchEntityType,
+  SearchResponse,
   StreamTokenResponse,
+  SplitSuggestionResponse,
   Task,
   TaskIssueItem,
   TestRun,
   TimelineEvent,
   WorkQueueResponse,
   WorkType,
+  VerifyIssueRequest,
 } from './types';
 
 export const API_BASE = '/api/v1';
@@ -53,10 +71,13 @@ interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   body?: unknown;
   query?: Query;
-  /** 覆盖会话中的 key（登录页校验 key 时使用） */
-  apiKey?: string;
   /** 401 时不自动跳登录（登录页自身的校验请求使用） */
   skipAuthRedirect?: boolean;
+  /** 调用方需要跨手工重试复用时可显式指定；普通 POST 自动生成。 */
+  idempotencyKey?: string;
+  /** 首个账户注册时使用，不进入任何客户端状态或持久化存储。 */
+  bootstrapToken?: string;
+  signal?: AbortSignal;
 }
 
 function buildQuery(query?: Query): string {
@@ -70,66 +91,128 @@ function buildQuery(query?: Query): string {
   return s ? `?${s}` : '';
 }
 
+function readCookie(name: string): string | null {
+  if (typeof document === 'undefined') return null;
+  for (const part of document.cookie.split(';')) {
+    const separator = part.indexOf('=');
+    if (separator < 0 || part.slice(0, separator).trim() !== name) continue;
+    const value = part.slice(separator + 1).trim();
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  }
+  return null;
+}
+
+function isMutation(method: RequestOptions['method']): boolean {
+  return method !== undefined && method !== 'GET';
+}
+
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
-  const key = opts.apiKey ?? useSessionStore.getState().apiKey;
   const headers: Record<string, string> = {};
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-  if (key) headers['Authorization'] = `Bearer ${key}`;
+  if (opts.bootstrapToken) headers['X-Bootstrap-Token'] = opts.bootstrapToken;
+  if (isMutation(opts.method)) {
+    const csrfToken = readCookie('macs_csrf');
+    if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+  }
+  if (opts.method === 'POST') {
+    headers['Idempotency-Key'] = opts.idempotencyKey ?? crypto.randomUUID();
+  }
 
   let resp: Response;
+  const requestUrl = `${API_BASE}${path}${buildQuery(opts.query)}`;
+  const requestInit: RequestInit = {
+    method: opts.method ?? 'GET',
+    headers,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    credentials: 'include',
+    signal: opts.signal,
+  };
   try {
-    resp = await fetch(`${API_BASE}${path}${buildQuery(opts.query)}`, {
-      method: opts.method ?? 'GET',
-      headers,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    });
-  } catch {
-    throw new ApiError('NETWORK_ERROR', '网络请求失败，请检查后端服务是否可用', {}, 0);
+    resp = await fetch(requestUrl, requestInit);
+  } catch (error) {
+    if (opts.signal?.aborted) throw error;
+    if (opts.method !== 'POST') {
+      throw new ApiError('NETWORK_ERROR', '网络请求失败，请检查后端服务是否可用', {}, 0);
+    }
+    try {
+      resp = await fetch(requestUrl, requestInit);
+    } catch (error) {
+      if (opts.signal?.aborted) throw error;
+      throw new ApiError('NETWORK_ERROR', '网络请求失败，请检查后端服务是否可用', {}, 0);
+    }
   }
 
   if (!resp.ok) {
-    let body: Partial<ApiErrorBody> = {};
+    let body: Partial<ApiErrorBody> & { error?: Partial<ApiErrorBody> } = {};
     try {
       body = (await resp.json()) as ApiErrorBody;
     } catch {
       /* 非 JSON 错误体，用状态码兜底 */
     }
     if (resp.status === 401 && !opts.skipAuthRedirect) {
-      // 401 统一处理：写入失效说明（登录页展示，R2 P2"静默踢出无解释"）→ 清会话 → 跳登录
-      useSessionStore.getState().setAuthNotice('登录状态已失效（API Key 被吊销或已过期），请重新登录');
-      useSessionStore.getState().logout();
+      // 401 统一处理：清理内存会话并解释原因，凭证明文始终不在浏览器状态中。
+      useSessionStore.getState().logout('登录会话已失效或已过期，请重新登录');
       window.location.hash = '#/login';
     }
+    const error = body.error ?? body;
     throw new ApiError(
-      body.code ?? `HTTP_${resp.status}`,
-      body.message ?? `请求失败（${resp.status}）`,
-      (body.details as Record<string, unknown>) ?? {},
+      error.code ?? `HTTP_${resp.status}`,
+      error.message ?? `请求失败（${resp.status}）`,
+      (error.details as Record<string, unknown>) ?? {},
       resp.status,
     );
   }
   if (resp.status === 204) return undefined as T;
-  return (await resp.json()) as T;
+  const payload = await resp.json() as { success?: boolean; data?: T } | T;
+  if (payload && typeof payload === 'object' && 'success' in payload && payload.success === true) {
+    return payload.data as T;
+  }
+  return payload as T;
 }
 
 /* ------------------------------ 账户与 Key ------------------------------ */
 
-/** 注册账户（无需鉴权），返回账户 + 初始 API Key（rawKey 仅此一次） */
-export function registerAccount(displayName: string): Promise<RegisterResponse> {
-  return request('/accounts', { method: 'POST', body: { displayName }, skipAuthRedirect: true });
+/** 注册账户（首次部署需要 Bootstrap Token），返回初始 API Key 明文一次。 */
+export function registerAccount(displayName: string, bootstrapToken?: string): Promise<RegisterResponse> {
+  return request('/accounts', {
+    method: 'POST',
+    body: { displayName },
+    bootstrapToken,
+    skipAuthRedirect: true,
+  });
 }
 
-/** 当前账户（可用 apiKey 覆盖参数在登录页校验 key 有效性） */
-export function getMe(apiKeyOverride?: string): Promise<Account> {
-  return request('/accounts/me', { apiKey: apiKeyOverride, skipAuthRedirect: !!apiKeyOverride });
+/** 用 API Key 换取 HttpOnly 浏览器会话；API Key 不会被保存到客户端状态。 */
+export function createBrowserSession(apiKey: string): Promise<BrowserSessionResponse> {
+  return request('/sessions', { method: 'POST', body: { apiKey }, skipAuthRedirect: true });
+}
+
+/** 撤销当前浏览器会话并由服务端清除 Cookie。 */
+export function revokeBrowserSession(): Promise<{ status: string }> {
+  return request('/sessions/current', { method: 'DELETE' });
+}
+
+/** 当前 Cookie 会话对应的账户；启动探测可跳过全局 401 跳转。 */
+export function getMe(skipAuthRedirect = false): Promise<Account> {
+  return request('/accounts/me', { skipAuthRedirect });
 }
 
 export function listApiKeys(): Promise<ListResponse<ApiKeyInfo>> {
   return request('/api-keys', { query: { pageSize: 100 } });
 }
 
-/** 创建 API Key（rawKey 仅创建时返回一次） */
-export function createApiKey(name: string): Promise<ApiKeyInfo> {
-  return request('/api-keys', { method: 'POST', body: { name } });
+/** 创建 API Key（rawKey 仅创建时返回一次；权限和有效期必须显式声明） */
+export function createApiKey(input: {
+  name: string;
+  scopes: string[];
+  projectIds: string[];
+  expiresAt: string;
+}): Promise<ApiKeyInfo> {
+  return request('/api-keys', { method: 'POST', body: input });
 }
 
 export function revokeApiKey(apiKeyId: string): Promise<unknown> {
@@ -146,9 +229,31 @@ export function createProject(name: string, description?: string): Promise<Proje
   return request('/projects', { method: 'POST', body: { name, description } });
 }
 
-/** 驾驶舱统计：健康度计数 + 需要处理清单（UI 重设计 §9.3） */
+/** 驾驶舱统计：健康度计数 + 需要处理清单（UI 设计系统 §9.3） */
 export function getProjectStats(projectId: string): Promise<ProjectStats> {
   return request(`/projects/${encodeURIComponent(projectId)}/stats`);
+}
+
+export function searchEntities(
+  input: {
+    projectId: string;
+    q: string;
+    types?: SearchEntityType[];
+    limit?: number;
+    cursor?: string;
+  },
+  signal?: AbortSignal,
+): Promise<SearchResponse> {
+  return request('/search', {
+    query: {
+      projectId: input.projectId,
+      q: input.q,
+      types: input.types?.join(','),
+      limit: input.limit,
+      cursor: input.cursor,
+    },
+    signal,
+  });
 }
 
 /* ------------------------------ 需求与任务 ------------------------------ */
@@ -170,12 +275,15 @@ export function getRequirement(id: string): Promise<Requirement> {
   return request(`/requirements/${encodeURIComponent(id)}`);
 }
 
-export function listTasks(projectId: string): Promise<ListResponse<Task>> {
-  return request('/tasks', { query: { projectId, pageSize: 100 } });
+export function listTasks(
+  projectId: string,
+  filters: { featureId?: string; requirementId?: string; status?: string } = {},
+): Promise<ListResponse<Task>> {
+  return request('/tasks', { query: { projectId, ...filters, pageSize: 100 } });
 }
 
-export function listFeatures(projectId: string): Promise<ListResponse<Feature>> {
-  return request('/features', { query: { projectId, pageSize: 100 } });
+export function listFeatures(projectId: string, requirementId?: string): Promise<ListResponse<Feature>> {
+  return request('/features', { query: { projectId, requirementId, pageSize: 100 } });
 }
 
 export function getTask(id: string): Promise<Task> {
@@ -186,8 +294,122 @@ export function getFeature(id: string): Promise<Feature> {
   return request(`/features/${encodeURIComponent(id)}`);
 }
 
+/** 阶段评审有效性只能由服务端按当前证据快照与前序批准链裁决。 */
+export function getFeatureStageReviewSummary(
+  featureId: string,
+  stage: FeatureReviewStage,
+): Promise<FeatureStageReviewSummaryResponse> {
+  return request(
+    `/features/${encodeURIComponent(featureId)}/stages/${encodeURIComponent(stage)}/review-summary`,
+  );
+}
+
+/** 服务端冻结当前阶段证据并创建唯一 open Review Round。 */
+export function submitFeatureStageReview(
+  featureId: string,
+  stage: FeatureReviewStage,
+): Promise<FeatureStageReviewSubmission> {
+  return request(
+    `/features/${encodeURIComponent(featureId)}/stages/${encodeURIComponent(stage)}/submit-review`,
+    { method: 'POST', body: {} },
+  );
+}
+
+/** 阶段 summary 不暴露 round id，决策前必须读取该 Feature 子资源的当前 open round。 */
+export function getCurrentFeatureStageReviewRound(
+  featureId: string,
+  stage: FeatureReviewStage,
+): Promise<ReviewRound> {
+  return request('/review-rounds/current', {
+    query: { targetType: 'feature', targetId: featureId, targetStage: stage },
+  });
+}
+
 export function getDesignDoc(id: string): Promise<DesignDoc> {
   return request(`/design-docs/${encodeURIComponent(id)}`);
+}
+
+export function listDesignDocs(projectId: string, featureId?: string): Promise<ListResponse<DesignDoc>> {
+  return request('/design-docs', { query: { projectId, featureId, pageSize: 100 } });
+}
+
+export function listContracts(
+  projectId: string,
+  filters: { designDocId?: string; status?: string; contractType?: ContractType } = {},
+): Promise<ListResponse<Contract>> {
+  return request('/contracts', { query: { projectId, ...filters, pageSize: 100 } });
+}
+
+export function getContract(id: string): Promise<Contract> {
+  return request(`/contracts/${encodeURIComponent(id)}`);
+}
+
+export function createFeature(input: {
+  projectId: string;
+  requirementIds: string[];
+  title: string;
+  summary?: string;
+  markdown?: string;
+  structuredJson?: Record<string, unknown>;
+}): Promise<Feature> {
+  return request('/features', { method: 'POST', body: input });
+}
+
+export function createDesignDoc(input: {
+  projectId: string;
+  featureIds: string[];
+  title: string;
+  summary?: string;
+  markdown: string;
+  structuredJson?: Record<string, unknown>;
+}): Promise<DesignDoc> {
+  return request('/design-docs', { method: 'POST', body: input });
+}
+
+export function createContract(input: {
+  projectId: string;
+  designDocId?: string;
+  contractType: ContractType;
+  name: string;
+  markdown?: string;
+  schemaJson: Record<string, unknown>;
+}): Promise<Contract> {
+  return request('/contracts', { method: 'POST', body: input });
+}
+
+export interface CreateTaskInput {
+  projectId: string;
+  title: string;
+  summary?: string;
+  markdown?: string;
+  structuredJson?: Record<string, unknown>;
+  goal: string;
+  boundary: { inScope: string[]; outOfScope: string[] };
+  completionCriteria: string[];
+  impactAreas: ImpactAreaInput[];
+  featureIds: string[];
+  requirementIds?: string[];
+  designDocIds?: string[];
+  contractLinks?: Array<{ contractBaselineId: string; relationType?: string }>;
+  dependencies?: Array<{
+    dependsOnTaskId: string;
+    dependencyType: 'blocks' | 'prefers' | 'shares_resource' | 'data_flow';
+    description?: string;
+  }>;
+  testRequirements?: string[];
+  deliverables?: string[];
+  priority?: 'low' | 'medium' | 'high' | 'critical';
+}
+
+export function createTask(input: CreateTaskInput): Promise<Task> {
+  return request('/tasks', { method: 'POST', body: input });
+}
+
+export function suggestTaskSplit(designDocId: string): Promise<SplitSuggestionResponse> {
+  return request(`/design-docs/${encodeURIComponent(designDocId)}/suggest-split`, {
+    method: 'POST',
+    body: { strategy: 'auto', preferParallel: true },
+  });
 }
 
 /* --------------------------- 实体详情（按类型） --------------------------- */
@@ -199,12 +421,13 @@ const ENTITY_PATH: Record<string, string> = {
   design: 'design-docs',
   design_doc: 'design-docs',
   designdoc: 'design-docs',
+  contract: 'contracts',
   task: 'tasks',
   issue: 'issues',
 };
 
 /** 仅这四类实体支持 Markdown 编辑（issue 有详情但不可编辑内容） */
-const EDITABLE_ENTITY = new Set(['requirement', 'feature', 'design', 'design_doc', 'designdoc', 'task']);
+const EDITABLE_ENTITY = new Set(['requirement', 'feature', 'design', 'design_doc', 'designdoc', 'contract', 'task']);
 
 /** 该实体类型是否支持详情拉取与 Markdown 编辑 */
 export function isEditableEntity(entityType: string): boolean {
@@ -222,7 +445,15 @@ export function normalizeEntityType(entityType: string): string {
   return t;
 }
 
-export function getEntityDetail(entityType: string, entityId: string): Promise<EntityDetail> {
+export async function getEntityDetail(entityType: string, entityId: string): Promise<EntityDetail> {
+  if (normalizeEntityType(entityType) === 'contract') {
+    const contract = await getContract(entityId);
+    return {
+      ...contract,
+      title: contract.name,
+      structuredJson: contract.schemaJson ?? {},
+    };
+  }
   const seg = ENTITY_PATH[(entityType ?? '').toLowerCase()];
   if (!seg) return Promise.reject(new ApiError('UNSUPPORTED_ENTITY', `暂不支持 ${entityType} 详情`, {}, 0));
   return request(`/${seg}/${encodeURIComponent(entityId)}`);
@@ -239,7 +470,10 @@ export function updateEntityMarkdown(
 ): Promise<EntityDetail> {
   const seg = isEditableEntity(entityType) ? ENTITY_PATH[(entityType ?? '').toLowerCase()] : undefined;
   if (!seg) return Promise.reject(new ApiError('UNSUPPORTED_ENTITY', `暂不支持编辑 ${entityType}`, {}, 0));
-  return request(`/${seg}/${encodeURIComponent(entityId)}`, { method: 'PATCH', body: input });
+  const body = normalizeEntityType(entityType) === 'contract'
+    ? { expectedVersion: input.expectedVersion, markdown: input.markdown, ...(input.title ? { name: input.title } : {}) }
+    : input;
+  return request(`/${seg}/${encodeURIComponent(entityId)}`, { method: 'PATCH', body });
 }
 
 /* -------------------------- 交付链路读接口（为什么红） -------------------------- */
@@ -259,7 +493,7 @@ export function listIssues(params: {
   return request('/issues', { query: { pageSize: 50, ...params } });
 }
 
-/** 任务关联 Issue（按 issue_links，覆盖评审打回/CI 失败等全部来源，UI 重设计 §9.2） */
+/** 任务关联 Issue（按 issue_links，覆盖评审打回/CI 失败等全部来源，UI 设计系统 §9.2） */
 export function listTaskIssues(taskId: string): Promise<{ taskId: string; items: TaskIssueItem[] }> {
   return request(`/tasks/${encodeURIComponent(taskId)}/issues`);
 }
@@ -282,35 +516,57 @@ export function listChangesets(taskId: string, pageSize = 20): Promise<ListRespo
 /* ---------------------------- 状态流转动作（人工干预） ---------------------------- */
 
 /** 提交评审：requirement / design / task 通用（draft → submitted_for_review） */
-export function submitEntityReview(entityType: string, id: string): Promise<unknown> {
+export function submitEntityReview(entityType: string, id: string): Promise<{ reviewRound: ReviewRound }> {
   const seg = ENTITY_PATH[(entityType ?? '').toLowerCase()];
   if (!seg) return Promise.reject(new ApiError('UNSUPPORTED_ENTITY', `暂不支持提交评审 ${entityType}`, {}, 0));
   return request(`/${seg}/${encodeURIComponent(id)}/submit-review`, { method: 'POST', body: {} });
 }
 
-/** 评审通过：requirement / design / task 通用（submitted_for_review → 下一状态） */
-export function approveEntity(entityType: string, id: string): Promise<unknown> {
-  const seg = ENTITY_PATH[(entityType ?? '').toLowerCase()];
-  if (!seg) return Promise.reject(new ApiError('UNSUPPORTED_ENTITY', `暂不支持评审通过 ${entityType}`, {}, 0));
-  return request(`/${seg}/${encodeURIComponent(id)}/approve`, { method: 'POST', body: {} });
+function reviewTargetType(entityType: string): ReviewRound['targetType'] {
+  const normalized = normalizeEntityType(entityType);
+  if (normalized === 'design') return 'design_doc';
+  if (['requirement', 'contract', 'task', 'changeset'].includes(normalized)) {
+    return normalized as ReviewRound['targetType'];
+  }
+  throw new ApiError('UNSUPPORTED_ENTITY', `暂不支持评审 ${entityType}`, {}, 0);
 }
 
-/** 打回（changes_requested）：走统一评审接口 POST /reviews */
-export function requestChanges(input: {
-  targetType: string;
-  targetId: string;
-  targetVersion: number;
-  comments: string;
-}): Promise<Review> {
+/** 刷新页面后重新取得目标当前进行中的不可变评审轮次。 */
+export function getCurrentReviewRound(entityType: string, targetId: string): Promise<ReviewRound> {
+  return request('/review-rounds/current', {
+    query: { targetType: reviewTargetType(entityType), targetId },
+  });
+}
+
+export function decideReview(
+  reviewRoundId: string,
+  status: 'commented' | 'approved' | 'changes_requested' | 'rejected',
+  comments?: string,
+): Promise<Review> {
   return request('/reviews', {
     method: 'POST',
-    body: { ...input, status: 'changes_requested' },
+    body: { reviewRoundId, status, ...(comments ? { comments } : {}) },
   });
+}
+
+/** 实体评审动作统一经 open Review Round，不再调用直接 approve 旁路。 */
+export async function reviewEntity(
+  entityType: string,
+  targetId: string,
+  status: 'approved' | 'changes_requested' | 'rejected',
+  comments?: string,
+): Promise<Review> {
+  const round = await getCurrentReviewRound(entityType, targetId);
+  return decideReview(round.id, status, comments);
 }
 
 /** 冻结设计文档（approved → frozen） */
 export function freezeDesignDoc(id: string): Promise<unknown> {
   return request(`/design-docs/${encodeURIComponent(id)}/freeze`, { method: 'POST', body: {} });
+}
+
+export function freezeContract(id: string): Promise<Contract> {
+  return request(`/contracts/${encodeURIComponent(id)}/freeze`, { method: 'POST', body: {} });
 }
 
 /** 认领任务（ready → claimed，签发租约） */
@@ -328,14 +584,42 @@ export function completeTask(id: string): Promise<unknown> {
   return request(`/tasks/${encodeURIComponent(id)}/complete`, { method: 'POST', body: {} });
 }
 
-/** 标记 Issue 已解决（open/fixing → resolved，需 resolution 说明） */
-export function resolveIssue(id: string, resolution: string): Promise<unknown> {
-  return request(`/issues/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: { resolution } });
+function normalizeIssueEvidenceRefs(refs: IssueEvidenceRef[] | undefined): IssueEvidenceRef[] {
+  return (refs ?? []).map((ref) => ({ type: ref.type, id: ref.id.trim() })).filter((ref) => ref.id.length > 0);
 }
 
-/** 验证 Issue（resolved → verified / 重开） */
-export function verifyIssue(id: string, passed: boolean, note?: string): Promise<unknown> {
-  return request(`/issues/${encodeURIComponent(id)}/verify`, { method: 'POST', body: { passed, note } });
+/** 标记 Issue 已解决；必须绑定已验证 ChangeSet 或服务端可核验证据。 */
+export function resolveIssue(id: string, input: ResolveIssueRequest): Promise<Issue> {
+  const resolution = input.resolution.trim();
+  const fixedChangesetId = input.fixedChangesetId?.trim() || undefined;
+  const evidenceRefs = normalizeIssueEvidenceRefs(input.evidenceRefs);
+  if (!resolution) {
+    return Promise.reject(new ApiError('VALIDATION_ERROR', '解决说明不能为空', {}, 0));
+  }
+  if (!fixedChangesetId && evidenceRefs.length === 0) {
+    return Promise.reject(new ApiError('VALIDATION_ERROR', '解决声明必须绑定 ChangeSet 或可信证据', {}, 0));
+  }
+  return request(`/issues/${encodeURIComponent(id)}/resolve`, {
+    method: 'POST',
+    body: {
+      resolution,
+      ...(fixedChangesetId ? { fixedChangesetId } : {}),
+      ...(evidenceRefs.length ? { evidenceRefs } : {}),
+    },
+  });
+}
+
+/** 独立验证 Issue；至少绑定一条服务端可核验证据。 */
+export function verifyIssue(id: string, input: VerifyIssueRequest): Promise<Issue> {
+  const evidenceRefs = normalizeIssueEvidenceRefs(input.evidenceRefs);
+  if (evidenceRefs.length === 0) {
+    return Promise.reject(new ApiError('VALIDATION_ERROR', '验证结论必须绑定可信证据', {}, 0));
+  }
+  const note = input.note?.trim() || undefined;
+  return request(`/issues/${encodeURIComponent(id)}/verify`, {
+    method: 'POST',
+    body: { passed: input.passed, ...(note ? { note } : {}), evidenceRefs },
+  });
 }
 
 /**
@@ -345,9 +629,16 @@ export function verifyIssue(id: string, passed: boolean, note?: string): Promise
  */
 export function closeIssue(
   id: string,
-  opts: { reason?: 'wont_fix' | 'duplicate' | 'invalid'; note?: string } = {},
-): Promise<unknown> {
-  return request(`/issues/${encodeURIComponent(id)}/close`, { method: 'POST', body: opts });
+  opts: CloseIssueRequest = {},
+): Promise<Issue> {
+  const note = opts.note?.trim() || undefined;
+  if (opts.reason && !note) {
+    return Promise.reject(new ApiError('VALIDATION_ERROR', '风险裁决必须填写非空理由', {}, 0));
+  }
+  return request(`/issues/${encodeURIComponent(id)}/close`, {
+    method: 'POST',
+    body: opts.reason ? { reason: opts.reason, note } : note ? { note } : {},
+  });
 }
 
 /** 释放任务（claimed/in_progress → ready，主动放弃） */
@@ -372,12 +663,12 @@ export function reopenEntity(entityType: string, id: string, reason?: string): P
   return request(`/${seg}/${encodeURIComponent(id)}/reopen`, { method: 'POST', body: reason ? { reason } : {} });
 }
 
-/** 人工暂停任务（活跃状态 → blocked，UI 重设计 §9.6） */
+/** 人工暂停任务（活跃状态 → blocked，UI 设计系统 §9.6） */
 export function blockTask(id: string, reason?: string): Promise<unknown> {
   return request(`/tasks/${encodeURIComponent(id)}/block`, { method: 'POST', body: reason ? { reason } : {} });
 }
 
-/* ------------------------- 统一任务池（§9.1：work-queue + claim-next） ------------------------- */
+/* ------------------------- Agent 工作池（§9.1：work-queue + claim-next） ------------------------- */
 
 export function getWorkQueue(projectId: string): Promise<WorkQueueResponse> {
   return request('/agent/work-queue', { query: { projectId } });
@@ -396,6 +687,14 @@ export function claimNextWork(input: {
 /** 释放非 dev 工种的工作占用（dev 走 releaseTask） */
 export function releaseWorkAssignment(assignmentId: string): Promise<unknown> {
   return request(`/agent/work-queue/assignments/${encodeURIComponent(assignmentId)}/release`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
+/** 领域动作完成后确认非 dev 工作占用完成；不会代替领域 workflow 命令。 */
+export function completeWorkAssignment(assignmentId: string): Promise<unknown> {
+  return request(`/agent/work-queue/assignments/${encodeURIComponent(assignmentId)}/complete`, {
     method: 'POST',
     body: {},
   });
@@ -421,6 +720,10 @@ export function listChangeRequests(projectId: string, status?: string): Promise<
   return request('/change-requests', { query: { projectId, status, pageSize: 100 } });
 }
 
+export function getChangeRequest(id: string): Promise<ChangeRequest> {
+  return request(`/change-requests/${encodeURIComponent(id)}`);
+}
+
 export function analyzeChangeRequest(id: string): Promise<ChangeRequest> {
   return request(`/change-requests/${encodeURIComponent(id)}/analyze`, { method: 'POST', body: {} });
 }
@@ -443,8 +746,27 @@ export function closeChangeRequest(id: string): Promise<ChangeRequest> {
 
 /* -------------------------------- 画布 -------------------------------- */
 
-export function getCanvas(projectId: string, requirementId?: string): Promise<CanvasData> {
-  return request('/canvas', { query: { projectId, requirementId } });
+export interface CanvasRequestOptions {
+  nodeLimit?: number;
+  focus?: { entityType: string; entityId: string };
+  signal?: AbortSignal;
+}
+
+export function getCanvas(
+  projectId: string,
+  requirementId?: string,
+  options: CanvasRequestOptions = {},
+): Promise<CanvasData> {
+  return request('/canvas', {
+    query: {
+      projectId,
+      requirementId,
+      nodeLimit: options.nodeLimit,
+      focusEntityType: options.focus?.entityType,
+      focusEntityId: options.focus?.entityId,
+    },
+    signal: options.signal,
+  });
 }
 
 /** 保存节点拖拽位置（画布位置是唯一允许乐观更新的状态） */
@@ -495,4 +817,27 @@ export function eventStreamUrl(token: string, lastEventId?: string): string {
   const qs = new URLSearchParams({ token });
   if (lastEventId) qs.set('lastEventId', lastEventId);
   return `${API_BASE}/events/stream?${qs.toString()}`;
+}
+
+export function getDocumentEditSessions(projectId: string): Promise<DocumentEditSnapshot> {
+  return request(`/projects/${encodeURIComponent(projectId)}/document-edit-sessions`);
+}
+
+export function heartbeatDocumentEditSession(
+  projectId: string,
+  editorSessionId: string,
+  documentType: DocumentType,
+  documentId: string,
+): Promise<DocumentEditSessionResult> {
+  return request(
+    `/projects/${encodeURIComponent(projectId)}/document-edit-sessions/${encodeURIComponent(editorSessionId)}`,
+    { method: 'PUT', body: { documentType, documentId } },
+  );
+}
+
+export function releaseDocumentEditSession(projectId: string, editorSessionId: string): Promise<void> {
+  return request(
+    `/projects/${encodeURIComponent(projectId)}/document-edit-sessions/${encodeURIComponent(editorSessionId)}`,
+    { method: 'DELETE' },
+  );
 }

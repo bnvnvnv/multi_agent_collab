@@ -90,7 +90,17 @@ interface SplitSuggestion {
 用户绑定表
 ```
 
-**识别结果**: 建议拆分为"数据库迁移任务"和"业务逻辑任务"
+**识别结果**: 仅当结构化契约明确描述关系数据库表时，建议拆分为"数据库迁移任务"和"业务逻辑任务"。
+`contractType=data` 只是契约大类，不能单独证明需要数据库迁移。
+
+数据契约按以下优先级判定：
+
+1. 显式 category/kind/subtype：`database` / `relational` / `sql` 等判为数据库；
+   `json_document` / `json_schema` / `document` / `manifest` / `message` 等判为本地数据模型；
+2. Schema 结构：`table` / `tableName` / `tables` / `ddl` / `migration`，或 columns 与主键/索引组合，
+   才是数据库强信号；
+3. JSON Schema（`$schema`、`jsonSchema`、`properties`）以及无数据库强信号的 data 契约，保守建议为
+   数据结构、解析、校验与序列化任务，不生成 table impact area 或迁移依赖。
 
 #### 策略3: 按分层架构拆分
 
@@ -104,6 +114,21 @@ interface SplitSuggestion {
 ```
 
 **识别结果**: 4个任务，有明确的依赖关系
+
+#### 策略4: 按集成边界语义拆分
+
+`contractType=integration` 同样只是大类，不能默认等同于第三方网络集成：
+
+- `category=external/remote/third_party`，或出现 `baseUrl`、远程 endpoint、HTTP/gRPC/Webhook 等传输信号时，
+  生成外部 Client、运行配置和联调任务；
+- `category=cli`，或出现 `entrypoint`、`argv`、`stdin/stdout/stderr`、`exitCodes` 等结构时，生成本地
+  CLI 边界任务，不生成 Client 或 `application.yml` impact area；
+- `category=local/in_process/library` 或明确 `network=false` 时，生成本地 Adapter/模块边界任务；
+- 缺少远程信号的模糊 integration 契约使用中性"集成边界"建议，不臆测外部系统和配置。
+
+分类优先级为"显式 category > schema 结构信号 > 保守回退"。`by_data` 策略和迁移前置依赖必须根据
+最终草案中真实的 `table` impact area 推导，而不是根据原始 contract type 推导；同理，真实 API 契约
+仍生成 API 建议，真实数据库和外部系统契约仍保留原有 migration / Client+config 建议。
 
 ### 2.2 拆分API
 

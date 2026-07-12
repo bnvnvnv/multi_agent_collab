@@ -64,7 +64,7 @@ const RED = new Set([
 ]);
 
 /** 橙色：冲突 / 阻塞 / 上下文过期 */
-const ORANGE = new Set(['blocked', 'context_stale', 'conflict', 'lease_expired']);
+const ORANGE = new Set(['blocked', 'context_stale', 'conflict', 'lease_expired', 'stale_review']);
 
 /** 灰色：草稿 / 归档 / 终止类 */
 const GRAY = new Set([
@@ -130,7 +130,8 @@ const STATUS_LABELS: Record<string, string> = {
   duplicate: '重复', invalid: '无效', failed: '失败', skipped: '已跳过',
   analyzing: '分析中', accepted: '已接受', implementing: '实施中', implemented: '已实施',
   conflict: '冲突', danger: '异常', cross_requirement: '跨需求', active: '活跃',
-  lease_expired: '租约过期', online: '在线', offline: '离线',
+  lease_expired: '租约过期', stale_review: '批准已失效', approval_unknown: '批准有效性未知',
+  online: '在线', offline: '离线',
 };
 
 export function statusLabel(status: string | undefined | null): string {

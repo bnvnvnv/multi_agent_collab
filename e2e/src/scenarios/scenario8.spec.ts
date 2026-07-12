@@ -2,21 +2,26 @@
 import { describe, it, expect } from 'vitest';
 import {
   newProject, call, ok, withDb, createRequirement, approveRequirement,
-  createFeature, createTask, approveTask, timeline,
+  createFeature, prepareMinimalFeatureDesign, createTask, approveTask,
+  timeline,
 } from '../api.js';
 
 describe('场景 8：多 Agent 并发领取与租约回收', () => {
   it('并发 claim 一胜一 409；租约过期后任务回 ready、产生 task.lease_expired，B 可重新领取', async () => {
     const ctx = await newProject('s8');
-    const agentA = { ...ctx.dev, agentName: 'agent-A' };
-    const agentB = { ...ctx.reviewer, agentName: 'agent-B' };
 
     // 1. 创建 ready 任务
     const requirement = await createRequirement(ctx, '并发领取需求');
     const feature = await createFeature(ctx, [requirement.id], '并发领取功能点');
     await approveRequirement(ctx, requirement.id);
-    const task = await createTask(ctx, [feature.id], { requirementIds: [requirement.id] });
+    const design = await prepareMinimalFeatureDesign(ctx, feature.id, '并发领取场景');
+    const task = await createTask(ctx, [feature.id], {
+      requirementIds: [requirement.id],
+      ...design.taskLinks,
+    });
     await approveTask(ctx, task.id);
+    const agentA = ctx.dev;
+    const agentB = ctx.collaborator;
 
     // 2-3. A、B 同时 claim：先到者成功，后到者 409 TASK_ALREADY_CLAIMED（leaseMinutes 取最小值 1）
     const [resA, resB] = await Promise.all([

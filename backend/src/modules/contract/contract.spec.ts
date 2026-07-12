@@ -2,10 +2,12 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/setup.js';
+import { getPool } from '../../database/db.js';
 import {
   registerMember,
   createRequirement,
   approveRequirement,
+  approveFeatureStage,
   createFeature,
   createDesignDoc,
   createContract,
@@ -28,11 +30,12 @@ async function prepareDesign(title: string) {
   const requirement = await createRequirement(app, projectId, `${title}-需求`);
   const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
   await approveRequirement(app, reviewer, requirement.id);
+  await approveFeatureStage(app, reviewer, feature.id, 'feature');
   const design = await createDesignDoc(app, projectId, [feature.id], `${title}-设计`);
   return { requirement, feature, design };
 }
 
-describe('契约：五种类型、随设计通过、freeze', () => {
+describe('契约：独立评审、不可变 Revision 与 Baseline freeze', () => {
   it('五种 contractType 均可创建，非法类型 400', async () => {
     const { design } = await prepareDesign('五类');
     for (const contractType of ['api', 'data', 'page', 'job', 'integration']) {
@@ -60,24 +63,125 @@ describe('契约：五种类型、随设计通过、freeze', () => {
     expect(res.body.message).toContain('draft');
   });
 
-  it('设计 approve 级联契约 approved → freeze 成功并写版本快照', async () => {
+  it('设计批准不级联契约；契约独立评审后 freeze 当前 Revision 为 Baseline', async () => {
     const { design } = await prepareDesign('冻结链路');
     const contract = await createContract(app, projectId, design.id, '支付接口契约');
-    await request(app).post(`/api/v1/design-docs/${design.id}/submit-review`).set(DEV_AUTH);
-    await request(app).post(`/api/v1/design-docs/${design.id}/approve`).set(reviewer.auth);
+    const designSubmitted = await request(app)
+      .post(`/api/v1/design-docs/${design.id}/submit-review`)
+      .set(DEV_AUTH);
+    await request(app)
+      .post('/api/v1/reviews')
+      .set(reviewer.auth)
+      .send({ reviewRoundId: designSubmitted.body.reviewRound.id, status: 'approved' });
 
+    const afterDesignReview = await request(app).get(`/api/v1/contracts/${contract.id}`).set(DEV_AUTH);
+    expect(afterDesignReview.body.status).toBe('draft');
+
+    const submitted = await request(app).post(`/api/v1/contracts/${contract.id}/submit-review`).set(DEV_AUTH);
+    expect(submitted.status).toBe(200);
+    expect(submitted.body.reviewRound).toEqual(expect.objectContaining({
+      targetType: 'contract', targetId: contract.id, revisionNumber: 1, status: 'open',
+    }));
+    const reviewed = await request(app)
+      .post('/api/v1/reviews')
+      .set(reviewer.auth)
+      .send({ reviewRoundId: submitted.body.reviewRound.id, status: 'approved' });
+    expect(reviewed.status).toBe(201);
     const approved = await request(app).get(`/api/v1/contracts/${contract.id}`).set(DEV_AUTH);
     expect(approved.body.status).toBe('approved');
 
     const frozen = await request(app).post(`/api/v1/contracts/${contract.id}/freeze`).set(DEV_AUTH);
     expect(frozen.status).toBe(200);
     expect(frozen.body.status).toBe('frozen');
-    expect(frozen.body.version).toBe(2);
+    expect(frozen.body.version).toBe(1);
+    expect(frozen.body.activeBaselineId).toBe(frozen.body.baseline.id);
+    expect(frozen.body.baseline).toEqual(expect.objectContaining({
+      contractId: contract.id, baselineNumber: 1, status: 'active',
+    }));
+    expect(frozen.body.baseline.contentHash).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    const revision = await getPool().query(
+      `SELECT id, content_hash FROM contract_versions WHERE contract_id = $1 AND version = 1`,
+      [contract.id],
+    );
+    expect(frozen.body.baseline.contractVersionId).toBe(revision.rows[0].id);
+    expect(frozen.body.baseline.contentHash).toBe(revision.rows[0].content_hash);
+
+    const baselineDetail = await request(app)
+      .get(`/api/v1/contract-baselines/${frozen.body.baseline.id}`)
+      .set(DEV_AUTH);
+    expect(baselineDetail.status).toBe(200);
+    expect(baselineDetail.body).toEqual(frozen.body.baseline);
+
+    const missingBaseline = await request(app)
+      .get('/api/v1/contract-baselines/00000000-0000-0000-0000-000000000000')
+      .set(DEV_AUTH);
+    expect(missingBaseline.status).toBe(404);
 
     // 重复 freeze → INVALID_STATE
     const again = await request(app).post(`/api/v1/contracts/${contract.id}/freeze`).set(DEV_AUTH);
     expect(again.status).toBe(409);
     expect(again.body.code).toBe('INVALID_STATE');
+  });
+
+  it('重新冻结新 Revision 时旧 active Baseline 原子 supersede，且 Revision 包含可编辑元数据', async () => {
+    const { design } = await prepareDesign('基线换版');
+    const contract = await createContract(app, projectId, design.id, '基线 v1');
+    const firstSubmitted = await request(app).post(`/api/v1/contracts/${contract.id}/submit-review`).set(DEV_AUTH);
+    await request(app)
+      .post('/api/v1/reviews')
+      .set(reviewer.auth)
+      .send({ reviewRoundId: firstSubmitted.body.reviewRound.id, status: 'approved' });
+    const firstFrozen = await request(app).post(`/api/v1/contracts/${contract.id}/freeze`).set(DEV_AUTH);
+    expect(firstFrozen.status).toBe(200);
+
+    // Isolate refreeze semantics while retaining the prior active baseline.
+    await getPool().query(`UPDATE contracts SET status = 'change_pending' WHERE id = $1`, [contract.id]);
+    const patched = await request(app)
+      .patch(`/api/v1/contracts/${contract.id}`)
+      .set(DEV_AUTH)
+      .send({ expectedVersion: 1, name: '基线 v2', markdown: '# v2' });
+    expect(patched.status).toBe(200);
+    expect(patched.body.version).toBe(2);
+    const revision = (
+      await getPool().query(
+        `SELECT name_snapshot, contract_type_snapshot, design_doc_id_snapshot, content_hash
+           FROM contract_versions WHERE contract_id = $1 AND version = 2`,
+        [contract.id],
+      )
+    ).rows[0];
+    expect(revision).toEqual(expect.objectContaining({
+      name_snapshot: '基线 v2',
+      contract_type_snapshot: 'api',
+      design_doc_id_snapshot: design.id,
+    }));
+    expect(revision.content_hash).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    const secondSubmitted = await request(app).post(`/api/v1/contracts/${contract.id}/submit-review`).set(DEV_AUTH);
+    await request(app)
+      .post('/api/v1/reviews')
+      .set(reviewer.auth)
+      .send({ reviewRoundId: secondSubmitted.body.reviewRound.id, status: 'approved' });
+    const secondFrozen = await request(app).post(`/api/v1/contracts/${contract.id}/freeze`).set(DEV_AUTH);
+    expect(secondFrozen.status).toBe(200);
+    expect(secondFrozen.body.version).toBe(2);
+    expect(secondFrozen.body.baseline.baselineNumber).toBe(2);
+
+    const baselines = await getPool().query(
+      `SELECT id, status FROM contract_baselines WHERE contract_id = $1 ORDER BY baseline_number`,
+      [contract.id],
+    );
+    expect(baselines.rows).toEqual([
+      { id: firstFrozen.body.baseline.id, status: 'superseded' },
+      { id: secondFrozen.body.baseline.id, status: 'active' },
+    ]);
+  });
+
+  it('direct approve 路由已删除', async () => {
+    const { design } = await prepareDesign('旧批准端点');
+    const contract = await createContract(app, projectId, design.id, '旧批准端点契约');
+    const res = await request(app).post(`/api/v1/contracts/${contract.id}/approve`).set(reviewer.auth);
+    expect(res.status).toBe(404);
   });
 
   it('列表支持 contractType / designDocId / status 过滤', async () => {

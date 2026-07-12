@@ -1,14 +1,28 @@
 /**
- * 任务池（UI 重设计 §5.3，产品决策 D3 的界面化）：
- * 五工种（开发/评审/测试/拆分/分诊）统一队列——本页就是 GET /agent/work-queue 的可视化，
+ * Agent 工作池（UI 设计系统 §5.3，产品决策 D3 的界面化）：
+ * 八工种（分析/设计/开发/评审/测试/验收/拆分/分诊）统一队列——本页就是 GET /agent/work-queue 的可视化，
  * 行级 [领取] 与页级 [领取下一件] 都走 POST /agent/work-queue/claim-next（人与 Agent 同一 API）。
  * 领取成功弹"领取凭据卡"：短编号 + 租约倒计时 + 上下文包引用 + 可复制的工种提示词——
  * 人类给自己的 Agent 派活就是复制这张卡。
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { LucideIcon } from 'lucide-react';
-import { CircleCheck, Copy, Eye, FlaskConical, Hammer, Inbox, Scissors, Stethoscope, Zap } from 'lucide-react';
+import {
+  CircleCheck,
+  ClipboardList,
+  Copy,
+  Eye,
+  FileCheck,
+  FlaskConical,
+  Hammer,
+  Inbox,
+  LogOut,
+  PenTool,
+  Scissors,
+  Stethoscope,
+  Zap,
+} from 'lucide-react';
 import * as api from '../api/client';
 import { ApiError } from '../api/client';
 import type { ClaimNextResponse, WorkItem, WorkType } from '../api/types';
@@ -16,19 +30,24 @@ import AgentAvatar from '../components/AgentAvatar/AgentAvatar';
 import DetailDrawer from '../components/DetailDrawer/DetailDrawer';
 import { PrioBadge, RefBadge } from '../components/RefBadge';
 import StatusBadge from '../components/StatusBadge/StatusBadge';
+import { useFocusContainment } from '../hooks/useFocusContainment';
 import { useCanvasStore } from '../state/canvas';
 import { useSessionStore } from '../state/session';
 import { toast, toastApiError } from '../state/ui';
 import { formatDateTime, formatRelative } from '../utils/time';
+import { featureReviewStageLabel, isFeatureReviewStage } from '../utils/stageReview';
 
 const WORK_TYPE_META: Record<WorkType, { label: string; icon: LucideIcon; claimLabel: string }> = {
+  analysis: { label: '需求分析', icon: ClipboardList, claimLabel: '领取分析' },
+  design: { label: '方案设计', icon: PenTool, claimLabel: '领取设计' },
   dev: { label: '开发', icon: Hammer, claimLabel: '领取' },
   review: { label: '评审', icon: Eye, claimLabel: '领取并评审' },
   test: { label: '测试', icon: FlaskConical, claimLabel: '领取' },
+  acceptance: { label: '完整验收', icon: FileCheck, claimLabel: '领取验收' },
   split: { label: '拆分', icon: Scissors, claimLabel: '领取' },
   triage: { label: '分诊', icon: Stethoscope, claimLabel: '领取' },
 };
-const WORK_TYPES: WorkType[] = ['dev', 'review', 'test', 'split', 'triage'];
+const WORK_TYPES: WorkType[] = ['analysis', 'design', 'dev', 'review', 'test', 'acceptance', 'split', 'triage'];
 
 /** 每秒滴答（租约倒计时；页面卸载自动停） */
 function useNow(intervalMs = 1000): number {
@@ -59,16 +78,61 @@ function countdownText(expiresAt: string, now: number): string {
   return `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`;
 }
 
-/** 工作项 → 抽屉目标（review 开变更集抽屉并挂 taskId；test 开其任务抽屉） */
-function drawerTargetOf(item: WorkItem) {
+/** 工作项 → 真实事实抽屉；review 可指向多类版本化对象，不能一律假设为 ChangeSet。 */
+export function drawerTargetOf(item: WorkItem) {
   if (item.workType === 'review') {
-    return { entityType: 'changeset', entityId: item.ref.id, taskId: item.task?.id, label: item.title, status: item.status };
+    const targetStage = item.extra?.targetStage;
+    const reviewStage = isFeatureReviewStage(targetStage) ? targetStage : undefined;
+    return {
+      entityType: item.ref.type,
+      entityId: item.ref.id,
+      taskId: item.task?.id,
+      label: item.title,
+      status: item.status,
+      ...(item.ref.type === 'feature' && reviewStage
+        ? { featureId: item.ref.id, reviewStage }
+        : {}),
+    };
+  }
+  const targetStage = item.extra?.targetStage;
+  if (item.ref.type === 'feature' && isFeatureReviewStage(targetStage)) {
+    return {
+      entityType: 'feature',
+      entityId: item.ref.id,
+      featureId: item.ref.id,
+      reviewStage: targetStage,
+      label: item.title,
+      status: item.status,
+    };
   }
   if (item.workType === 'test') {
     return { entityType: 'task', entityId: item.task?.id ?? item.ref.id, label: item.title, status: item.status };
   }
-  const typeOf: Record<string, string> = { task: 'task', feature: 'feature', issue: 'issue', changeset: 'changeset' };
+  const typeOf: Record<string, string> = {
+    requirement: 'requirement',
+    feature: 'feature',
+    design_doc: 'design_doc',
+    contract: 'contract',
+    task: 'task',
+    issue: 'issue',
+    changeset: 'changeset',
+  };
   return { entityType: typeOf[item.ref.type] ?? item.ref.type, entityId: item.ref.id, label: item.title, status: item.status };
+}
+
+export function assignmentActionsOf(item: WorkItem) {
+  const manageable = item.readiness === 'held' && item.holder?.isMe === true && Boolean(item.assignmentId);
+  return { canComplete: manageable && item.workType !== 'dev', canRelease: manageable && item.workType !== 'dev' };
+}
+
+/** held Review receipt 的 target.status 是底层实体状态，不是阶段批准有效性。 */
+export function workItemDisplayStatus(item: WorkItem): string {
+  if (item.workType !== 'review' || item.readiness !== 'held') return item.status;
+  if (item.extra?.effectiveStatus === 'stale') return 'stale_review';
+  if (item.extra?.effectiveStatus === 'approved') {
+    return item.extra.isCurrent === true ? 'approved' : 'approval_unknown';
+  }
+  return item.extra?.effectiveStatus ?? item.extra?.reviewStatus ?? 'reviewing';
 }
 
 /* ------------------------------ 领取凭据卡 ------------------------------ */
@@ -76,8 +140,17 @@ function drawerTargetOf(item: WorkItem) {
 function ClaimCredentialCard({ claim, onClose }: { claim: ClaimNextResponse; onClose: () => void }) {
   const now = useNow(1000);
   const [prompt, setPrompt] = useState(claim.prompt);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const meta = WORK_TYPE_META[claim.workType];
   const expired = new Date(claim.claim.expiresAt).getTime() <= now;
+
+  useFocusContainment({
+    active: true,
+    containerRef: dialogRef,
+    initialFocusRef: closeRef,
+    onEscape: onClose,
+  });
 
   const copy = async () => {
     try {
@@ -90,7 +163,15 @@ function ClaimCredentialCard({ claim, onClose }: { claim: ClaimNextResponse; onC
 
   return (
     <div className="modal-mask" onClick={onClose}>
-      <div className="modal card claim-card" role="dialog" aria-modal="true" aria-label="领取凭据" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        className="modal card claim-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="领取凭据"
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="claim-card__head">
           <span className="claim-card__ok"><CircleCheck /></span>
           <div className="claim-card__head-main">
@@ -136,7 +217,7 @@ function ClaimCredentialCard({ claim, onClose }: { claim: ClaimNextResponse; onC
           spellCheck={false}
         />
         <div className="modal__actions">
-          <button className="btn" onClick={onClose}>关闭</button>
+          <button ref={closeRef} className="btn" onClick={onClose}>关闭</button>
           <button className="btn btn--primary" onClick={copy}><Copy /> 复制提示词</button>
         </div>
       </div>
@@ -186,6 +267,31 @@ export default function WorkPoolPage() {
     },
   });
 
+  const refreshWorkPool = () => {
+    queryClient.invalidateQueries({ queryKey: ['work-queue'] });
+    queryClient.invalidateQueries({ queryKey: ['project-stats'] });
+    queryClient.invalidateQueries({ queryKey: ['canvas'] });
+    queryClient.invalidateQueries({ queryKey: ['tasks'] });
+  };
+
+  const completeAssignment = useMutation({
+    mutationFn: api.completeWorkAssignment,
+    onSuccess: () => {
+      toast('工作完成事实已确认', 'success');
+      refreshWorkPool();
+    },
+    onError: (error) => toastApiError(error, '尚不能确认完成'),
+  });
+
+  const releaseAssignment = useMutation({
+    mutationFn: api.releaseWorkAssignment,
+    onSuccess: () => {
+      toast('工作占用已释放', 'success');
+      refreshWorkPool();
+    },
+    onError: (error) => toastApiError(error, '释放失败'),
+  });
+
   const items = useMemo(() => {
     const all = queue.data?.items ?? [];
     return all.filter(
@@ -208,7 +314,7 @@ export default function WorkPoolPage() {
     <div className="workpool-page">
       <div className="page page--wide workpool">
         <div className="page__head">
-          <h2 style={{ margin: 0 }}>任务池</h2>
+          <h2 style={{ margin: 0 }}>Agent 工作池</h2>
           <button
             className="btn btn--primary"
             disabled={claim.isPending}
@@ -248,28 +354,28 @@ export default function WorkPoolPage() {
         </div>
 
         <section className="card workpool__card">
-          {queue.isLoading && <div className="page-hint">任务池加载中…</div>}
+          {queue.isLoading && <div className="page-hint">Agent 工作池加载中…</div>}
           {queue.isError && (
             <div className="page-hint">
-              任务池加载失败 <button className="btn btn--sm" onClick={() => queue.refetch()}>重试</button>
+              Agent 工作池加载失败 <button className="btn btn--sm" onClick={() => queue.refetch()}>重试</button>
             </div>
           )}
           {queue.data && items.length === 0 && (
             <div className="attn-empty">
-              <AgentAvatar state="idle" size={52} name="任务池" />
-              <span>{onlyClaimable || typeFilter !== 'all' ? '当前筛选下没有工作项' : '任务池是空的——去需求页创建需求，或等 Agent 拆分出任务'}</span>
+              <AgentAvatar state="idle" size={52} name="Agent 工作池" />
+              <span>{onlyClaimable || typeFilter !== 'all' ? '当前筛选下没有工作项' : 'Agent 工作池为空，请先创建需求和功能点，或等待流程生成可领取工作'}</span>
             </div>
           )}
           {items.length > 0 && (
             <table className="wq-table">
               <thead>
                 <tr>
-                  <th>类型</th>
+                  <th>Agent 工作类型</th>
                   <th>编号</th>
                   <th>标题</th>
                   <th>优先级</th>
                   <th>上下文</th>
-                  <th>状态</th>
+                  <th>事实状态</th>
                   <th className="wq-table__actions">动作</th>
                 </tr>
               </thead>
@@ -278,8 +384,13 @@ export default function WorkPoolPage() {
                   const meta = WORK_TYPE_META[item.workType];
                   const Icon = meta.icon;
                   const blockReasons = (item.blockedBy ?? [])
-                    .map((b) => `${b.reason ?? ''}${b.title ? `：${b.title}` : ''}`)
+                    .map((b) => {
+                      const reason = b.message ?? b.reason ?? b.code ?? '存在未完成前置工作';
+                      return `${String(reason)}${b.title ? `：${b.title}` : ''}`;
+                    })
                     .join('\n');
+                  const assignmentActions = assignmentActionsOf(item);
+                  const reviewStageLabel = featureReviewStageLabel(item.extra?.targetStage);
                   return (
                     <tr key={`${item.workType}:${item.ref.id}`} className={item.readiness === 'held' ? 'is-held' : ''}>
                       <td className="wq-table__type"><Icon /> {meta.label}</td>
@@ -288,14 +399,29 @@ export default function WorkPoolPage() {
                         <button className="wq-title-btn" title={item.title} onClick={() => openDrawer(drawerTargetOf(item))}>
                           {item.title}
                         </button>
-                        {item.workType === 'review' && item.task && (
+                        {item.workType === 'review' && (
                           <span className="wq-table__sub">
-                            TASK-{item.task.seq} · {item.extra?.commitsCount ?? 0} commits
+                            {reviewStageLabel
+                              ? `功能点阶段 · ${reviewStageLabel} · Revision v${item.extra?.revisionNumber ?? '?'}`
+                              : item.task
+                                ? `TASK-${item.task.seq} · ${item.extra?.commitsCount ?? 0} commits`
+                                : item.extra?.revisionNumber != null
+                                  ? `版本化评审 · Revision v${item.extra.revisionNumber}`
+                                  : '评审占用 · 等待完成确认'}
                           </span>
                         )}
                         {item.workType === 'test' && (
                           <span className="wq-table__sub">
-                            required 用例待执行 {item.extra?.pendingCases?.length ?? 0} 条
+                            {item.extra?.assignmentKind === 'verification_stage_close'
+                              ? '功能点测试阶段收口 · 聚合全部开发工作项'
+                              : `Task 测试执行 · required 用例待执行 ${item.extra?.pendingCases?.length ?? 0} 条`}
+                          </span>
+                        )}
+                        {item.workType === 'acceptance' && (
+                          <span className="wq-table__sub">
+                            {item.extra?.assignmentKind === 'acceptance_stage_close'
+                              ? '功能点完整验收阶段收口'
+                              : 'Task 最终完成 · 已通过功能点完整验收'}
                           </span>
                         )}
                       </td>
@@ -310,7 +436,9 @@ export default function WorkPoolPage() {
                         {item.readiness === 'held' && <span className="wq-readiness">—</span>}
                       </td>
                       <td>
-                        <StatusBadge status={item.status} size="small" />
+                        <span title={item.extra?.invalidReason?.message}>
+                          <StatusBadge status={workItemDisplayStatus(item)} size="small" />
+                        </span>
                         {item.readiness === 'held' && item.holder && (
                           <span className="wq-holder" title={`占用至 ${formatDateTime(item.holdExpiresAt ?? undefined)}`}>
                             <AgentAvatar state="busy" size={18} name={item.holder.displayName} />
@@ -325,13 +453,34 @@ export default function WorkPoolPage() {
                           </button>
                         )}
                         {item.readiness === 'ready' && !item.claimableByMe && item.notClaimableReason === 'self' && (
-                          <span className="wq-muted" title="不能评审/测试自己提交的内容（按项目隔离粒度判定）">本人提交</span>
+                          <span className="wq-muted" title="不能评审、测试或验收自己提交的内容（按项目隔离粒度判定）">本人提交</span>
+                        )}
+                        {item.readiness === 'ready' && !item.claimableByMe && item.notClaimableReason === 'forbidden' && (
+                          <span className="wq-muted" title="当前 API Key scope 或项目 AgentRole 不允许领取该工种">无领取权限</span>
                         )}
                         {item.readiness === 'blocked' && (
                           <button className="btn btn--sm" onClick={() => openDrawer(drawerTargetOf(item))}>看阻塞原因</button>
                         )}
-                        {item.readiness === 'held' && (
+                        {item.readiness === 'held' && !assignmentActions.canComplete && (
                           <span className="wq-muted" title={`等待 ${formatRelative(item.since)}开始`}>进行中</span>
+                        )}
+                        {assignmentActions.canComplete && item.assignmentId && (
+                          <>
+                            <button
+                              className="btn btn--sm btn--primary"
+                              disabled={completeAssignment.isPending || releaseAssignment.isPending}
+                              onClick={() => completeAssignment.mutate(item.assignmentId!)}
+                            >
+                              <CircleCheck /> 确认完成
+                            </button>
+                            <button
+                              className="btn btn--sm"
+                              disabled={completeAssignment.isPending || releaseAssignment.isPending}
+                              onClick={() => releaseAssignment.mutate(item.assignmentId!)}
+                            >
+                              <LogOut /> 释放
+                            </button>
+                          </>
                         )}
                       </td>
                     </tr>
@@ -346,13 +495,15 @@ export default function WorkPoolPage() {
       {/* 右侧详情抽屉（与图谱页同一套） */}
       {selected && (
         <DetailDrawer
-          key={`${selected.entityType}:${selected.entityId}`}
+          key={`${selected.entityType}:${selected.entityId}:${selected.reviewStage ?? ''}`}
           entityType={selected.entityType}
           entityId={selected.entityId}
           initialMode={drawerMode}
           fallbackLabel={selected.label}
           fallbackStatus={selected.status}
           taskId={selected.taskId}
+          featureId={selected.featureId}
+          reviewStage={selected.reviewStage}
           onClose={closeDrawer}
         />
       )}

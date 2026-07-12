@@ -1,5 +1,5 @@
 /**
- * 主题状态（UI 重设计 §8）：跟随系统 + 顶栏手动切换，存 localStorage。
+ * 主题状态（UI 设计系统 §8）：跟随系统 + 顶栏手动切换，存 localStorage。
  * 解析后的 light/dark 恒定写在 <html data-theme>，CSS 只需 [data-theme="dark"] 覆盖。
  */
 import { create } from 'zustand';

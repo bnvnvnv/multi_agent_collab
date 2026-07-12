@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, assertNotSameActor } from '../../common/auth.js';
+import { requireScope, assertProjectRole, assertProjectCapability, assertNotSameActor } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
@@ -10,6 +10,8 @@ import { assertTransition, allowedCommands } from '../../common/state-machine.js
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { insertIssue } from '../issue/issue.controller.js';
 import { recomputeDeliveryStatus } from '../changeset/delivery-status.js';
+import { enqueueAcceptanceJob } from '../runner/runner-jobs.js';
+import { assertFeaturesStageEntryAllowed } from '../review/feature-stage-review.js';
 
 export const testingRouter = Router();
 
@@ -22,6 +24,25 @@ async function loadTask(db: pg.Pool | pg.PoolClient, id: string, forUpdate = fal
   ).rows[0];
   if (!row) throw Errors.notFound('任务', id);
   return row;
+}
+
+async function taskFeatureIds(db: pg.Pool | pg.PoolClient, taskId: string): Promise<string[]> {
+  return (
+    await db.query(
+      `SELECT feature_id FROM feature_tasks
+        WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
+      [taskId],
+    )
+  ).rows.map((row) => row.feature_id as string);
+}
+
+function assertTaskAcceptsTestEvidence(task: Record<string, unknown>): void {
+  if (task.status === 'done') {
+    throw Errors.invalidState('已完成任务不能追加测试证据；如需变更必须先 reopen', {
+      taskId: task.id,
+      status: task.status,
+    });
+  }
 }
 
 function toTestCase(r: Record<string, unknown>) {
@@ -45,6 +66,8 @@ function toTestRun(r: Record<string, unknown>) {
     logs: r.logs ?? null, executedAt: r.executed_at,
     executedCommitSha: r.executed_commit_sha ?? null,
     machineEvidence: r.machine_evidence ?? null,
+    attestationId: r.attestation_id ?? null,
+    trustStatus: r.trust_status ?? 'legacy_untrusted',
   };
 }
 
@@ -96,8 +119,47 @@ testingRouter.post(
       req.body,
     );
     const { result } = await withIdempotency(req, 'test-case:create', async (client) => {
-        const task = await loadTask(client, pathParam(req, 'taskId'));
+        const task = await loadTask(client, pathParam(req, 'taskId'), true);
         await assertProjectRole(client, req.auth, task.project_id, 'write');
+        await assertProjectCapability(client, req.auth, task.project_id, 'test_case:create');
+        assertTaskAcceptsTestEvidence(task);
+        const featureIds = await taskFeatureIds(client, task.id as string);
+        await assertFeaturesStageEntryAllowed(client, featureIds, 'verification');
+        if (body.featureId && !featureIds.includes(body.featureId)) {
+          throw Errors.validation('测试用例 featureId 必须是当前任务真实关联的同项目功能点', {
+            taskId: task.id,
+            featureId: body.featureId,
+          });
+        }
+        if (body.requirementId) {
+          const linked = (
+            await client.query(
+              `SELECT 1 FROM requirements requirement
+                WHERE requirement.id = $1 AND requirement.project_id = $2 AND requirement.deleted_at IS NULL
+                  AND (
+                    EXISTS (
+                      SELECT 1 FROM task_requirements direct_link
+                       WHERE direct_link.task_id = $3 AND direct_link.requirement_id = requirement.id
+                         AND direct_link.deleted_at IS NULL
+                    ) OR EXISTS (
+                      SELECT 1 FROM feature_tasks feature_task
+                      JOIN requirement_features requirement_feature
+                        ON requirement_feature.feature_id = feature_task.feature_id
+                       AND requirement_feature.requirement_id = requirement.id
+                       AND requirement_feature.deleted_at IS NULL
+                       WHERE feature_task.task_id = $3 AND feature_task.deleted_at IS NULL
+                    )
+                  )`,
+              [body.requirementId, task.project_id, task.id],
+            )
+          ).rows[0];
+          if (!linked) {
+            throw Errors.validation('测试用例 requirementId 必须与当前任务存在真实同项目关联', {
+              taskId: task.id,
+              requirementId: body.requirementId,
+            });
+          }
+        }
         if (body.executionSpec) {
           // A5：executionSpec 只能引用任务锁定契约——path 取冻结契约、baseUrl 取测试环境，作者无法指定目标地址
           const linked = new Set(
@@ -138,6 +200,22 @@ testingRouter.post(
           summary: `任务「${task.title}」创建测试用例「${body.title}」`,
           payload: { taskId: task.id, isRequired: body.isRequired, priority: body.priority },
         });
+        if (row.execution_spec && row.is_required) {
+          const activeChangeset = (
+            await client.query(
+              `SELECT cs.id
+                 FROM changesets cs
+                 JOIN git_verifications gv ON gv.id = cs.git_verification_id AND gv.status = 'verified'
+                WHERE cs.task_id = $1 AND cs.status <> 'superseded'
+                ORDER BY cs.submitted_at DESC LIMIT 1`,
+              [task.id],
+            )
+          ).rows[0];
+          if (activeChangeset) await enqueueAcceptanceJob(client, req.auth, row.id, activeChangeset.id);
+        }
+        if (row.is_required) {
+          await recomputeDeliveryStatus(client, req.auth, task.id as string);
+        }
         return toTestCase(row);
       },
     );
@@ -178,7 +256,7 @@ testingRouter.post(
         logs: z.string().optional(),
         // failed/blocked 自动建 Issue 的严重级别
         severity: priorityEnum.default('high'),
-        // 机器执行证据（10_MACHINE_ACCEPTANCE A2/A3）：两者齐备才计为"机器执行"
+        // Legacy display-only fields. Only a verified Runner Attestation can satisfy a machine gate.
         executedCommitSha: z.string().min(7).optional(),
         machineEvidence: z.record(z.unknown()).optional(),
       }),
@@ -187,6 +265,9 @@ testingRouter.post(
     const { result } = await withIdempotency(req, 'test-run:create', async (client) => {
         const task = await loadTask(client, pathParam(req, 'taskId'), true);
         await assertProjectRole(client, req.auth, task.project_id, 'write');
+        await assertProjectCapability(client, req.auth, task.project_id, 'test_run:create');
+        assertTaskAcceptsTestEvidence(task);
+        await assertFeaturesStageEntryAllowed(client, await taskFeatureIds(client, task.id as string), 'verification');
         const testCase = (
           await client.query(`SELECT * FROM test_cases WHERE id = $1 AND task_id = $2`, [body.testCaseId, task.id])
         ).rows[0];
@@ -195,6 +276,12 @@ testingRouter.post(
           await client.query(`SELECT * FROM changesets WHERE id = $1 AND task_id = $2`, [body.changesetId, task.id])
         ).rows[0];
         if (!cs) throw Errors.notFound('ChangeSet', body.changesetId);
+        if (cs.status === 'superseded') {
+          throw Errors.conflict('CHANGESET_SUPERSEDED', '不能为已被替代的 ChangeSet 创建人工 TestRun', {
+            changesetId: cs.id,
+            taskId: task.id,
+          });
+        }
         // 护栏：不得测试自己提交的 ChangeSet（粒度按项目 review_isolation，D1）
         await assertNotSameActor(client, task.project_id, {
           accountId: cs.submitted_by_account_id, apiKeyId: cs.submitted_by_api_key_id, agentId: cs.submitted_by_agent_id,
@@ -333,10 +420,26 @@ testingRouter.post(
     );
     const { result } = await withIdempotency(req, 'test-evidence:create', async (client) => {
         const run = (
-          await client.query(`SELECT * FROM test_runs WHERE id = $1`, [pathParam(req, 'testRunId')])
+          await client.query(
+            `SELECT test_run.*, task.status AS task_status
+               FROM test_runs test_run
+               JOIN tasks task ON task.id = test_run.task_id AND task.deleted_at IS NULL
+              WHERE test_run.id = $1
+              FOR UPDATE OF test_run, task`,
+            [pathParam(req, 'testRunId')],
+          )
         ).rows[0];
         if (!run) throw Errors.notFound('测试执行', pathParam(req, 'testRunId'));
         await assertProjectRole(client, req.auth, run.project_id, 'write');
+        await assertProjectCapability(client, req.auth, run.project_id, 'test_run:update');
+        assertTaskAcceptsTestEvidence({ id: run.task_id, status: run.task_status });
+        if (run.task_id) {
+          await assertFeaturesStageEntryAllowed(
+            client,
+            await taskFeatureIds(client, run.task_id as string),
+            'verification',
+          );
+        }
         const row = (
           await client.query(
             `INSERT INTO test_evidences (test_run_id, evidence_type, uri, content_text, metadata)

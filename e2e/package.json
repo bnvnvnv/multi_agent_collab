@@ -4,9 +4,14 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:browser": "playwright test --config playwright.config.ts",
+    "test:browser:headed": "playwright test --config playwright.config.ts --headed",
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.12.1",
+    "@playwright/test": "^1.61.1",
     "@types/node": "^22.15.0",
     "@types/pg": "^8.11.0",
     "pg": "^8.16.0",

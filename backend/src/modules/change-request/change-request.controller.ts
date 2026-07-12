@@ -9,6 +9,7 @@ import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition, allowedCommands, type StateObjectType } from '../../common/state-machine.js';
 import { markTasksContextStale } from '../../common/context-stale.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
+import { openReviewRound } from '../review/review-rounds.js';
 
 export const changeRequestRouter = Router();
 
@@ -360,6 +361,12 @@ changeRequestRouter.post(
         ).rows[0];
         if (!obj || obj.status !== 'change_pending') continue;
         const next = assertTransition(link.target_type as StateObjectType, obj.status, 'submit_review');
+        const reviewRound = await openReviewRound(client, req.auth, {
+          projectId: row.project_id as string,
+          targetType: link.target_type as 'contract' | 'design_doc',
+          targetId: obj.id as string,
+          revisionNumber: obj.version as number,
+        });
         await client.query(`UPDATE ${table} SET status = $2, updated_at = now() WHERE id = $1`, [obj.id, next]);
         await writeTimeline(client, req.auth, {
           projectId: row.project_id,
@@ -367,7 +374,13 @@ changeRequestRouter.post(
           targetType: link.target_type,
           targetId: obj.id,
           summary: `变更实施完成：${link.target_type}「${obj.name ?? obj.title}」重新提交评审`,
-          payload: { fromStatus: obj.status, toStatus: next, changeRequestId: row.id },
+          payload: {
+            fromStatus: obj.status,
+            toStatus: next,
+            changeRequestId: row.id,
+            reviewRoundId: reviewRound.id,
+            revisionId: reviewRound.revision_id,
+          },
         });
       }
       return toChangeRequest(updated);

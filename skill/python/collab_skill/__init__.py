@@ -11,7 +11,7 @@
 协议真源：docs/spec/05_agent_skill/SKILL.md。
 """
 
-from .client import CollabClient
+from .client import CollabClient, WORK_ASSIGNMENT_KINDS
 from .config import DEFAULT_CONFIG, load_config
 from .errors import (
     CollabError,
@@ -33,11 +33,26 @@ from .errors import (
     mask_secrets,
 )
 from .polling import PollingTimeout, wait_for_action, watch_reviews
+from .runner import (
+    RunnerAttestationPayload,
+    RunnerCheckResult,
+    RunnerCompletionRequest,
+    RunnerEnvironmentAttestation,
+    RunnerExecutionResults,
+    RunnerPayloadError,
+    RunnerSigner,
+    RunnerSigningError,
+    build_runner_attestation_payload,
+    build_runner_completion_request,
+    canonicalize_runner_payload,
+    sign_runner_payload,
+)
 
 __version__ = "0.3.0"
 
 __all__ = [
     "CollabClient",
+    "WORK_ASSIGNMENT_KINDS",
     "load_config",
     "DEFAULT_CONFIG",
     "CollabError",
@@ -60,4 +75,16 @@ __all__ = [
     "PollingTimeout",
     "wait_for_action",
     "watch_reviews",
+    "RunnerAttestationPayload",
+    "RunnerCheckResult",
+    "RunnerCompletionRequest",
+    "RunnerEnvironmentAttestation",
+    "RunnerExecutionResults",
+    "RunnerPayloadError",
+    "RunnerSigner",
+    "RunnerSigningError",
+    "build_runner_attestation_payload",
+    "build_runner_completion_request",
+    "canonicalize_runner_payload",
+    "sign_runner_payload",
 ]

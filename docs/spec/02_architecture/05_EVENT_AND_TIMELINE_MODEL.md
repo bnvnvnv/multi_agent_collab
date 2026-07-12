@@ -169,12 +169,71 @@ conflict.resolved
 ```text
 agent.online
 agent.offline
+work.claimed
+work.heartbeat
+work.completed
+work.released
 ```
+
+`work.*` 记录非开发 Agent 工作占用的生命周期；开发任务租约继续使用 `task.*`。`work.heartbeat`
+只表示仍活跃 assignment 的租约已续期，不代表领域工作完成，也不能复活已过期占用。
+
+### Trusted Runner
+
+```text
+runner.registered
+runner.revoked
+runner_job.created
+runner_job.claimed
+runner_job.cancelled
+runner_job.environment_credentials_issued
+runner_attestation.verified
+runner_attestation.trust_revoked
+```
+
+`runner_job.cancelled` 由项目关闭 CI 或 Runner 撤销触发。旧 Job 保持终态；后续重新开启 CI
+必须以新的项目 `ciPolicyRevision` 创建新 Job，禁止复活旧 claim 或 nonce。
 
 ### Canvas
 
 ```text
 canvas.node.moved
+```
+
+### Realtime Collaboration（仅 Outbox/SSE）
+
+```text
+document.editors.changed
+```
+
+`document.editors.changed` 是短生命周期协作状态，不写入 Timeline。每次 acquire、heartbeat、
+release 或 TTL 过期清理后，在同一数据库事务中写入 `event_outbox`。payload 必须是项目级全量快照，
+使断线重连或乱序防护后的客户端可以直接覆盖本地状态：
+
+```json
+{
+  "eventType": "document.editors.changed",
+  "projectId": "project-uuid",
+  "ttlSeconds": 90,
+  "editors": [
+    {
+      "editorSessionId": "session-uuid",
+      "documentType": "design_doc",
+      "documentId": "document-uuid",
+      "editor": {
+        "accountId": "account-uuid",
+        "accountName": "Alice",
+        "apiKeyId": "api-key-uuid",
+        "agentId": null,
+        "agentName": null,
+        "agentRole": null
+      },
+      "acquiredAt": "2026-07-11T10:00:00Z",
+      "heartbeatAt": "2026-07-11T10:00:30Z",
+      "expiresAt": "2026-07-11T10:02:00Z"
+    }
+  ]
+}
 ```
 
 ## 4. Outbox Pattern
@@ -185,6 +244,9 @@ canvas.node.moved
 2. 在同一事务中写入 timeline_event；
 3. 在同一事务中写入 event_outbox；
 4. 异步 worker 发布到 SSE/WebSocket。
+
+在线状态、文档编辑软锁等短生命周期协作投影只执行第 1、3、4 步，不创建 TimelineEvent；
+其历史不属于项目交付审计事实。
 
 这样可以保证状态变化和事件不丢失。
 

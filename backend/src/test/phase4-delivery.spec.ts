@@ -1,26 +1,24 @@
+import crypto from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from './setup.js';
 import {
   registerMember,
-  createRequirement,
-  approveRequirement,
-  createFeature,
-  createDesignDoc,
-  approveDesignDoc,
-  createContract,
-  createTask,
-  approveTask,
+  approveFeatureStage,
+  prepareInProgressTask,
   submitChangeset,
   createTestCase,
+  submitReviewDecision,
   type Actor,
 } from './helpers.js';
+import { canonicalJson } from '../modules/runner/runner-jobs.js';
+import { getPool } from '../database/db.js';
 
 /**
  * Phase 4 贯穿链路（07 §6~§11）：
  * 领任务 → 提交 ChangeSet → 他人建测试用例 → test run failed → Issue 自动生成 → 任务 test_failed
- * → resolve/verify Issue → 重提 ChangeSet（旧的 superseded）→ test run passed → review approved
+ * → 重提 ChangeSet（旧的 superseded）→ resolve Issue → 独立 test run + verify + close → review approved
  * → complete 裁决通过 → 任务 done，feature/requirement 全链路推导到 done。
  */
 
@@ -43,31 +41,80 @@ async function getStatus(kind: 'requirements' | 'features' | 'tasks', id: string
   return res.body.status;
 }
 
+async function resolveTaskConflicts(taskId: string) {
+  const conflicts = await getPool().query(
+    `SELECT id FROM conflicts WHERE status = 'open' AND task_ids @> ARRAY[$1::uuid] ORDER BY id`,
+    [taskId],
+  );
+  for (const conflict of conflicts.rows) {
+    const resolved = await request(app)
+      .post(`/api/v1/conflicts/${conflict.id}/resolve`)
+      .set(reviewer.auth)
+      .send({ note: '完整验收前已完成影响范围协调' });
+    expect(resolved.status).toBe(200);
+  }
+}
+
+async function completeTrustedCi(): Promise<string> {
+  const pair = crypto.generateKeyPairSync('ed25519');
+  const keyId = `delivery-key-${crypto.randomUUID()}`;
+  const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const registered = await request(app)
+    .post(`/api/v1/projects/${projectId}/trusted-runners`)
+    .set(DEV_AUTH)
+    .send({
+      name: `delivery-runner-${crypto.randomUUID()}`,
+      capabilities: ['ci'],
+      signingKey: {
+        keyId,
+        publicKeyPem: pair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+        expiresAt,
+      },
+      apiKey: { name: `delivery-runner-key-${crypto.randomUUID()}`, expiresAt },
+    });
+  expect(registered.status).toBe(201);
+  const runnerAuth = { Authorization: `Bearer ${registered.body.apiKey.rawKey}` };
+  const claimed = await request(app)
+    .post('/api/v1/runner-jobs/claim')
+    .set(runnerAuth)
+    .send({ leaseSeconds: 300 });
+  expect(claimed.status).toBe(200);
+  const payload = {
+    version: 1,
+    jobId: claimed.body.id,
+    nonce: claimed.body.nonce,
+    specDigest: claimed.body.specDigest,
+    commitSha: claimed.body.commitSha,
+    environment: null,
+    results: { exitCode: 0, checks: [{ name: 'delivery-e2e', status: 'passed' }] },
+    artifactHashes: {
+      report: `sha256:${crypto.createHash('sha256').update(claimed.body.id).digest('hex')}`,
+    },
+  };
+  const completed = await request(app)
+    .post(`/api/v1/runner-jobs/${claimed.body.id}/complete`)
+    .set(runnerAuth)
+    .send({
+      keyId,
+      payload,
+      signature: crypto.sign(null, Buffer.from(canonicalJson(payload)), pair.privateKey).toString('base64'),
+    });
+  expect(completed.status).toBe(201);
+  return completed.body.attestation.id as string;
+}
+
 describe('Phase 4 贯穿：失败恢复到 complete', () => {
   it('完整交付链路 happy path（含失败恢复）', async () => {
-    // 1. 需求→功能点→设计→契约 freeze→任务 ready→claim→start
-    const requirement = await createRequirement(app, projectId, 'e2e-需求');
-    const feature = await createFeature(app, projectId, [requirement.id], 'e2e-功能点');
-    await approveRequirement(app, reviewer, requirement.id);
-    const design = await createDesignDoc(app, projectId, [feature.id], 'e2e-设计');
-    const contract = await createContract(app, projectId, design.id, 'e2e-契约');
-    await approveDesignDoc(app, reviewer, design.id);
-    await request(app).post(`/api/v1/contracts/${contract.id}/freeze`).set(DEV_AUTH);
-    const task = await createTask(app, projectId, [feature.id], {
-      title: 'e2e-任务',
-      requirementIds: [requirement.id],
-      designDocIds: [design.id],
-      contractLinks: [{ contractId: contract.id }],
-    });
-    await approveTask(app, reviewer, task.id);
-    const claimed = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH).send({});
-    expect(claimed.status).toBe(200);
-    const contextSnapshotId = claimed.body.contextSnapshotId as string;
-    await request(app).post(`/api/v1/tasks/${task.id}/start`).set(DEV_AUTH);
+    // 1. 完整设计事实链→任务 ready→claim→start
+    const prepared = await prepareInProgressTask(app, projectId, reviewer, 'e2e');
+    const { requirement, feature, task, contextSnapshotId } = prepared;
 
     // 2. 提交 ChangeSet → 推导 code_reviewing
     const cs1 = await submitChangeset(app, task.id, contextSnapshotId);
     expect(cs1.taskStatus).toBe('code_reviewing');
+
+    await submitReviewDecision(app, reviewer, cs1.reviewRound.id, 'approved', '首轮实现可进入测试');
+    await approveFeatureStage(app, reviewer, feature.id, 'development');
 
     // 3. 他人创建 required 测试用例并执行 failed → Issue 自动生成，任务 test_failed
     const tc = await createTestCase(app, tester, task.id, { title: 'e2e-必测用例' });
@@ -88,48 +135,89 @@ describe('Phase 4 贯穿：失败恢复到 complete', () => {
     expect(rejected.status).toBe(409);
     expect(rejected.body.code).toBe('INVALID_STATE');
     expect(rejected.body.details.missingConditions).toEqual(
-      expect.arrayContaining(['code_review_approved', 'required_tests_passed', 'critical_high_issues_closed']),
+      expect.arrayContaining(['required_tests_passed', 'critical_high_issues_closed']),
     );
 
-    // 5. Issue 修复闭环：开发者 resolve，测试者 verify → 自动 closed
-    const resolved = await request(app)
-      .post(`/api/v1/issues/${issueId}/resolve`)
+    // 5. 修复 ChangeSet 开启可信 CI；test_failed 状态下持租约者可直接重提，旧的置 superseded
+    const settings = await request(app)
+      .patch(`/api/v1/projects/${projectId}/settings`)
       .set(DEV_AUTH)
-      .send({ resolution: '修复回调空指针，重提 ChangeSet' });
-    expect(resolved.status).toBe(200);
-    const verified = await request(app)
-      .post(`/api/v1/issues/${issueId}/verify`)
-      .set(tester.auth)
-      .send({ passed: true, note: '本地复测通过' });
-    expect(verified.body.status).toBe('closed');
-
-    // 6. test_failed 状态下持租约者直接重提 ChangeSet（07 §9.1），旧的置 superseded
+      .send({ ciRequired: true });
+    expect(settings.status).toBe(200);
     const cs2 = await submitChangeset(app, task.id, contextSnapshotId);
-    expect(cs2.taskStatus).toBe('code_reviewing');
+    expect(cs2.taskStatus).toBe('ci_running');
     const csList = await request(app).get(`/api/v1/tasks/${task.id}/changesets`).set(DEV_AUTH);
     expect(csList.body.total).toBe(2);
     const first = csList.body.items.find((c: { id: string }) => c.id === cs1.id);
     expect(first.status).toBe('superseded');
 
-    // 7. 新 ChangeSet 上测试通过（评审未过 → 仍 code_reviewing）
+    // 6. Issue 修复闭环：声明绑定 verified ChangeSet，独立测试证据必须晚于修复声明
+    const resolved = await request(app)
+      .post(`/api/v1/issues/${issueId}/resolve`)
+      .set(DEV_AUTH)
+      .send({ resolution: '修复回调空指针，重提 ChangeSet', fixedChangesetId: cs2.id });
+    expect(resolved.status).toBe(200);
+
+    await submitReviewDecision(app, reviewer, cs2.reviewRound.id, 'approved', '修复实现评审通过');
+    await approveFeatureStage(app, reviewer, feature.id, 'development');
+
     const passedRun = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
       .set(tester.auth)
       .send({ testCaseId: tc.id, changesetId: cs2.id, status: 'passed', actualResult: '支付成功' });
     expect(passedRun.status).toBe(201);
-    expect(passedRun.body.taskStatus).toBe('code_reviewing');
+    expect(passedRun.body.taskStatus).toBe('ci_running');
 
-    // 8. 评审 approved → 全部必测通过 + 评审通过 → passed；上游 verifying
-    const review = await request(app)
-      .post('/api/v1/reviews')
-      .set(reviewer.auth)
-      .send({ targetType: 'changeset', targetId: cs2.id, targetVersion: 1, status: 'approved', comments: 'LGTM' });
-    expect(review.status).toBe(201);
+    const manualVerification = await request(app)
+      .post(`/api/v1/issues/${issueId}/verify`)
+      .set(tester.auth)
+      .send({
+        passed: true,
+        note: '独立复测通过',
+        evidenceRefs: [{ type: 'test_run', id: passedRun.body.id }],
+      });
+    expect(manualVerification.status).toBe(409);
+    expect(manualVerification.body).toMatchObject({
+      code: 'TRUSTED_EXECUTION_EVIDENCE_REQUIRED',
+      details: {
+        issueId,
+        effectiveSeverity: 'high',
+        requiredEvidence: {
+          trustStatus: 'verified',
+          attestationStatus: 'verified',
+          trustRevoked: false,
+          changesetId: cs2.id,
+        },
+      },
+    });
+
+    const attestationId = await completeTrustedCi();
+    const verified = await request(app)
+      .post(`/api/v1/issues/${issueId}/verify`)
+      .set(tester.auth)
+      .send({
+        passed: true,
+        note: '可信 Runner 复测通过',
+        evidenceRefs: [{ type: 'runner_attestation', id: attestationId }],
+      });
+    expect(verified.status).toBe(200);
+    expect(verified.body.status).toBe('verified');
+    const closed = await request(app)
+      .post(`/api/v1/issues/${issueId}/close`)
+      .set(tester.auth)
+      .send({});
+    expect(closed.status).toBe(200);
+    expect(closed.body.status).toBe('closed');
+
+    // 7. 测试阶段与完整验收阶段均形成当前有效的独立批准。
+    await approveFeatureStage(app, reviewer, feature.id, 'verification');
+    await resolveTaskConflicts(task.id);
+    await approveFeatureStage(app, reviewer, feature.id, 'acceptance');
     expect(await getStatus('tasks', task.id)).toBe('passed');
     expect(await getStatus('features', feature.id)).toBe('verifying');
     expect(await getStatus('requirements', requirement.id)).toBe('verifying');
 
-    // 9. complete 裁决通过 → done；feature/requirement 推导 done
+    // 8. complete 裁决通过 → done；feature/requirement 推导 done
     const completed = await request(app).post(`/api/v1/tasks/${task.id}/complete`).set(DEV_AUTH);
     expect(completed.status).toBe(200);
     expect(completed.body.status).toBe('done');

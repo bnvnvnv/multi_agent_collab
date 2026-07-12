@@ -33,7 +33,7 @@ import uuid
 from .config import DEFAULT_CONFIG, load_config
 from .errors import CollabError, error_from_response, mask_secrets
 
-__all__ = ["CollabClient"]
+__all__ = ["CollabClient", "WORK_ASSIGNMENT_KINDS"]
 
 logger = logging.getLogger("collab_skill")
 
@@ -41,6 +41,16 @@ logger = logging.getLogger("collab_skill")
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
 #: 需要自动附带 Idempotency-Key 的方法（创建/提交类）
 _WRITE_METHODS = frozenset({"POST", "PATCH", "PUT"})
+_ISSUE_EVIDENCE_TYPES = frozenset({
+    "git_verification", "runner_attestation", "ci_run", "test_run", "changeset",
+})
+_ISSUE_RISK_VERDICTS = frozenset({"wont_fix", "duplicate", "invalid"})
+WORK_ASSIGNMENT_KINDS = (
+    "task_test",
+    "verification_stage_close",
+    "acceptance_stage_close",
+    "task_complete",
+)
 
 
 def _clean_query(query):
@@ -60,8 +70,31 @@ def _clean_body(body):
     return {k: v for k, v in body.items() if v is not None}
 
 
+def _normalize_issue_evidence_refs(evidence_refs, required=False):
+    """Validate and copy Issue evidence references before sending a workflow command."""
+    if evidence_refs is None:
+        evidence_refs = []
+    if not isinstance(evidence_refs, (list, tuple)):
+        raise ValueError("evidence_refs must be a list of {type, id} objects")
+    normalized = []
+    for ref in evidence_refs:
+        if not isinstance(ref, dict):
+            raise ValueError("each evidence ref must be an object")
+        evidence_type = ref.get("type")
+        evidence_id = ref.get("id")
+        if evidence_type not in _ISSUE_EVIDENCE_TYPES:
+            raise ValueError("unsupported Issue evidence type: %r" % evidence_type)
+        if not isinstance(evidence_id, str) or not evidence_id.strip():
+            raise ValueError("Issue evidence id must be a non-empty string")
+        normalized.append({"type": evidence_type, "id": evidence_id.strip()})
+    if required and not normalized:
+        raise ValueError("at least one Issue evidence ref is required")
+    return normalized
+
+
 #: 绕过系统代理的 opener：对 localhost 后端，环境代理（HTTP_PROXY 等）常会拦截并返回 502
 _direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_USER_AGENT = "multi-agent-collab-skill/0.3"
 
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
 
@@ -75,17 +108,6 @@ def _pick_opener(url):
     if host.lower() in _LOOPBACK_HOSTS:
         return _direct_opener.open
     return urllib.request.urlopen
-
-
-def _normalize_commits(commits):
-    """commits 允许传 sha 字符串列表或 {sha, message, authorName, committedAt} 字典列表。"""
-    normalized = []
-    for item in commits or []:
-        if isinstance(item, str):
-            normalized.append({"sha": item})
-        else:
-            normalized.append(item)
-    return normalized
 
 
 class CollabClient(object):
@@ -175,6 +197,7 @@ class CollabClient(object):
             "Authorization": "Bearer %s" % self.api_key,
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": _USER_AGENT,
             "X-Request-Id": str(uuid.uuid4()),
         }
         if self.agent_name:
@@ -309,6 +332,7 @@ class CollabClient(object):
         )
         req.add_header("Content-Type", "application/json")
         req.add_header("Accept", "application/json")
+        req.add_header("User-Agent", _USER_AGENT)
         req.add_header("Idempotency-Key", str(uuid.uuid4()))
         opener = _pick_opener(url)
         try:
@@ -328,9 +352,17 @@ class CollabClient(object):
         """获取当前账户（``GET /accounts/me``）。何时调用：启动时确认鉴权与身份。"""
         return self.get("/accounts/me")
 
-    def create_api_key(self, name, scopes=None, expires_at=None):
-        """创建 API Key（``POST /api-keys``）。明文 key 仅创建时返回一次（rawKey/plainKey）。"""
-        return self.post("/api-keys", {"name": name, "scopes": scopes, "expiresAt": expires_at})
+    def create_api_key(self, name, scopes, project_ids, expires_at):
+        """创建显式项目范围 API Key；明文 key 仅创建时返回一次。"""
+        return self.post(
+            "/api-keys",
+            {
+                "name": name,
+                "scopes": scopes,
+                "projectIds": project_ids,
+                "expiresAt": expires_at,
+            },
+        )
 
     def list_api_keys(self, page=1, page_size=20):
         """列出当前账户 API Key（``GET /api-keys``，不含裸 key）。"""
@@ -339,6 +371,26 @@ class CollabClient(object):
     def revoke_api_key(self, api_key_id):
         """吊销 API Key（``DELETE /api-keys/{apiKeyId}``）。"""
         return self.delete("/api-keys/%s" % api_key_id)
+
+    def create_agent_identity(self, name, role):
+        """``POST /agent-identities``。账户 Principal 创建可信 Agent Identity。"""
+        return self.post("/agent-identities", {"name": name, "role": role})
+
+    def list_agent_identities(self, page=1, page_size=20):
+        """``GET /agent-identities``。列出当前账户拥有的 Agent Identity。"""
+        return self.get("/agent-identities", {"page": page, "pageSize": page_size})
+
+    def create_agent_api_key(self, agent_id, name, scopes, project_ids, expires_at):
+        """``POST /agent-identities/{id}/api-keys``。签发绑定身份且显式限定项目的最小权限 Key。"""
+        return self.post(
+            "/agent-identities/%s/api-keys" % agent_id,
+            {
+                "name": name,
+                "scopes": scopes,
+                "projectIds": project_ids,
+                "expiresAt": expires_at,
+            },
+        )
 
     # ------------------------------------------------------------------
     # 项目和仓库（SKILL.md §6.1）
@@ -366,6 +418,17 @@ class CollabClient(object):
     def remove_member(self, project_id, account_id):
         """``DELETE /projects/{projectId}/members/{accountId}``。何时调用：移除项目成员。"""
         return self.delete("/projects/%s/members/%s" % (project_id, account_id))
+
+    def assign_project_agent_role(self, project_id, agent_id, role):
+        """``POST /projects/{projectId}/agent-roles``。项目管理员绑定可信 Agent 角色。"""
+        return self.post(
+            "/projects/%s/agent-roles" % project_id,
+            {"agentId": agent_id, "role": role},
+        )
+
+    def list_project_agent_roles(self, project_id):
+        """``GET /projects/{projectId}/agent-roles``。读取项目 Agent 角色绑定。"""
+        return self.get("/projects/%s/agent-roles" % project_id)
 
     def list_repositories(self, project_id, page=1, page_size=20):
         """``GET /repositories?projectId=``。何时调用：提交 ChangeSet 前确认 repository_id（SKILL §6.1）。"""
@@ -430,12 +493,8 @@ class CollabClient(object):
         )
 
     def submit_requirement_for_review(self, requirement_id):
-        """``POST /requirements/{id}/submit-review``。何时调用：需求编写完成后进入评审状态（SKILL §6.2）。"""
+        """``POST /requirements/{id}/submit-review``，响应中的 ``reviewRound.id`` 用于提交评审结论。"""
         return self.post("/requirements/%s/submit-review" % requirement_id)
-
-    def approve_requirement(self, requirement_id, note=None):
-        """``POST /requirements/{id}/approve``。何时调用：评审人批准需求（不得批准自己提交的需求）。"""
-        return self.post("/requirements/%s/approve" % requirement_id, {"note": note} if note else {})
 
     def get_requirement_context(self, requirement_id):
         """``GET /agent/requirements/{requirementId}/context``。何时调用：编写设计前拉取需求完整上下文（SKILL §6.2，通用规则 3）。"""
@@ -491,6 +550,57 @@ class CollabClient(object):
             },
         )
 
+    def submit_feature_stage_review(self, feature_id, stage):
+        """``POST /features/{id}/stages/{stage}/submit-review``。
+
+        服务端会固化当前阶段事实快照；响应中的 ``reviewRound.id`` 必须交给独立评审人。
+        """
+        return self.post(
+            "/features/%s/stages/%s/submit-review" % (feature_id, stage),
+        )
+
+    def get_feature_stage_review_summary(self, feature_id, stage):
+        """``GET /features/{id}/stages/{stage}/review-summary``。
+
+        ``latestStatus`` 是历史最新结论；流程判断必须使用 ``effectiveStatus`` 和 ``isCurrent``。
+        """
+        return self.get(
+            "/features/%s/stages/%s/review-summary" % (feature_id, stage),
+        )
+
+    def get_feature_stage_gate(self, feature_id, stage):
+        """``GET /features/{id}/stages/{stage}/gate``。查询进入该阶段的前序批准门禁。"""
+        return self.get(
+            "/features/%s/stages/%s/gate" % (feature_id, stage),
+        )
+
+    def get_feature_stage_review_context(self, review_round_id):
+        """``GET /review-rounds/{id}/feature-stage-context``。独立评审前读取不可变阶段证据。"""
+        return self.get(
+            "/review-rounds/%s/feature-stage-context" % review_round_id,
+        )
+
+    def remediate_feature_stage_issue(self, feature_id, stage, issue_id, note):
+        """声明阶段 Issue 已按当前事实快照整改，进入等待独立复核的 ``fixing`` 状态。"""
+        return self.post(
+            "/features/%s/stages/%s/issues/%s/remediate" % (feature_id, stage, issue_id),
+            {"note": note},
+        )
+
+    def verify_feature_stage_issue_remediation(self, feature_id, stage, issue_id,
+                                               remediation_id, passed, note=None):
+        """独立复核阶段 Issue 整改；复核人不能是该整改声明的贡献者。"""
+        return self.post(
+            "/features/%s/stages/%s/issues/%s/verify-remediation" % (
+                feature_id, stage, issue_id,
+            ),
+            {
+                "remediationId": remediation_id,
+                "passed": passed,
+                "note": note,
+            },
+        )
+
     # ------------------------------------------------------------------
     # 设计和契约（SKILL.md §6.4）
     # ------------------------------------------------------------------
@@ -540,12 +650,12 @@ class CollabClient(object):
         )
 
     def submit_design_for_review(self, design_doc_id):
-        """``POST /design-docs/{id}/submit-review``。何时调用：设计完成后进入评审状态（SKILL §6.4）。"""
+        """``POST /design-docs/{id}/submit-review``，响应中的 ``reviewRound.id`` 用于提交评审结论。"""
         return self.post("/design-docs/%s/submit-review" % design_doc_id)
 
-    def approve_design(self, design_doc_id, note=None):
-        """``POST /design-docs/{id}/approve``。何时调用：评审人批准设计；关联契约随之进入 approved（SKILL §6.4）。"""
-        return self.post("/design-docs/%s/approve" % design_doc_id, {"note": note} if note else {})
+    def freeze_design(self, design_doc_id):
+        """``POST /design-docs/{id}/freeze``。仅冻结已独立评审通过的设计，不级联 Contract。"""
+        return self.post("/design-docs/%s/freeze" % design_doc_id)
 
     def create_contract(self, project_id, design_doc_id, contract_type, name, schema_json, markdown=""):
         """``POST /contracts``。何时调用：设计中定义 API/Data/Page/Job 契约（SKILL §6.4）。
@@ -582,8 +692,16 @@ class CollabClient(object):
         """``GET /contracts/{id}``。何时调用：读取单个契约（SKILL §6.4）。"""
         return self.get("/contracts/%s" % contract_id)
 
+    def get_contract_baseline(self, contract_baseline_id):
+        """``GET /contract-baselines/{id}``。读取不可变 Baseline 详情与 ``contentHash``。"""
+        return self.get("/contract-baselines/%s" % contract_baseline_id)
+
+    def submit_contract_for_review(self, contract_id):
+        """``POST /contracts/{id}/submit-review``，契约必须独立评审通过后才能冻结。"""
+        return self.post("/contracts/%s/submit-review" % contract_id)
+
     def freeze_contract(self, contract_id):
-        """``POST /contracts/{id}/freeze``。何时调用：设计评审通过后冻结契约（SKILL §6.4）。"""
+        """``POST /contracts/{id}/freeze``。仅冻结已独立评审通过的契约；响应包含不可变 ``baseline``。"""
         return self.post("/contracts/%s/freeze" % contract_id)
 
     # ------------------------------------------------------------------
@@ -592,12 +710,14 @@ class CollabClient(object):
 
     def create_task(self, project_id, requirement_ids, feature_ids, design_doc_ids, title, goal,
                     boundary, impact_areas, completion_criteria, summary=None, markdown="",
-                    structured_json=None, contract_links=None, dependencies=None,
+                    structured_json=None, contract_baseline_ids=None, dependencies=None,
                     test_requirements=None, deliverables=None, priority=None):
         """``POST /tasks``。何时调用：基于冻结契约拆分任务（SKILL §6.5，通用规则 5）。
 
         任务契约必填：goal、boundary（{inScope, outOfScope}）、impact_areas
         （[{areaType, areaKey, changeType}]）、completion_criteria、feature_ids。
+        ``contract_baseline_ids`` 必须来自 ``freeze_contract`` 响应中的 ``baseline.id``；
+        任务不接受可变的 Contract id/version 作为实现依据。
         """
         return self.post(
             "/tasks",
@@ -614,7 +734,10 @@ class CollabClient(object):
                 "summary": summary,
                 "markdown": markdown,
                 "structuredJson": structured_json,
-                "contractLinks": contract_links,
+                "contractLinks": [
+                    {"contractBaselineId": baseline_id}
+                    for baseline_id in (contract_baseline_ids or [])
+                ],
                 "dependencies": dependencies,
                 "testRequirements": test_requirements,
                 "deliverables": deliverables,
@@ -659,8 +782,11 @@ class CollabClient(object):
         )
 
     def list_claimable_tasks(self, project_id, page=1, page_size=20):
-        """``GET /tasks?status=ready``。何时调用：开发 Agent 找可领取任务（SKILL §6.5）。"""
-        return self.list_tasks(project_id, status="ready", page=page, page_size=page_size)
+        """``GET /agent/tasks/claimable``。返回通过服务端 Claim Gate 的可领取任务。"""
+        return self.get(
+            "/agent/tasks/claimable",
+            {"projectId": project_id, "page": page, "pageSize": page_size},
+        )
 
     # 别名：任务描述中出现的 get_claimable_tasks
     get_claimable_tasks = list_claimable_tasks
@@ -672,13 +798,78 @@ class CollabClient(object):
             {"projectId": project_id, "page": page, "pageSize": page_size},
         )
 
-    def submit_task_for_review(self, task_id):
-        """``POST /tasks/{id}/submit-review``。何时调用：任务定义完成后进入评审状态（SKILL §6.5）。"""
-        return self.post("/tasks/%s/submit-review" % task_id)
+    def get_work_queue(self, project_id, work_types=None, readiness=None):
+        """``GET /agent/work-queue``。只返回当前 Key 有 read scope 的 Agent 执行工作。
 
-    def approve_task(self, task_id, note=None):
-        """``POST /tasks/{id}/approve``。何时调用：评审人批准任务，任务进入 ready（SKILL §6.5）。"""
-        return self.post("/tasks/%s/approve" % task_id, {"note": note} if note else {})
+        test/acceptance 工作必须继续读取 ``item.extra.assignmentKind``；同一 ``workType``
+        同时承载 Task 级执行和 Feature 级阶段收口，不能只按工种判断下一动作。
+        """
+        return self.get(
+            "/agent/work-queue",
+            {
+                "projectId": project_id,
+                "types": ",".join(work_types) if work_types else None,
+                "readiness": ",".join(readiness) if readiness else None,
+            },
+        )
+
+    def claim_next_work(self, project_id, work_types=None, target_id=None, lease_minutes=None, note=None):
+        """``POST /agent/work-queue/claim-next``。省略 work_types 时由服务端按本 Principal 权限取交集。
+
+        精确领取 test/acceptance 工作时同时传 ``work_types`` 与队列项 ``ref.id``，随后用
+        :meth:`require_work_assignment_kind` 校验响应；后端不接受 assignmentKind 请求参数。
+        """
+        return self.post(
+            "/agent/work-queue/claim-next",
+            {
+                "projectId": project_id,
+                "workTypes": work_types,
+                "targetId": target_id,
+                "leaseMinutes": lease_minutes,
+                "note": note,
+            },
+        )
+
+    @staticmethod
+    def require_work_assignment_kind(work, expected_kind):
+        """校验队列项或 claim 响应的 ``item.extra.assignmentKind`` 并原样返回。
+
+        支持的精确值为 ``task_test``、``verification_stage_close``、
+        ``acceptance_stage_close``、``task_complete``。校验失败时调用方仍持有原 claim 响应，
+        应显式 ``release_work_assignment``，不能继续执行另一类领域命令。
+        """
+        if expected_kind not in WORK_ASSIGNMENT_KINDS:
+            raise ValueError("unsupported work assignment kind: %r" % expected_kind)
+        if not isinstance(work, dict):
+            raise ValueError("work claim/item must be an object")
+        item = work.get("item", work)
+        extra = item.get("extra") if isinstance(item, dict) else None
+        actual_kind = extra.get("assignmentKind") if isinstance(extra, dict) else None
+        if actual_kind != expected_kind:
+            raise ValueError(
+                "work assignment kind mismatch: expected %s, got %s"
+                % (expected_kind, actual_kind)
+            )
+        return work
+
+    def complete_work_assignment(self, assignment_id):
+        """对应领域动作完成后确认非开发工作完成；本方法不会代替领域 workflow 命令。"""
+        return self.post("/agent/work-queue/assignments/%s/complete" % assignment_id)
+
+    def heartbeat_work_assignment(self, assignment_id, lease_minutes=60):
+        """续租仍活跃的非开发工作占用；过期后必须重新领取，不能复活原 assignment。"""
+        return self.post(
+            "/agent/work-queue/assignments/%s/heartbeat" % assignment_id,
+            {"leaseMinutes": lease_minutes},
+        )
+
+    def release_work_assignment(self, assignment_id):
+        """无法继续执行非开发工作时主动释放占用。"""
+        return self.post("/agent/work-queue/assignments/%s/release" % assignment_id)
+
+    def submit_task_for_review(self, task_id):
+        """``POST /tasks/{id}/submit-review``，响应中的 ``reviewRound.id`` 用于提交评审结论。"""
+        return self.post("/tasks/%s/submit-review" % task_id)
 
     def add_task_dependency(self, task_id, depends_on_task_id, dependency_type="blocks", description=None):
         """``POST /tasks/{id}/dependencies``。何时调用：声明任务依赖（blocks/prefers/shares_resource/data_flow）。"""
@@ -741,8 +932,9 @@ class CollabClient(object):
     def set_project_ci_config(self, project_id, ci_required):
         """``POST /projects/{id}/ci-config``。何时调用：项目管理员开关 CI 验证门（默认关闭）。
 
-        开启后：提交 ChangeSet → 任务停在 ci_running 等待 CI Runner 回报；
-        完成裁决多一条 ci_passed。关闭即降级为既有流程（Runner 宕机时的逃生口）。
+        开启后：既有可信 ChangeSet 会原子补建 Runner Job，新提交也会停在 ci_running；
+        完成裁决多一条 ci_passed。关闭会取消未完成 Job 并重算任务；再次开启生成新策略版本与新 Job，
+        不会复活旧 nonce。写请求由客户端自动生成 Idempotency-Key，网络重试复用同一个 Key。
         """
         return self.post("/projects/%s/ci-config" % project_id, {"ciRequired": ci_required})
 
@@ -750,39 +942,13 @@ class CollabClient(object):
         """``GET /ci/pending``。何时调用：CI Runner 轮询待验证队列（ci_running 任务的活跃 ChangeSet）。"""
         return self.get("/ci/pending", {"projectId": project_id})
 
-    def report_ci_result(
-        self, changeset_id, status, commit_sha,
-        run_url=None, report_hash=None, summary=None, logs=None, checks=None, severity=None,
-    ):
-        """``POST /changesets/{id}/ci-runs``。何时调用：CI Runner 执行完构建/测试后回报结果。
-
-        status：running（宣告开跑）/ passed（任务越过 CI 门进入评审）/
-        failed（任务回 in_progress 并自动创建 Issue，severity 默认 high）。
-
-        执行绑定（必填 commit_sha）：Runner 必须按 get_pending_ci_jobs 返回的 commitShas
-        之一 checkout 执行，并在此回报同一 sha——服务端校验 sha 属于该 ChangeSet 声明的
-        提交集合，不匹配返回 409 CI_COMMIT_MISMATCH。切勿按分支最新代码跑（分支可能已前进）。
-        护栏：不得回报自己提交的 ChangeSet（SELF_REVIEW_FORBIDDEN）——CI Runner
-        必须是独立身份（专用账户/Key），不复用开发 Agent 的凭证。
-        建议带 run_url（外部系统可核对）与 report_hash（报告防篡改锚点）。
-        """
-        return self.post(
-            "/changesets/%s/ci-runs" % changeset_id,
-            {
-                "status": status,
-                "commitSha": commit_sha,
-                "runUrl": run_url,
-                "reportHash": report_hash,
-                "summary": summary,
-                "logs": logs,
-                "checks": checks,
-                "severity": severity,
-            },
-        )
-
     def get_task(self, task_id):
         """``GET /tasks/{id}``。何时调用：读取任务当前状态和版本（SKILL §6.5）。"""
         return self.get("/tasks/%s" % task_id)
+
+    def get_task_gates(self, task_id):
+        """``GET /tasks/{id}/gates``。何时调用：评审、领取或完成前读取服务端逐项裁决。"""
+        return self.get("/tasks/%s/gates" % task_id)
 
     def complete_task(self, task_id):
         """``POST /tasks/{id}/complete``。何时调用：所有检查通过后请求服务端判定完成（通用规则 13）。
@@ -795,15 +961,13 @@ class CollabClient(object):
         """``GET /agent/tasks/{taskId}/context-package``。何时调用：开发/测试/评审前拉取任务上下文包（通用规则 7）。"""
         return self.get("/agent/tasks/%s/context-package" % task_id)
 
-    def get_next_actions(self, project_id=None, task_id=None):
+    def get_next_actions(self, task_id):
         """获取下一步建议。何时调用：不确定下一步时、以及提交后按打回感知协议轮询（SKILL §7）。
 
-        传 task_id 时调用 ``GET /agent/tasks/{taskId}/next-actions``（OpenAPI/后端实现形态）；
-        只传 project_id 时调用 ``GET /agent/tasks/next-actions?projectId=``（SKILL.md 形态）。
+        ``task_id`` 是第一个位置参数，调用
+        ``GET /agent/tasks/{taskId}/next-actions``。
         """
-        if task_id:
-            return self.get("/agent/tasks/%s/next-actions" % task_id)
-        return self.get("/agent/tasks/next-actions", {"projectId": project_id})
+        return self.get("/agent/tasks/%s/next-actions" % task_id)
 
     # ------------------------------------------------------------------
     # 任务拆分辅助（SKILL.md §6.5 / 09_TASK_SPLITTING_DESIGN）
@@ -857,15 +1021,19 @@ class CollabClient(object):
     # 开发提交（SKILL.md §6.6）
     # ------------------------------------------------------------------
 
-    def submit_changeset(self, task_id, context_snapshot_id, repository_id, branch, commits,
-                         diff_summary, changed_files=None, changed_areas=None, pull_request=None,
-                         ci_status=None):
+    def submit_changeset(self, task_id, context_snapshot_id, repository_id, branch,
+                         head_commit_sha, diff_summary, changed_areas=None,
+                         override_out_of_scope=False):
         """``POST /tasks/{taskId}/changesets``。何时调用：代码提交后登记 ChangeSet（唯一提交路径，通用规则 9）。
 
         :param context_snapshot_id: claim_task 返回的 contextSnapshotId（过期抛 ContextStaleError）。
-        :param commits: sha 字符串列表或 [{sha, message, authorName, committedAt}]。
-        :param changed_files: 变更文件路径列表（用于超范围检查）。
+        :param repository_id: 服务端登记且可访问的 Git 仓库 ID。
+        :param branch: 包含待验证提交的分支名。
+        :param head_commit_sha: 待验证的 Git HEAD commit SHA；commit 元数据和文件清单由服务端提取。
+        :param diff_summary: Agent 对变更目的的简述，不作为 Git 验证证据。
+        Git diff 基线由服务端从仓库受信目标 ref 推导，客户端不能指定。
         :param changed_areas: 影响范围列表，格式 ``{areaType}:{areaKey}``。
+        :param override_out_of_scope: 是否显式放行超出任务契约的语义影响范围，默认拒绝。
         """
         return self.post(
             "/tasks/%s/changesets" % task_id,
@@ -873,12 +1041,10 @@ class CollabClient(object):
                 "contextSnapshotId": context_snapshot_id,
                 "repositoryId": repository_id,
                 "branch": branch,
-                "commits": _normalize_commits(commits),
+                "headCommitSha": head_commit_sha,
                 "diffSummary": diff_summary,
-                "changedFiles": changed_files,
                 "changedAreas": changed_areas,
-                "pullRequest": pull_request,
-                "ciStatus": ci_status,
+                "overrideOutOfScope": override_out_of_scope,
             },
         )
 
@@ -1080,20 +1246,31 @@ class CollabClient(object):
     # 评审和 Issue（SKILL.md §6.8）
     # ------------------------------------------------------------------
 
-    def submit_review(self, target_type, target_id, target_version, status, comments=None, comments_json=None):
-        """``POST /reviews``。何时调用：对需求/设计/任务/ChangeSet/契约提交评审结论（通用规则 11）。
+    def get_current_review_round(self, target_type, target_id, target_stage=None):
+        """``GET /review-rounds/current``。读取目标当前唯一 open Review Round。
 
-        :param target_type: task/changeset/requirement/design_doc/contract。
-        :param target_version: 必须绑定目标当前版本（changeset 无版本列，传 1 即可）。
+        ``target_type="feature"`` 时必须传 ``target_stage``；其他目标不得传入。
+        """
+        return self.get(
+            "/review-rounds/current",
+            {
+                "targetType": target_type,
+                "targetId": target_id,
+                "targetStage": target_stage,
+            },
+        )
+
+    def submit_review(self, review_round_id, status, comments=None, comments_json=None):
+        """``POST /reviews``。对 ``submit-review`` 或 ChangeSet 提交返回的不可变评审轮次作出结论。
+
+        :param review_round_id: 提交目标后响应中的 ``reviewRound.id``。
         :param status: commented/approved/changes_requested/rejected。
         评审自己提交的对象会抛 SelfReviewForbiddenError。
         """
         return self.post(
             "/reviews",
             {
-                "targetType": target_type,
-                "targetId": target_id,
-                "targetVersion": target_version,
+                "reviewRoundId": review_round_id,
                 "status": status,
                 "comments": comments,
                 "commentsJson": comments_json,
@@ -1103,11 +1280,20 @@ class CollabClient(object):
     # 别名：任务描述中出现的 submit_review_result（POST /reviews）
     submit_review_result = submit_review
 
-    def list_reviews(self, target_type, target_id, page=1, page_size=20):
-        """``GET /reviews?targetType=&targetId=``。何时调用：读取目标对象的评审意见（打回后必读）。"""
+    def list_reviews(self, target_type, target_id, page=1, page_size=20, target_stage=None):
+        """``GET /reviews``。何时调用：读取目标对象的评审意见（打回后必读）。
+
+        ``target_type="feature"`` 时必须传 ``target_stage``；其他目标不得传入。
+        """
         return self.get(
             "/reviews",
-            {"targetType": target_type, "targetId": target_id, "page": page, "pageSize": page_size},
+            {
+                "targetType": target_type,
+                "targetId": target_id,
+                "targetStage": target_stage,
+                "page": page,
+                "pageSize": page_size,
+            },
         )
 
     def create_issue(self, project_id, title, task_id=None, description=None, severity="medium",
@@ -1157,17 +1343,109 @@ class CollabClient(object):
             {"projectId": project_id, "severity": severity, "page": page, "pageSize": page_size},
         )
 
-    def resolve_issue(self, issue_id, resolution):
-        """``POST /issues/{id}/resolve``。何时调用：修复完成后说明修复方式（SKILL §6.8）。"""
-        return self.post("/issues/%s/resolve" % issue_id, {"resolution": resolution})
+    def resolve_issue(self, issue_id, resolution, fixed_changeset_id=None, evidence_refs=None):
+        """``POST /issues/{id}/resolve``，绑定已验证 ChangeSet 或服务端可核验证据。"""
+        if not isinstance(resolution, str) or not resolution.strip():
+            raise ValueError("resolution must be a non-empty string")
+        if fixed_changeset_id is not None and not isinstance(fixed_changeset_id, str):
+            raise ValueError("fixed_changeset_id must be a string")
+        fixed_changeset_id = fixed_changeset_id.strip() if fixed_changeset_id else None
+        refs = _normalize_issue_evidence_refs(evidence_refs)
+        if not fixed_changeset_id and not refs:
+            raise ValueError("resolve_issue requires fixed_changeset_id or evidence_refs")
+        return self.post(
+            "/issues/%s/resolve" % issue_id,
+            {
+                "resolution": resolution.strip(),
+                "fixedChangesetId": fixed_changeset_id or None,
+                "evidenceRefs": refs or None,
+            },
+        )
 
-    def verify_issue(self, issue_id, passed, note=None):
-        """``POST /issues/{id}/verify``。何时调用：测试 Agent 验证修复；passed=false 时服务端置回 open。"""
-        return self.post("/issues/%s/verify" % issue_id, {"passed": passed, "note": note})
+    def verify_issue(self, issue_id, passed, evidence_refs, note=None):
+        """``POST /issues/{id}/verify``，独立复验必须绑定至少一条服务端可核验证据。"""
+        if not isinstance(passed, bool):
+            raise ValueError("passed must be a boolean")
+        refs = _normalize_issue_evidence_refs(evidence_refs, required=True)
+        return self.post(
+            "/issues/%s/verify" % issue_id,
+            {"passed": passed, "note": note.strip() if isinstance(note, str) and note.strip() else None,
+             "evidenceRefs": refs},
+        )
 
-    def close_issue(self, issue_id, note=None):
-        """``POST /issues/{id}/close``。何时调用：验证通过后关闭 Issue（verified → closed）。"""
-        return self.post("/issues/%s/close" % issue_id, {"note": note} if note else {})
+    def close_issue(self, issue_id, reason=None, note=None):
+        """``POST /issues/{id}/close``；风险裁决必须同时提交枚举 reason 与非空 note。"""
+        if reason is None:
+            return self.post(
+                "/issues/%s/close" % issue_id,
+                {"note": note.strip()} if isinstance(note, str) and note.strip() else {},
+            )
+        if reason not in _ISSUE_RISK_VERDICTS:
+            raise ValueError("reason must be wont_fix, duplicate, or invalid")
+        if not isinstance(note, str) or not note.strip():
+            raise ValueError("risk adjudication requires a non-empty note")
+        return self.post("/issues/%s/close" % issue_id, {"reason": reason, "note": note.strip()})
+
+    # ------------------------------------------------------------------
+    # 可信 Runner（SKILL.md §6.10）
+    # ------------------------------------------------------------------
+
+    def create_trusted_runner(self, project_id, name, capabilities, key_id, public_key_pem,
+                              signing_key_expires_at, api_key_name, api_key_expires_at):
+        """注册可信 Runner、公钥和专用 Key；仅 Human Project Owner 可调用。"""
+        return self.post(
+            "/projects/%s/trusted-runners" % project_id,
+            {
+                "name": name,
+                "capabilities": capabilities,
+                "signingKey": {
+                    "keyId": key_id,
+                    "publicKeyPem": public_key_pem,
+                    "expiresAt": signing_key_expires_at,
+                },
+                "apiKey": {"name": api_key_name, "expiresAt": api_key_expires_at},
+            },
+        )
+
+    def list_trusted_runners(self, project_id, page=1, page_size=20):
+        """列出项目可信 Runner；仅 Human Project Owner 可调用。"""
+        return self.get(
+            "/projects/%s/trusted-runners" % project_id,
+            {"page": page, "pageSize": page_size},
+        )
+
+    def revoke_trusted_runner(self, runner_id):
+        """撤销 Runner、签名 Key、Runner API Key 和活动租约。"""
+        return self.delete("/trusted-runners/%s" % runner_id)
+
+    def claim_runner_job(self, lease_seconds=300):
+        """Runner Principal 原子领取 CI/Acceptance Job；无任务时返回 ``None``。"""
+        return self.post("/runner-jobs/claim", {"leaseSeconds": lease_seconds})
+
+    def heartbeat_runner_job(self, job_id, lease_seconds=300):
+        """当前 Runner Job 租约持有者续租。"""
+        return self.post("/runner-jobs/%s/heartbeat" % job_id, {"leaseSeconds": lease_seconds})
+
+    def get_runner_job_environment_credentials(self, job_id, nonce):
+        """领取 Acceptance Job 一次性环境凭证；CI Job 不调用。"""
+        headers = self._build_headers()
+        headers["X-Runner-Job-Nonce"] = nonce
+        return self._do_request(
+            "GET", "/runner-jobs/%s/environment-credentials" % job_id,
+            None, None, headers, auth=True,
+        )
+
+    def complete_runner_job(self, job_id, key_id, payload, signature):
+        """提交 Ed25519 签名 Attestation 并完成当前 Runner Job。
+
+        使用 :func:`collab_skill.build_runner_attestation_payload` 和
+        :func:`collab_skill.build_runner_completion_request` 可在本地构造并签名
+        精确请求；Client 不接收或保存 Runner 私钥。
+        """
+        return self.post(
+            "/runner-jobs/%s/complete" % job_id,
+            {"keyId": key_id, "payload": payload, "signature": signature},
+        )
 
     # ------------------------------------------------------------------
     # 变更请求（SKILL.md §6.9）
@@ -1221,7 +1499,7 @@ class CollabClient(object):
         return self.post("/change-requests/%s/close" % change_request_id)
 
     # ------------------------------------------------------------------
-    # 协调和观测（SKILL.md §6.10）
+    # 协调和观测（SKILL.md §6.11）
     # ------------------------------------------------------------------
 
     def get_conflicts(self, project_id, status=None, page=1, page_size=20):

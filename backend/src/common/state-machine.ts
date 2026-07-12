@@ -54,7 +54,7 @@ const requirementTable: TransitionTable = withInterrupts(
     ready_for_dev: { start_dev: 'developing' },
     developing: { all_verifying: 'verifying' },
     verifying: { complete: 'done' },
-    // reopen（UI 重设计 §9.5，D2 可重做）：落点 ready_for_dev 与上游推导自洽
+    // reopen（UI 设计系统 §9.5，D2 可重做）：落点 ready_for_dev 与上游推导自洽
     //（designs 已定稿 + 任务存在 → ready_for_dev），后续任务事件重算不会打架
     done: { archive: 'archived', reopen: 'ready_for_dev' },
     problem: { resolve_problem: RESTORE_PREVIOUS },

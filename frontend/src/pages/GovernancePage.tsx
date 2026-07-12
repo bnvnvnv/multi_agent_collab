@@ -5,7 +5,7 @@
  * - 变更请求审批：created → 影响分析 / 拒绝；analyzing → 接受 / 拒绝；
  *   accepted → 执行变更；implemented → 关闭。接受会把受影响任务标记 context_stale。
  */
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../api/client';
 import type { ChangeRequest, Conflict } from '../api/types';
@@ -14,7 +14,7 @@ import StatusBadge from '../components/StatusBadge/StatusBadge';
 import { useCanvasStore } from '../state/canvas';
 import { useSessionStore } from '../state/session';
 import { toast, toastApiError } from '../state/ui';
-import { navigate } from '../hooks/useHashRoute';
+import { navigate, useHashRoute } from '../hooks/useHashRoute';
 import { conflictTypeLabel, statusLabel } from '../utils/status';
 import { formatRelative } from '../utils/time';
 
@@ -24,11 +24,22 @@ const CONFLICT_STATUS_TABS: Array<{ value: string; label: string }> = [
   { value: 'resolved', label: '已解决' },
 ];
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function linkedChangeRequestId(query: URLSearchParams): string | null {
+  const value = query.get('cr')?.trim() ?? '';
+  return UUID_PATTERN.test(value) ? value.toLowerCase() : null;
+}
+
 export default function GovernancePage() {
   const projectId = useSessionStore((s) => s.projectId);
+  const route = useHashRoute();
   const openDrawer = useCanvasStore((s) => s.openDrawer);
   const queryClient = useQueryClient();
   const [conflictStatus, setConflictStatus] = useState('open');
+  const linkedCrId = linkedChangeRequestId(route.query);
+  const changeRequestElements = useRef(new Map<string, HTMLLIElement>());
+  const appliedDeepLink = useRef<string | null>(null);
 
   const conflictsQuery = useQuery({
     queryKey: ['conflicts', projectId, conflictStatus],
@@ -40,6 +51,29 @@ export default function GovernancePage() {
     queryFn: () => api.listChangeRequests(projectId!),
     enabled: !!projectId,
   });
+  const linkedCrQuery = useQuery({
+    queryKey: ['change-request', linkedCrId],
+    queryFn: () => api.getChangeRequest(linkedCrId!),
+    enabled: Boolean(projectId && linkedCrId),
+    retry: false,
+  });
+  const changeRequests = useMemo(() => {
+    const items = crQuery.data?.items ?? [];
+    const linked = linkedCrQuery.data;
+    if (!linked || linked.projectId !== projectId || items.some((item) => item.id === linked.id)) return items;
+    return [linked, ...items];
+  }, [crQuery.data?.items, linkedCrQuery.data, projectId]);
+
+  useEffect(() => {
+    if (!projectId || !linkedCrId) return;
+    const deepLinkKey = `${projectId}:${linkedCrId}`;
+    if (appliedDeepLink.current === deepLinkKey) return;
+    const element = changeRequestElements.current.get(linkedCrId);
+    if (!element) return;
+    appliedDeepLink.current = deepLinkKey;
+    element.focus({ preventScroll: true });
+    element.scrollIntoView({ block: 'center' });
+  }, [changeRequests, linkedCrId, projectId]);
 
   const action = useMutation({
     mutationFn: (input: { label: string; run: () => Promise<unknown> }) => input.run(),
@@ -193,30 +227,47 @@ export default function GovernancePage() {
         {crQuery.isError && <div className="form-error">变更请求加载失败，请刷新重试</div>}
         {crQuery.data && crQuery.data.items.length === 0 && <div className="gov-hint">暂无变更请求</div>}
         <ul className="gov-list">
-          {(crQuery.data?.items ?? []).map((cr) => (
-            <li key={cr.id} className="gov-item">
-              <div className="gov-item__main">
-                <div className="gov-item__head">
-                  <StatusBadge status={cr.status} size="small" />
-                  <span className="gov-item__title">{cr.title}</span>
-                </div>
-                {(cr.reason || cr.description) && (
-                  <div className="gov-item__desc">{cr.reason ?? cr.description}</div>
-                )}
-                <div className="gov-item__meta">
-                  {cr.impactAnalysis && (
-                    <span className="chip">
-                      影响：{cr.impactAnalysis.affectedTasks?.length ?? 0} 任务 /
-                      {' '}{cr.impactAnalysis.affectedDesignDocs?.length ?? 0} 设计 /
-                      {' '}{cr.impactAnalysis.affectedContractIds?.length ?? 0} 契约
-                    </span>
+          {changeRequests.map((cr) => {
+            const deepLinked = cr.id === linkedCrId;
+            return (
+              <li
+                key={cr.id}
+                ref={(element) => {
+                  if (element) changeRequestElements.current.set(cr.id, element);
+                  else changeRequestElements.current.delete(cr.id);
+                }}
+                className="gov-item"
+                tabIndex={deepLinked ? -1 : undefined}
+                aria-current={deepLinked ? 'true' : undefined}
+                style={deepLinked ? {
+                  borderColor: 'var(--primary)',
+                  background: 'var(--primary-soft)',
+                  boxShadow: 'inset 3px 0 0 var(--primary)',
+                } : undefined}
+              >
+                <div className="gov-item__main">
+                  <div className="gov-item__head">
+                    <StatusBadge status={cr.status} size="small" />
+                    <span className="gov-item__title">{cr.title}</span>
+                  </div>
+                  {(cr.reason || cr.description) && (
+                    <div className="gov-item__desc">{cr.reason ?? cr.description}</div>
                   )}
-                  {cr.createdAt && <span className="gov-item__time">创建于 {formatRelative(cr.createdAt)}</span>}
+                  <div className="gov-item__meta">
+                    {cr.impactAnalysis && (
+                      <span className="chip">
+                        影响：{cr.impactAnalysis.affectedTasks?.length ?? 0} 任务 /
+                        {' '}{cr.impactAnalysis.affectedDesignDocs?.length ?? 0} 设计 /
+                        {' '}{cr.impactAnalysis.affectedContractIds?.length ?? 0} 契约
+                      </span>
+                    )}
+                    {cr.createdAt && <span className="gov-item__time">创建于 {formatRelative(cr.createdAt)}</span>}
+                  </div>
                 </div>
-              </div>
-              <div className="gov-item__actions">{crButtons(cr)}</div>
-            </li>
-          ))}
+                <div className="gov-item__actions">{crButtons(cr)}</div>
+              </li>
+            );
+          })}
         </ul>
       </section>
     </div>

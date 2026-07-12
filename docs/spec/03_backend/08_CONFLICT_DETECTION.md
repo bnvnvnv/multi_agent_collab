@@ -96,9 +96,10 @@ table:order_payment == table:order_payment
 path:src/payment/* overlaps path:src/payment/service/*
 ```
 
-### 7.3 Contract 版本匹配
+### 7.3 Contract Baseline 匹配
 
-任务保存 contractVersion。当前 contract version > saved version 时，任务上下文可能过期。
+任务保存 `contractBaselineId`。当该 Baseline 不再是 Contract 的 active Baseline、状态变为 superseded，
+或 Revision/content hash 与 ContextSnapshot 中的 `contractBaselines` 不一致时，任务上下文过期并阻断 ChangeSet 提交。
 
 ## 8. 冲突处理策略
 
@@ -136,7 +137,18 @@ path:src/payment/* overlaps path:src/payment/service/*
 
 ## 10. ChangeSet 超范围检查
 
-检查输入来自 `POST /tasks/{taskId}/changesets` 请求体（CreateChangeSetRequest）的 `changedFiles` 与 `changedAreas` 字段：changedFiles 为变更文件路径列表，changedAreas 为影响范围列表（格式 `{areaType}:{areaKey}`）。
+`POST /tasks/{taskId}/changesets` 只接收 `repositoryId`、source `branch`、`headCommitSha` 以及
+提交者声明的 `changedAreas`。服务端拉取仓库登记的受信 `defaultBranch`，记录其远端 OID，以
+`merge-base(targetRefOid, head)` 作为唯一审计基线，再从真实 Git diff 派生 `commits`、
+`changedFiles` 与 `diffHash`；客户端不得指定 base 或上传这些派生事实。
+`changedAreas` 仍是提交者对语义影响范围的结构化声明（格式 `{areaType}:{areaKey}`），服务端将其
+与 TaskContract 的 ImpactArea 对照。Git 派生的 `changedFiles` 用于审计、展示与文件级冲突分析，
+不能被 `changedAreas` 的少报覆盖。
+
+Task 进入评审前必须声明至少一个非 `read` 的有效 `path` ImpactArea。提交 ChangeSet 时，
+`changedAreas` 必须非空；每个可信 `changedFile` 必须同时被 Task 的可写 path 范围与 ChangeSet
+声明的 path 范围覆盖。`read` ImpactArea 不授予写入权限，`overrideOutOfScope` 也不能放行真实
+文件越界。path 只接受安全仓库相对路径，以及末尾 `/*`、`/**` 或兼容末尾 `*` 通配形式。
 
 如果 changedAreas 不在任务声明范围内：
 
@@ -155,7 +167,7 @@ path:src/payment/* overlaps path:src/payment/service/*
 可选策略：
 
 - 拒绝提交；
-- 接受但生成 Issue；
+- 显式 `overrideOutOfScope=true` 接受，但生成 Issue、Conflict 与 Timeline warning；
 - 要求补充 ImpactArea；
 - 创建 Change Request。
 

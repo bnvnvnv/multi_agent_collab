@@ -1,45 +1,53 @@
-/**
- * 图谱三级节点卡（UI 重设计 §5.2.2）：
- * - 需求 280×112（短编号 + 进度环 + 标题两行 + 状态/优先级）；
- * - 功能点 240×88（短编号 + 任务进度计数）；
- * - 任务 216×76（短编号 + Issue 角标"有红必有出处" + 右上角 Q 版小人）；
- * - 状态三通道：左侧 3px 色条（远看）+ 徽章文字（近看）+ 卡片描边
- *   （失败=红描边+脉冲[全画布限 3 处] / stale=灰虚线 / 冻结=紫 / 阻塞=橙）；
- * - 完成瞬间：绿描边闪一次 + 小人 celebrate 2s。
- */
 import { memo, useEffect, useRef, useState } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
+import { CircleAlert, ShieldCheck } from 'lucide-react';
+import type { CanvasWorkflowPhase, CanvasWorkflowWorker } from '../../api/types';
 import { useCanvasStore } from '../../state/canvas';
-import { avatarStateFor, statusTone } from '../../utils/status';
-import AgentAvatar from '../AgentAvatar/AgentAvatar';
+import { aggregatedTone, avatarStateFor, statusLabel, statusTone } from '../../utils/status';
+import { featureReviewStageForPhase, stageReviewPresentation } from '../../utils/stageReview';
 import EntityIcon from '../EntityIcon';
 import { PrioBadge, RefBadge } from '../RefBadge';
 import StatusBadge from '../StatusBadge/StatusBadge';
 import { entityRef } from '../../utils/refs';
-import { entityLabel, type EntityFlowNode } from './canvasMapping';
+import OfficeWorkstation, { workerPresentationState } from './OfficeWorkstation';
+import { detailTargetFor, entityLabel, type EntityFlowNode } from './canvasMapping';
 
-/** 状态 → 描边类（第二视觉通道） */
+const PHASE_STEP: Record<CanvasWorkflowPhase, string> = {
+  requirement: '01',
+  feature: '02',
+  design: '03',
+  development: '04',
+  verification: '05',
+  acceptance: '06',
+};
+
 function borderClass(status: string | undefined): string {
   const s = (status ?? '').toLowerCase();
-  if (['test_failed', 'review_failed', 'problem', 'failed', 'ci_failed'].includes(s)) return 'st-fail';
-  if (s === 'context_stale' || s === 'lease_expired') return 'st-stale';
+  if (['test_failed', 'review_failed', 'changes_requested', 'problem', 'failed', 'ci_failed', 'rejected'].includes(s)) {
+    return 'st-fail';
+  }
+  if (s === 'context_stale' || s === 'lease_expired' || s === 'stale_review') return 'st-stale';
   if (s === 'frozen') return 'st-frozen';
   if (s === 'blocked') return 'st-blocked';
   return '';
 }
 
-/** 需求卡进度环（done/total 任务） */
 function ProgressRing({ done, total }: { done: number; total: number }) {
   const r = 7;
   const c = 2 * Math.PI * r;
   const ratio = total > 0 ? done / total : 0;
   return (
-    <span className="gnode__progress" title={`任务完成 ${done}/${total}`}>
+    <span className="gnode__progress" title={`功能点完成 ${done}/${total}`}>
       <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
         <circle cx="9" cy="9" r={r} fill="none" stroke="var(--border)" strokeWidth="2.5" />
         <circle
-          cx="9" cy="9" r={r} fill="none"
-          stroke="var(--c-green)" strokeWidth="2.5" strokeLinecap="round"
+          cx="9"
+          cy="9"
+          r={r}
+          fill="none"
+          stroke="var(--c-green)"
+          strokeWidth="2.5"
+          strokeLinecap="round"
           strokeDasharray={`${c * ratio} ${c}`}
           transform="rotate(-90 9 9)"
         />
@@ -49,14 +57,169 @@ function ProgressRing({ done, total }: { done: number; total: number }) {
   );
 }
 
+function fallbackWorker(
+  phase: CanvasWorkflowPhase | undefined,
+  state: CanvasWorkflowWorker['state'],
+  assignee?: { agentId: string; name: string } | null,
+): CanvasWorkflowWorker {
+  if (assignee) return { ...assignee, role: 'dev', state };
+  const role: CanvasWorkflowWorker['role'] = phase === 'verification'
+    ? 'test'
+    : phase === 'acceptance'
+      ? 'review'
+      : phase === 'design'
+        ? 'design'
+        : phase === 'requirement' || phase === 'feature'
+          ? 'analyst'
+          : 'dev';
+  return { agentId: null, name: '等待 Agent', role, state };
+}
+
+export function WorkflowNodeBody({
+  data,
+  celebrating,
+}: {
+  data: EntityFlowNode['data'];
+  celebrating: boolean;
+}) {
+  const {
+    entityType,
+    label,
+    status,
+    phase,
+    phaseLabel,
+    review,
+    metrics = [],
+    workers = [],
+    issues = [],
+    assignee,
+  } = data;
+  const derivedState = celebrating ? 'celebrate' : avatarStateFor(status);
+  const officeWorkers = (workers.length > 0
+    ? workers
+    : [fallbackWorker(phase, derivedState, assignee)])
+    .slice(0, 3)
+    .map((worker) => ({ ...worker, state: workerPresentationState(worker.state, celebrating) }));
+  const reviewStatus = review?.latestStatus ?? null;
+  const reviewTruth = phase === 'requirement'
+    ? { status: reviewStatus, validity: 'current' as const, title: '需求当前评审结论' }
+    : stageReviewPresentation(review);
+  const reviewTone = statusTone(reviewTruth.status);
+  const displayStatus = reviewTruth.validity === 'stale' || reviewTruth.validity === 'unknown'
+    ? reviewTruth.status
+    : status;
+  const reviewTitle = reviewStatus && reviewTruth.validity !== 'current'
+    ? `历史结论：${statusLabel(reviewStatus)}。${reviewTruth.title}`
+    : reviewTruth.title;
+  const issueTitle = issues
+    .map((issue) => entityRef('issue', issue.seq) ?? issue.id)
+    .join('、');
+
+  return (
+    <>
+      <div className="gnode__head gnode__head--workflow">
+        <span className="gnode__phase-step num">{phase ? PHASE_STEP[phase] : '--'}</span>
+        <EntityIcon entityType={entityType} />
+        <span className="gnode__phase-label">{phaseLabel ?? entityLabel(entityType)}</span>
+        <span className="gnode__spacer" />
+        <StatusBadge status={displayStatus} size="small" />
+      </div>
+
+      <div className="gnode__title gnode__title--workflow" title={label}>{label}</div>
+
+      <div
+        className="gnode__review"
+        data-review-validity={reviewTruth.validity}
+        title={reviewTitle}
+      >
+        <ShieldCheck aria-hidden="true" />
+        <span className="gnode__review-label">
+          {review && review.rounds > 0 ? `对抗评审 ${review.rounds} 轮` : '对抗评审待发起'}
+        </span>
+        {review?.latestRound != null && <span className="num">第 {review.latestRound} 轮</span>}
+        {reviewTruth.status && (
+          <span className="gnode__review-status" data-tone={reviewTone}>{statusLabel(reviewTruth.status)}</span>
+        )}
+        {issues.length > 0 && (
+          <span className="gnode__issue-count" title={issueTitle}>
+            <CircleAlert aria-hidden="true" />
+            <span className="num">{issues.length}</span>
+          </span>
+        )}
+      </div>
+
+      <div className="gnode__metrics" aria-label="阶段关键计数">
+        {metrics.slice(0, 3).map((metric) => (
+          <span className="gnode__metric" key={metric.key} title={metric.label}>
+            <strong className="num">
+              {metric.value}{metric.total != null ? `/${metric.total}` : ''}
+            </strong>
+            <span>{metric.label}</span>
+          </span>
+        ))}
+      </div>
+
+      <div
+        className="gnode__office"
+        data-worker-count={officeWorkers.length}
+        aria-label={`当前阶段共 ${officeWorkers.length} 个 Agent 工位`}
+      >
+        {officeWorkers.map((worker, index) => (
+          <OfficeWorkstation
+            key={`${worker.agentId ?? worker.name}:${index}`}
+            worker={worker}
+            state={worker.state}
+            celebrating={celebrating}
+          />
+        ))}
+      </div>
+    </>
+  );
+}
+
+function LegacyNodeBody({ data }: { data: EntityFlowNode['data'] }) {
+  const { entityType, label, status, seq, priority, issues = [], progress } = data;
+  const type = (entityType ?? '').toLowerCase();
+  return (
+    <>
+      <div className="gnode__head">
+        <EntityIcon entityType={entityType} />
+        {seq != null
+          ? <RefBadge entityType={type} seq={seq} />
+          : <span className="gnode__type">{entityLabel(entityType)}</span>}
+        <span className="gnode__spacer" />
+        {type === 'requirement' && progress && progress.total > 0 && (
+          <ProgressRing done={progress.done} total={progress.total} />
+        )}
+        {type === 'feature' && progress && (
+          <span className="gnode__progress num" title="Agent 工作项完成数">{progress.done}/{progress.total} 工作项</span>
+        )}
+      </div>
+      <div className="gnode__title" title={label}>{label}</div>
+      <div className="gnode__foot">
+        <StatusBadge status={status} size="small" />
+        {priority && type !== 'feature' && <PrioBadge priority={priority} />}
+        {issues.length > 0 && (
+          <span className="gnode__issues" title="未了结的关联问题">
+            {issues.slice(0, 2).map((issue) => (
+              <span key={issue.id} className="gnode__issue-ref">
+                {entityRef('issue', issue.seq) ?? 'ISS'}
+              </span>
+            ))}
+          </span>
+        )}
+      </div>
+    </>
+  );
+}
+
 function NodeCardInner({ data, selected }: NodeProps<EntityFlowNode>) {
-  const { entityType, entityId, label, status, seq, priority, assignee, issues, progress, pulse } = data;
+  const { entityType, entityId, label, status, pulse } = data;
   const openDrawer = useCanvasStore((s) => s.openDrawer);
   const [celebrating, setCelebrating] = useState(false);
   const [doneFlash, setDoneFlash] = useState(false);
   const prevStatusRef = useRef(status);
 
-  // "完成瞬间"检测：非绿 → 绿：小人 celebrate + 卡片绿描边闪一次
   useEffect(() => {
     const prev = prevStatusRef.current;
     prevStatusRef.current = status;
@@ -70,22 +233,31 @@ function NodeCardInner({ data, selected }: NodeProps<EntityFlowNode>) {
         window.clearTimeout(t2);
       };
     }
+    setCelebrating(false);
+    setDoneFlash(false);
   }, [status]);
 
   const type = (entityType ?? '').toLowerCase();
-  const tier = type === 'requirement' || type === 'feature' || type === 'task' ? type : 'generic';
-  const aggTone = ((): string => {
-    const agg = (data.aggregatedStatus ?? '').toLowerCase();
-    return ['red', 'orange', 'yellow', 'gray', 'green', 'purple'].includes(agg) ? agg : statusTone(status);
-  })();
-  const avatarState = celebrating ? 'celebrate' : avatarStateFor(status);
-  const showAvatar = type === 'task' && !!assignee;
-  const openIssues = (issues ?? []).slice(0, 2);
-
+  const isWorkflow = Boolean(data.workflow || data.phase || type.endsWith('_phase'));
+  const tier = isWorkflow ? 'workflow' : type === 'requirement' || type === 'feature' || type === 'task' ? type : 'generic';
+  const nodeReview = data.review ?? data.workflow?.review;
+  const reviewTruth = data.phase === 'requirement'
+    ? { status: nodeReview?.latestStatus ?? null, validity: 'current' as const, title: '需求当前评审结论' }
+    : stageReviewPresentation(nodeReview);
+  const aggTone = reviewTruth.validity === 'stale'
+    ? 'orange'
+    : reviewTruth.validity === 'unknown'
+      ? 'gray'
+      : aggregatedTone(data.aggregatedStatus, status);
+  const displayStatus = reviewTruth.validity === 'stale' || reviewTruth.validity === 'unknown'
+    ? reviewTruth.status ?? status
+    : status;
+  const target = detailTargetFor(data);
+  const reviewStage = featureReviewStageForPhase(data.phase);
   const classes = [
     'gnode',
     `gnode--${tier}`,
-    borderClass(status),
+    borderClass(displayStatus),
     pulse ? 'is-pulse' : '',
     doneFlash ? 'is-done-flash' : '',
     selected ? 'is-selected' : '',
@@ -94,67 +266,32 @@ function NodeCardInner({ data, selected }: NodeProps<EntityFlowNode>) {
   return (
     <div
       className={classes}
+      data-testid={`canvas-node-${entityType}-${entityId}`}
+      data-phase={data.phase}
       tabIndex={0}
       role="button"
-      aria-label={`${entityLabel(entityType)}：${label}`}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          openDrawer({ entityType, entityId, label, status }, 'view');
+      aria-label={`${data.phaseLabel ?? entityLabel(entityType)}：${label}`}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          openDrawer({
+            ...target,
+            label,
+            status,
+            ...(reviewStage ? { featureId: entityId, reviewStage } : {}),
+          }, 'view');
         }
       }}
     >
       <span className="gnode__bar" data-tone={aggTone} aria-hidden="true" />
       <Handle type="target" position={Position.Left} className="node-handle" isConnectable={false} />
-
-      <div className="gnode__head">
-        <EntityIcon entityType={entityType} />
-        {seq != null ? <RefBadge entityType={type} seq={seq} /> : <span className="gnode__type">{entityLabel(entityType)}</span>}
-        <span className="gnode__spacer" />
-        {type === 'requirement' && progress && progress.total > 0 && (
-          <ProgressRing done={progress.done} total={progress.total} />
-        )}
-        {type === 'feature' && progress && (
-          <span className="gnode__progress num" title="任务完成数">{progress.done}/{progress.total} 任务</span>
-        )}
-      </div>
-
-      <div className="gnode__title" title={label}>{label}</div>
-
-      <div className="gnode__foot">
-        <StatusBadge status={status} size="small" />
-        {priority && tier !== 'feature' && <PrioBadge priority={priority} />}
-        {openIssues.length > 0 && (
-          <span className="gnode__issues" title="未了结的关联问题">
-            {openIssues.map((iss) => (
-              <span
-                key={iss.id}
-                className="gnode__issue-ref"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  openDrawer({ entityType: 'issue', entityId: iss.id, taskId: entityId }, 'view');
-                }}
-              >
-                {entityRef('issue', iss.seq) ?? 'ISS'}
-              </span>
-            ))}
-          </span>
-        )}
-      </div>
-
-      {showAvatar && (
-        <>
-          <span className="gnode__avatar">
-            <AgentAvatar state={avatarState} role="dev" size={40} name={assignee!.name} />
-          </span>
-          <span className="gnode__avatar-name">{assignee!.name}</span>
-        </>
-      )}
+      {isWorkflow
+        ? <WorkflowNodeBody data={data} celebrating={celebrating} />
+        : <LegacyNodeBody data={data} />}
       <Handle type="source" position={Position.Right} className="node-handle" isConnectable={false} />
     </div>
   );
 }
 
-/** memo：拖拽/缩放时避免无关节点重渲染 */
 const NodeCard = memo(NodeCardInner);
 export default NodeCard;

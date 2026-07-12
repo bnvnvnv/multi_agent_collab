@@ -3,13 +3,13 @@ import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/setup.js';
 import { getPool } from '../../database/db.js';
+import { areaCovers, areaOverlaps } from './conflict.controller.js';
 import {
   registerMember,
-  createRequirement,
-  approveRequirement,
-  createFeature,
+  prepareFeatureDesignApproved,
   createTask,
   approveTask,
+  approveFeatureStage,
   prepareInProgressTask,
   submitChangeset,
   createTestCase,
@@ -19,19 +19,41 @@ import {
 let app: Express;
 let projectId: string;
 let reviewer: Actor;
+let tester: Actor;
 
 beforeAll(async () => {
   app = await createTestApp();
   projectId = (await seedIds()).projectId;
   reviewer = await registerMember(app, projectId, 'cf-reviewer');
+  tester = await registerMember(app, projectId, 'cf-tester', 'tester');
 });
 afterAll(destroyTestApp);
 
+describe('路径 scope 语义', () => {
+  it('正确处理 /*、/** 与精确文件的重叠，且不混淆兄弟目录', () => {
+    expect(areaOverlaps('path', 'handoff_validator/**', 'handoff_validator/cli.py')).toBe(true);
+    expect(areaOverlaps('path', 'handoff_validator/cli.py', 'handoff_validator/**')).toBe(true);
+    expect(areaOverlaps('path', 'src/payment/*', 'src/payment/service/**')).toBe(true);
+    expect(areaOverlaps('path', 'src/payment/**', 'src/payments/**')).toBe(false);
+    expect(areaOverlaps('path', 'src/*/unsafe', 'src/payment/unsafe')).toBe(false);
+    expect(areaOverlaps('path', 'src/*/*', 'src/payment/unsafe')).toBe(false);
+    expect(areaOverlaps('path', 'src/**/**', 'src/payment/unsafe')).toBe(false);
+  });
+
+  it('ChangeSet containment 是方向性的：窄 scope 不得批准更宽 glob', () => {
+    expect(areaCovers('path', 'src/**', 'src/payment/**')).toBe(true);
+    expect(areaCovers('path', 'src/payment/**', 'src/payment/service/pay.ts')).toBe(true);
+    expect(areaCovers('path', 'src/payment/pay.ts', 'src/payment/**')).toBe(false);
+    expect(areaCovers('path', 'src/payment/**', 'src/**')).toBe(false);
+    expect(areaCovers('path', 'src/*/*', 'src/payment/unsafe')).toBe(false);
+    expect(areaCovers('api', 'POST:/api/pay', 'POST:/api/pay')).toBe(true);
+    expect(areaCovers('api', 'POST:/api/pay', 'POST:/api/refund')).toBe(false);
+  });
+});
+
 async function preparedFeatureId(title: string) {
-  const requirement = await createRequirement(app, projectId, `${title}-需求`);
-  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
-  await approveRequirement(app, reviewer, requirement.id);
-  return feature.id as string;
+  const prepared = await prepareFeatureDesignApproved(app, projectId, reviewer, title);
+  return prepared.feature.id as string;
 }
 
 async function listConflicts(status = 'open') {
@@ -102,7 +124,9 @@ describe('冲突检测：impact_areas 重叠', () => {
 
     const items = await listConflicts();
     const pathConflict = items.filter(
-      (c) => c.conflictType === 'broad_path_overlap' && c.taskIds.includes(taskB.id),
+      (c) => c.conflictType === 'broad_path_overlap'
+        && c.taskIds.includes(taskA.id)
+        && c.taskIds.includes(taskB.id),
     );
     expect(pathConflict.length).toBe(1);
     const migration = items.filter(
@@ -117,12 +141,18 @@ describe('冲突检测：impact_areas 重叠', () => {
     const areaKey = 'coupon_readonly';
     const taskA = await createTask(app, projectId, [featureId], {
       title: 'cf-skip-任务A',
-      impactAreas: [{ areaType: 'table', areaKey, changeType: 'read' }],
+      impactAreas: [
+        { areaType: 'table', areaKey, changeType: 'read' },
+        { areaType: 'path', areaKey: 'test/cf-skip/a/**', changeType: 'modify' },
+      ],
     });
     await approveTask(app, reviewer, taskA.id);
     const taskB = await createTask(app, projectId, [featureId], {
       title: 'cf-skip-任务B',
-      impactAreas: [{ areaType: 'table', areaKey, changeType: 'read' }],
+      impactAreas: [
+        { areaType: 'table', areaKey, changeType: 'read' },
+        { areaType: 'path', areaKey: 'test/cf-skip/b/**', changeType: 'modify' },
+      ],
     });
     const readConflicts = (await listConflicts()).filter((c) => c.taskIds.includes(taskB.id));
     expect(readConflicts.length).toBe(0);
@@ -138,7 +168,8 @@ describe('冲突检测：impact_areas 重叠', () => {
       impactAreas: [{ areaType: 'api', areaKey: areaKey2, changeType: 'modify' }],
     });
     const draftConflicts = (await listConflicts()).filter(
-      (c) => c.taskIds.includes(taskC.id) || c.taskIds.includes(taskD.id),
+      (c) => c.conflictType === 'same_api_modify'
+        && (c.taskIds.includes(taskC.id) || c.taskIds.includes(taskD.id)),
     );
     expect(draftConflicts.length).toBe(0);
   });
@@ -162,8 +193,12 @@ describe('冲突生命周期闭环（R2 P1：resolve 端点 / claim 阻断 / don
     const denied = await request(app).post(`/api/v1/tasks/${taskB.id}/claim`).set(DEV_AUTH).send({});
     expect(denied.status).toBe(409);
     expect(denied.body.code).toBe('INVALID_STATE');
-    expect(denied.body.details.criticalConflicts.length).toBe(1);
-    expect(denied.body.details.criticalConflicts[0].conflictType).toBe('migration_conflict');
+    expect(denied.body.details.missingConditions).toContain('critical_conflicts_resolved');
+    const conflictCheck = denied.body.details.checks.find(
+      (check: { code: string }) => check.code === 'critical_conflicts_resolved',
+    );
+    expect(conflictCheck.details.conflicts).toHaveLength(1);
+    expect(conflictCheck.details.conflicts[0].conflictType).toBe('migration_conflict');
 
     // acknowledge：open → acknowledged（已有人协调，与 claimable 列表同口径，不再阻断）
     const acked = await request(app)
@@ -212,11 +247,27 @@ describe('冲突生命周期闭环（R2 P1：resolve 端点 / claim 阻断 / don
 
     const denied = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH).send({});
     expect(denied.status).toBe(409);
-    expect(denied.body.details.blockingIssues.length).toBe(1);
-    expect(denied.body.details.blockingIssues[0].issueId).toBe(critical.body.id);
+    expect(denied.body.details.missingConditions).toContain('critical_issues_closed');
+    const issueCheck = denied.body.details.checks.find(
+      (check: { code: string }) => check.code === 'critical_issues_closed',
+    );
+    expect(issueCheck.details.issues).toHaveLength(1);
+    expect(issueCheck.details.issues[0].issueId).toBe(critical.body.id);
 
-    // 了结 critical（wont_fix）后，仅剩 high → 可领取
+    // 仅伪造终态不能绕过 Gate；必须同时存在可信风险接受记录。
     await getPool().query(`UPDATE issues SET status = 'wont_fix' WHERE id = $1`, [critical.body.id]);
+    const statusOnly = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH).send({});
+    expect(statusOnly.status).toBe(409);
+    await getPool().query(
+      `INSERT INTO issue_risk_acceptances (
+         issue_id, verdict, reason, accepted_by_account_id
+       )
+       SELECT $1, 'wont_fix', '测试夹具：项目 Owner 已接受该风险', member.account_id
+         FROM project_members member
+        WHERE member.project_id = $2 AND member.role = 'owner'
+        LIMIT 1`,
+      [critical.body.id, projectId],
+    );
     const claimed = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH).send({});
     expect(claimed.status).toBe(200);
   });
@@ -227,8 +278,9 @@ describe('冲突生命周期闭环（R2 P1：resolve 端点 / claim 阻断 / don
     const { feature, task, contextSnapshotId } = await prepareInProgressTask(app, projectId, reviewer, 'cf-done', {
       impactAreas: impact,
     });
-    // 对手任务（draft 即可）：与 in_progress 的主任务同 API → same_api_modify(open)
-    const rival = await createTask(app, projectId, [feature.id], { title: 'cf-done-对手', impactAreas: impact });
+    // 对手任务使用独立功能点，避免把无 ChangeSet 的对手混入主功能点 development 证据。
+    const rivalFeature = await preparedFeatureId('cf-done-rival');
+    const rival = await createTask(app, projectId, [rivalFeature], { title: 'cf-done-对手', impactAreas: impact });
     const open = (await listConflicts()).filter(
       (c) => c.conflictType === 'same_api_modify' && c.taskIds.includes(task.id) && c.taskIds.includes(rival.id),
     );
@@ -239,14 +291,28 @@ describe('冲突生命周期闭环（R2 P1：resolve 端点 / claim 阻断 / don
     const review = await request(app)
       .post('/api/v1/reviews')
       .set(reviewer.auth)
-      .send({ targetType: 'changeset', targetId: cs.id, targetVersion: 1, status: 'approved' });
+      .send({ reviewRoundId: cs.reviewRound.id, status: 'approved' });
     expect(review.status).toBe(201);
-    const tc = await createTestCase(app, reviewer, task.id, { title: 'cf-done 用例' });
+    await approveFeatureStage(app, reviewer, feature.id, 'development');
+    const tc = await createTestCase(app, tester, task.id, { title: 'cf-done 用例' });
     const run = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
-      .set(reviewer.auth)
+      .set(tester.auth)
       .send({ testCaseId: tc.id, changesetId: cs.id, status: 'passed', actualResult: '通过' });
     expect(run.status).toBe(201);
+
+    // acceptance 只允许没有 open 冲突的证据；acknowledged 冲突仍由 task complete 自动收口。
+    const unresolved = (await listConflicts()).filter((conflict) => conflict.taskIds.includes(task.id));
+    expect(unresolved.length).toBeGreaterThan(0);
+    for (const conflict of unresolved) {
+      const acknowledged = await request(app)
+        .post(`/api/v1/conflicts/${conflict.id}/acknowledge`)
+        .set(reviewer.auth)
+        .send({ note: '已协调，待主任务完成时自动收口' });
+      expect(acknowledged.status).toBe(200);
+    }
+    await approveFeatureStage(app, reviewer, feature.id, 'verification');
+    await approveFeatureStage(app, reviewer, feature.id, 'acceptance');
     const done = await request(app).post(`/api/v1/tasks/${task.id}/complete`).set(DEV_AUTH);
     expect(done.status).toBe(200);
 

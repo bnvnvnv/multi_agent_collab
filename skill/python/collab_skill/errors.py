@@ -124,7 +124,7 @@ class TaskAlreadyClaimedError(CollabError):
 
 
 class LeaseExpiredError(CollabError):
-    """409 LEASE_EXPIRED / ENVIRONMENT_LEASE_EXPIRED：租约已过期，重新 claim 成功后再继续。"""
+    """409 LEASE_EXPIRED / WORK_ASSIGNMENT_LEASE_EXPIRED / ENVIRONMENT_LEASE_EXPIRED：租约已过期，重新 claim。"""
 
 
 class ContextStaleError(CollabError):
@@ -137,7 +137,7 @@ class ContextStaleError(CollabError):
 
 
 class SelfReviewForbiddenError(CollabError):
-    """403 SELF_REVIEW_FORBIDDEN：不得测试/评审/approve 自己提交的内容，换评审人。"""
+    """403 SELF_REVIEW_FORBIDDEN：不得测试或评审自己提交的内容，换评审人。"""
 
 
 class EnvironmentNotAvailableError(CollabError):
@@ -172,6 +172,7 @@ CODE_TO_ERROR = {
     "INVALID_STATE_TRANSITION": InvalidStateError,
     "TASK_ALREADY_CLAIMED": TaskAlreadyClaimedError,
     "LEASE_EXPIRED": LeaseExpiredError,
+    "WORK_ASSIGNMENT_LEASE_EXPIRED": LeaseExpiredError,
     "ENVIRONMENT_LEASE_EXPIRED": LeaseExpiredError,
     "CONTEXT_STALE": ContextStaleError,
     "SELF_REVIEW_FORBIDDEN": SelfReviewForbiddenError,

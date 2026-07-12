@@ -1,6 +1,6 @@
 # API 设计说明
 
-> 版本：v0.2
+> 版本：v0.3
 
 ## 1. API 原则
 
@@ -12,17 +12,16 @@
 - CRUD 和 workflow API 分离；
 - Agent 使用聚合 Context API；
 - 所有关键写操作写入 TimelineEvent；
-- 所有创建操作返回 `201`，所有操作定义 `400/401/403/404/409` 错误响应（统一 ErrorResponse，含 code/message/details）。
+- 所有创建操作返回 `201`，所有操作定义 `400/401/403/404/409` 错误响应（统一 ErrorResponse，含 code/message/details）；
+- 评审结论必须通过 `ReviewRound` 绑定不可变 Revision；
+- 任务评审、领取和完成共享服务端 Gate，并可通过查询接口解释失败原因。
 
 ## 2. 请求头与鉴权
 
-鉴权只走 `Authorization` 头：API Key 仅通过 `Authorization: Bearer <API_KEY>` 传递，禁止通过查询参数或自定义头传 key。浏览器端 SSE（EventSource 无法携带 Authorization 头）必须先调用 `POST /events/stream-token` 换取一次性短时 token 再订阅。服务端 actor 记录 `account_id + api_key_id + agent_identity_id`，响应只返回展示身份，不返回裸 key。
+Agent/SDK 鉴权只走 `Authorization` 头：API Key 仅通过 `Authorization: Bearer <API_KEY>` 传递，禁止通过查询参数或自定义头传 key。浏览器先通过 `POST /sessions` 把 Human API Key 换成 HttpOnly Session Cookie，非安全方法同时发送 CSRF Cookie 对应的 `X-CSRF-Token`。浏览器端 SSE 必须先调用 `POST /events/stream-token` 换取一次性短时 token。服务端 actor 只信任凭证绑定的 `account_id + api_key_id + agent_identity_id`；`X-Agent-*` 不是身份或授权来源。
 
 ```http
 Authorization: Bearer <API_KEY>
-X-Agent-Name: local-dev-agent
-X-Agent-Role: developer
-X-Agent-Version: 0.1.0
 X-Request-Id: <uuid>
 Idempotency-Key: <uuid>
 ```
@@ -91,6 +90,12 @@ POST/GET /tasks/{id}/test-runs
 POST /tasks/{id}/dependencies
 POST /test-runs/{id}/evidences
 POST /reviews
+GET /review-rounds/current?targetType=&targetId=&targetStage=
+GET /features/{id}/stages/{stage}/review-summary
+GET /features/{id}/stages/{stage}/gate
+GET /review-rounds/{reviewRoundId}/feature-stage-context
+GET /tasks/{id}/gates
+GET /agent/work-queue
 POST/GET /issues、GET /issues/{id}
 POST/GET /change-requests、GET /change-requests/{id}
 /decisions
@@ -101,13 +106,19 @@ POST/GET /change-requests、GET /change-requests/{id}
 用于状态流转。
 
 ```text
-/requirements/{id}/submit-review
-/requirements/{id}/approve
-/design-docs/{id}/submit-review
-/design-docs/{id}/approve
-/contracts/{id}/freeze
-/tasks/{id}/submit-review
-/tasks/{id}/approve
+/requirements/{id}/submit-review        （返回当前 Revision 的 open Review Round）
+/features/{id}/stages/{stage}/submit-review
+                                            （服务端固化阶段事实快照；targetType=feature，targetId 为真实 Feature id）
+/features/{id}/stages/{stage}/issues/{issueId}/remediate
+                                            （贡献者声明整改并固化当前证据 hash；Issue 进入 fixing）
+/features/{id}/stages/{stage}/issues/{issueId}/verify-remediation
+                                            （独立主体复核同一整改快照；通过后仍须重新提交原阶段评审）
+/design-docs/{id}/submit-review         （返回当前 Revision 的 open Review Round）
+/design-docs/{id}/freeze
+/contracts/{id}/submit-review           （Contract 独立评审）
+/contracts/{id}/freeze                  （返回活动 Contract Baseline，不增加 version）
+/tasks/{id}/submit-review               （review Gate 要求至少一个非 read 的有效 path ImpactArea）
+/reviews                                （携带 reviewRoundId；非 commented 结论关闭轮次并流转目标）
 /tasks/{id}/claim
 /tasks/{id}/start
 /tasks/{id}/release
@@ -115,6 +126,10 @@ POST/GET /change-requests、GET /change-requests/{id}
 /tasks/{id}/changesets      （即提交 ChangeSet，替代旧的 /tasks/{id}/submit-changeset）
 /tasks/{id}/complete
 /tasks/{id}/reopen
+/agent/work-queue/claim-next
+/agent/work-queue/assignments/{assignmentId}/complete
+/agent/work-queue/assignments/{assignmentId}/heartbeat
+/agent/work-queue/assignments/{assignmentId}/release
 /issues/{id}/resolve
 /issues/{id}/verify
 /issues/{id}/close
@@ -124,6 +139,91 @@ POST/GET /change-requests、GET /change-requests/{id}
 /change-requests/{id}/implement
 /change-requests/{id}/close
 ```
+
+Feature 主流程阶段评审使用 `feature_stage_revisions`，stage 固定为
+`feature/design/development/verification/acceptance`。Revision 保存服务端观察到的结构化事实快照、
+`evidence_hash`、提交人 principal 三元组，以及前序有效批准轮次。ReviewRound 使用真实
+`target_type=feature + target_id=Feature.id + target_stage`；不得以 `design_phase:*` 等 Canvas synthetic id
+作为目标。评审打回生成关联到原 Feature 和 Review 的 Issue，但不修改 Feature 状态，也不创建主画布节点。
+`latestApprovedFeatureStage` 只有在最新轮次 approved、证据 hash 未过期且前序批准链仍一致时才通过，供后续
+设计领取、验证、验收和完成命令作为服务端门禁复用。
+
+阶段顺序及证据口径固定如下：
+
+1. `feature`：关联 Requirement 当前 Revision 已评审通过，功能点事实完整；
+2. `design`：DesignDoc 与每个 Contract 先分别完成自身评审，随后冻结 DesignDoc，并为每个 Contract
+   冻结活动 Baseline；全部事实齐备后才提交 Feature `design` 阶段评审；
+3. `development`：Feature 下全部开发工作项均有当前 ChangeSet、可信 Git Verification、commit 和已批准
+   代码评审后，才提交阶段评审；批准有效后才能创建 TestRun；
+4. `verification`：每个工作项至少有 required TestCase，且当前 ChangeSet 上每个 required TestCase 的
+   最新 TestRun 均通过后提交；批准有效后才开放完整验收；
+5. `acceptance`：全部工作项完成证据门、high/critical Issue 与冲突检查通过后，由验收 Agent 提交，
+   再由独立评审人批准；只有当前 acceptance 批准有效时，任务和上层需求才允许完成。
+
+`GET .../gate` 只回答“前序阶段批准是否允许进入该阶段”，不能证明本阶段证据已完整。
+`submit-review` 会在事务中重新计算本阶段 Evidence Gate 并固化快照。`review-summary.review.latestStatus`
+仅是数据库中最新轮次的历史结论；自动化必须读取 `isCurrent`、`effectiveStatus` 和 `invalidReason`，
+不得把已因证据变化或前序批准变化而变成 `stale` 的 approved 当成放行凭证。
+
+独立评审人先调用 `GET /review-rounds/{reviewRoundId}/feature-stage-context` 读取 Review Round 绑定的
+不可变 snapshot、hash 与 contributors，再通过 `POST /reviews` 给出结论。阶段 Issue 的修复者调用
+`remediate` 固化整改快照，另一隔离主体调用 `verify-remediation`；若期间证据变化，复核会 fail closed。
+复核通过只解决该 Issue，不恢复旧 Review Round，贡献者必须在同一个 Feature/stage 上创建新轮次。
+
+Agent 工作池中 `workType` 只是工种，`test` 与 `acceptance` 不能直接决定领域动作。服务端在
+`WorkItem.extra.assignmentKind` 返回以下精确职责：
+
+| assignmentKind | workType | 目标 | 回执前必须完成 |
+|---|---|---|---|
+| `task_test` | `test` | Task | 持有人为当前 ChangeSet 创建 required TestCase 或提交 TestRun，且全部 required 最新结果通过 |
+| `verification_stage_close` | `test` | Feature | 持有人提交 Feature verification Review Round；回执不等待评审结论 |
+| `acceptance_stage_close` | `acceptance` | Feature | 持有人提交 Feature acceptance Review Round；回执不等待评审结论 |
+| `task_complete` | `acceptance` | Task | acceptance 摘要仍 current/approved 后调用 `complete_task`，Task 已为 done |
+
+正常执行顺序为：逐 Task 领取 `task_test`、补齐测试领域证据并完成回执；领取 Feature
+`verification_stage_close`、提交阶段评审并完成回执；独立 reviewer 批准；领取 Feature
+`acceptance_stage_close`、提交阶段评审并完成回执；独立 reviewer 批准且摘要
+`isCurrent=true/effectiveStatus=approved`；最后逐 Task 领取 `task_complete`，执行 `complete_task` 后显式
+完成 assignment。`complete_work_assignment` 只是验证并关闭执行回执，不能替代阶段评审、独立批准或
+Task workflow command。
+
+非开发 assignment 也是有界租约。长耗时工作必须调用
+`POST /agent/work-queue/assignments/{assignmentId}/heartbeat` 续期；命令只允许领取时的精确
+Account/API Key/Agent Principal 调用，并重新检查对应工种能力。每次成功续期都以当前时间重新计算
+`expiresAt`，写入 `work.heartbeat` Timeline/Audit，并受 `Idempotency-Key` 保护。已过期、completed 或
+released 的 assignment 不能续期；过期后必须从工作池重新领取，禁止复活历史占用。
+
+工作池 readiness 以当前领域 evidence 为事实源，并额外检查前序工作是否仍被 active assignment 占用：
+verification 收口检查同 Feature 的 Task `task_test`，acceptance 收口检查 Feature
+`verification_stage_close`，Task 最终完成检查其 Feature `acceptance_stage_close`。存在有效租约时返回
+`blockedBy.code=PRIOR_WORK_ASSIGNMENT_ACTIVE`；assignment 完成、主动释放或租约过期后该占用解除，并按
+当前 evidence 重新开放。服务端不要求存在历史 completed receipt，客户端也不得用回执历史替代 evidence。
+
+项目自定义 `test` / `acceptance` prompt 建议保留 `{{instructions}}`，由服务端在该位置注入四类职责的
+强制步骤；若模板遗漏占位符，runtime 必须把渲染后的“系统强制执行步骤”追加到 prompt 末尾，不能让
+自定义模板静默覆盖安全流程。`item.extra.assignmentKind` 始终是机器可判定职责，prompt 不是协议真源。
+
+Issue 命令不接受仅由客户端自报的修复/验证结论：
+
+- Issue 的非手工来源与业务链接只接受受支持的对象类型，且目标必须真实存在并与 Issue
+  属于同一项目；应用层和数据库触发器共同强制该约束；
+- `resolve` 必须提交非空 `resolution`，以及已通过服务端 Git 验证的 `fixedChangesetId`
+  或至少一条可信 `evidenceRefs`；
+- `verify` 必须由独立执行者提交 `passed` 与至少一条 `evidenceRefs`，执行证据须晚于当前
+  Resolution 且结论一致；high/critical 必须包含已验签且未撤销的 Runner 证据。缺失该证据时
+  返回 409 `TRUSTED_EXECUTION_EVIDENCE_REQUIRED`，`details.requiredEvidence` 给出结果、时间和
+  ChangeSet 锚点，`details.nextActions` 给出生成 Runner 证据并重试 verify 的 API；
+- 修复与复验证据的权威范围只由 Issue 来源和业务链接推导；`fixedChangesetId`、Resolution
+  证据和 Verification 证据均不得反向扩张任务、ChangeSet 或测试用例范围；
+- Issue 保存 append-only 严重级历史和 `maxSeverity`。任务 Gate 与 high/critical 可信证据
+  规则使用历史最高级，不能通过先降级绕过；历史曾为 high/critical 的降级仅允许 human
+  maintainer/owner 通过浏览器会话执行并填写理由；
+- high/critical 的修复声明人与复验人必须属于不同 Account，切换 API Key 或 Agent Identity
+  不构成职责分离；
+- `passed=true` 只进入 verified，随后显式 `close`；close 会重新检查当前 Resolution 的
+  trusted passed verification；
+- `wont_fix` / `duplicate` / `invalid` 必须由治理角色提交枚举 `reason` 与非空 `note`，
+  服务端持久化结构化 RiskAcceptance，不把普通状态字段更新当成风险接受。
 
 ### 4.3 Agent API
 
@@ -136,6 +236,28 @@ POST/GET /change-requests、GET /change-requests/{id}
 /agent/requirements/{requirementId}/context
 /agent/issues/open
 ```
+
+### 4.3.1 Review Round 与 Gate
+
+`submit-review` 不直接批准对象，而是为对象当前不可变 Revision 创建唯一的 open `ReviewRound`，并在响应的 `reviewRound` 字段返回其 id、Revision id/number 与轮次号。评审人调用：
+
+```http
+POST /reviews
+Content-Type: application/json
+
+{"reviewRoundId":"...","status":"approved|changes_requested|rejected|commented"}
+```
+
+`reviewRoundId` 是权威目标；兼容的 targetType/targetId/targetVersion 如同时提供必须一致。`commented` 只追加意见，不关闭轮次；其余结论关闭轮次并由服务端推进需求、设计、Contract、任务或 ChangeSet。四类旧 direct approve 端点不存在。
+
+Requirement、DesignDoc、Contract、Task 的负面 Review 自动生成 Issue。目标必须先产生更新的不可变
+Revision 才能重提；新 ReviewRound 以 `remediationIssueIds` / `remediationIssueCount` 固化同目标较旧
+负面 Review 的待整改 Issue。若新轮独立评审 approved，服务端在同一事务中以新 Revision/hash 作为
+Resolution 证据、以 approved Review 作为 trusted Verification 证据，并按 resolved → verified → closed
+记录 Timeline 后关闭这些 Issue；若新轮再次 changes_requested/rejected，旧 Issue 保持未关闭并为当前
+负面 Review 新建 Issue。Feature 阶段聚合评审继续使用其专用阶段快照整改协议，ChangeSet 使用代码/执行证据协议。
+
+`GET /tasks/{id}/gates` 返回 `review`、`claim`、`completion` 三组相同结构的裁决：`passed`、逐项 `checks` 和 `missingConditions`。命令端点与 Agent next-actions 使用同一 Gate 实现，调用方不得自行复制一套放行规则。
 
 ### 4.4 Graph API
 
@@ -220,6 +342,10 @@ POST /test-runs/reproduce                      （使用复现包重放测试，
 | ENVIRONMENT_NOT_AVAILABLE | 无可用测试环境或环境已被领取 |
 | ENVIRONMENT_LEASE_EXPIRED | 测试环境租约已过期（需重新领取或心跳续期） |
 | CREDENTIALS_ALREADY_ISSUED | 本租约周期内环境凭证已领取（一次性获取，重复调用返回 409） |
+| TRUSTED_RUNNER_NAME_CONFLICT | 同项目已存在大小写/首尾空白归一后同名的 active Trusted Runner（409） |
+| RUNNER_SIGNING_KEY_CONFLICT | Ed25519 公钥已绑定其他 Trusted Runner，必须生成新 key pair（409） |
+| TRUSTED_RUNNER_REGISTRATION_CONFLICT | Runner 注册发生其他唯一性冲突（409，不返回数据库约束或凭据） |
+| TRUSTED_EXECUTION_EVIDENCE_REQUIRED | high/critical Issue 缺少已验签、未撤销且满足当前 Resolution 锚点的 Runner 复验证据（409） |
 
 ## 6. 状态命令示例
 
@@ -235,7 +361,8 @@ POST /api/v1/tasks/{taskId}/claim
 - 没有有效租约；
 - 依赖任务已完成；
 - 没有阻塞 Issue；
-- 没有严重冲突。
+- 没有严重冲突；
+- 所有任务 Contract 链接仍指向对应 Contract 的当前 active Baseline。
 
 成功后：
 
@@ -254,10 +381,11 @@ POST /api/v1/tasks/{taskId}/complete
 
 - 最新 ChangeSet 有效；
 - Required TestRun 均通过；
-- 代码 Review approved；
-- 无 open high/critical Issue；
+- ChangeSet 当前 Review Round approved；
+- 所有关联 Issue 均已通过可信复验关闭，或存在授权治理角色的结构化 RiskAcceptance；
 - ContextSnapshot 未过期；
-- 依赖任务完成。
+- 依赖任务完成；
+- Contract Baseline 仍有效。
 
 成功后：
 

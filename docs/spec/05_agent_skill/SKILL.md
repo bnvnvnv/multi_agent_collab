@@ -83,12 +83,29 @@ Agent 必须遵守：
 8. 不允许修改任务边界外内容，除非创建 Change Request。
 9. 提交代码后必须调用 `submit_changeset`。
 10. 测试必须绑定 ChangeSet。
-11. 评审必须绑定目标版本。
+11. 评审必须使用 submit-review 返回的 `reviewRoundId`，由轮次绑定不可变 Revision。
 12. 测试失败或评审不通过后，必须读取 Issue 并修复。
 13. 不允许直接声明任务完成；必须调用 `complete_task` 并由服务端检查。
-14. 需求完成必须由系统根据所有任务状态汇总。
+14. 需求完成必须由系统根据所有任务状态和 Feature `acceptance` 阶段的当前有效批准汇总。
+15. Feature 五阶段只能按 `feature → design → development → verification → acceptance` 推进；每阶段提交前先补齐该阶段事实证据。
+16. 阶段自动化不得只看历史 `latestStatus`；必须同时确认 `isCurrent=true` 且 `effectiveStatus=approved`。
+17. test/acceptance 工作领取后必须校验 `item.extra.assignmentKind`；四类工作回执不能互相替代，也不能替代阶段评审或 `complete_task`。
+18. 阶段放行以领域 evidence 为事实源；`PRIOR_WORK_ASSIGNMENT_ACTIVE` 只阻塞尚在有效租约中的前序占用，
+    完成、释放或过期后重新查询队列，不得要求历史 completed 回执。
+19. 可复制 prompt 不是职责真源；项目自定义 test/acceptance 模板遗漏 `{{instructions}}` 时服务端会追加
+    强制步骤，Agent 无论如何都必须按 `item.extra.assignmentKind` 选择命令。
 
 ## 6. Skill 方法映射表
+
+### 6.0 可信 Agent 身份
+
+| 方法名 | HTTP 端点 | 何时调用 |
+| --- | --- | --- |
+| `create_agent_identity(name, role)` | `POST /agent-identities` | 账户 Principal 创建可信 Agent 身份 |
+| `list_agent_identities()` | `GET /agent-identities` | 查询当前账户的 Agent 身份 |
+| `create_agent_api_key(agent_id, name, scopes, project_ids, expires_at)` | `POST /agent-identities/{agentId}/api-keys` | 签发绑定身份且限定显式项目 allowlist 的最小权限 Key |
+| `assign_project_agent_role(project_id, agent_id, role)` | `POST /projects/{projectId}/agent-roles` | 项目管理员分配 Agent 项目角色 |
+| `list_project_agent_roles(project_id)` | `GET /projects/{projectId}/agent-roles` | 核对项目 Agent 角色绑定 |
 
 ### 6.1 项目和仓库
 
@@ -107,8 +124,7 @@ Agent 必须遵守：
 | `get_requirement(requirement_id)` | `GET /requirements/{id}` | 读取单个需求 |
 | `list_requirements(project_id, status=None)` | `GET /requirements` | 查询项目需求列表 |
 | `update_requirement(requirement_id, version, markdown, structured_json)` | `PATCH /requirements/{id}` | 带 version 更新需求 |
-| `submit_requirement_for_review(requirement_id)` | `POST /requirements/{id}/submit-review` | 需求编写完成后进入评审状态 |
-| `approve_requirement(requirement_id)` | `POST /requirements/{id}/approve` | 评审人（人类或被授权评审 Agent）批准需求 |
+| `submit_requirement_for_review(requirement_id)` | `POST /requirements/{id}/submit-review` | 进入评审并返回绑定当前 Revision 的 Review Round |
 | `get_requirement_context(requirement_id)` | `GET /agent/requirements/{requirementId}/context` | 编写设计前拉取需求完整上下文 |
 
 ### 6.3 功能点
@@ -119,6 +135,12 @@ Agent 必须遵守：
 | `list_features(project_id, requirement_id=None)` | `GET /features` | 查询功能点列表 |
 | `get_feature(feature_id)` | `GET /features/{id}` | 读取单个功能点 |
 | `update_feature(feature_id, version, markdown, structured_json)` | `PATCH /features/{id}` | 带 version 更新功能点 |
+| `submit_feature_stage_review(feature_id, stage)` | `POST /features/{id}/stages/{stage}/submit-review` | 本阶段事实齐备后固化快照并创建 Review Round |
+| `get_feature_stage_review_summary(feature_id, stage)` | `GET /features/{id}/stages/{stage}/review-summary` | 查询最新 `latestReviewRoundId`、历史结论及当前有效状态；流程判断使用 `isCurrent/effectiveStatus` |
+| `get_feature_stage_gate(feature_id, stage)` | `GET /features/{id}/stages/{stage}/gate` | 开始该阶段工作前查询前序批准门禁；不代表本阶段证据已齐 |
+| `get_feature_stage_review_context(review_round_id)` | `GET /review-rounds/{id}/feature-stage-context` | 独立评审人读取轮次绑定的不可变 snapshot、hash 与 contributors |
+| `remediate_feature_stage_issue(feature_id, stage, issue_id, note)` | `POST /features/{id}/stages/{stage}/issues/{issueId}/remediate` | 贡献者修复打回问题后声明整改并固化当前证据 hash |
+| `verify_feature_stage_issue_remediation(feature_id, stage, issue_id, remediation_id, passed, note=None)` | `POST /features/{id}/stages/{stage}/issues/{issueId}/verify-remediation` | 由独立主体复核同一整改快照；通过后仍需重提原阶段评审 |
 
 ### 6.4 设计和契约
 
@@ -128,23 +150,25 @@ Agent 必须遵守：
 | `list_design_docs(project_id, status=None)` | `GET /design-docs` | 查询设计文档列表 |
 | `get_design_doc(design_doc_id)` | `GET /design-docs/{id}` | 读取单个设计文档 |
 | `update_design_doc(design_doc_id, version, markdown, structured_json)` | `PATCH /design-docs/{id}` | 带 version 更新设计 |
-| `submit_design_for_review(design_doc_id)` | `POST /design-docs/{id}/submit-review` | 设计完成后进入评审状态 |
-| `approve_design(design_doc_id)` | `POST /design-docs/{id}/approve` | 评审人批准设计 |
+| `submit_design_for_review(design_doc_id)` | `POST /design-docs/{id}/submit-review` | 进入评审并返回绑定当前 Revision 的 Review Round |
+| `freeze_design(design_doc_id)` | `POST /design-docs/{id}/freeze` | Design Review Round approved 后冻结设计；不级联 Contract |
 | `create_contract(project_id, design_doc_id, contract_type, name, schema_json, markdown)` | `POST /contracts` | 设计中定义 API/Data/Page/Job 契约 |
 | `list_contracts(project_id, status=None)` | `GET /contracts` | 查询契约列表 |
 | `get_contract(contract_id)` | `GET /contracts/{id}` | 读取单个契约 |
-| `freeze_contract(contract_id)` | `POST /contracts/{id}/freeze` | 设计评审通过后冻结契约 |
+| `get_contract_baseline(contract_baseline_id)` | `GET /contract-baselines/{id}` | 按 Task/Context 中的 Baseline id 读取不可变详情与 contentHash |
+| `submit_contract_for_review(contract_id)` | `POST /contracts/{id}/submit-review` | Contract 独立提交评审并返回 Review Round |
+| `freeze_contract(contract_id)` | `POST /contracts/{id}/freeze` | Contract 自身 Review Round approved 后创建 active Baseline；返回 baseline 且不增加 version |
 
 ### 6.5 任务
 
 | 方法名 | HTTP 端点 | 何时调用 |
 | --- | --- | --- |
-| `create_task(project_id, requirement_ids, feature_ids, design_doc_ids, title, goal, boundary, impact_areas, completion_criteria)` | `POST /tasks` | 基于冻结契约拆分任务 |
+| `create_task(project_id, requirement_ids, feature_ids, design_doc_ids, title, goal, boundary, impact_areas, completion_criteria, contract_baseline_ids=None)` | `POST /tasks` | `contract_baseline_ids` 只传冻结返回的 Baseline id；客户端序列化为 `{contractBaselineId}` |
 | `get_split_suggestions(design_doc_id, strategy="auto")` | `POST /design-docs/{designId}/suggest-split` | 拆任务前请求任务拆分建议（策略与响应见 `02_architecture/09_TASK_SPLITTING_DESIGN.md`） |
-| `submit_task_for_review(task_id)` | `POST /tasks/{id}/submit-review` | 任务定义完成后进入评审状态 |
-| `approve_task(task_id)` | `POST /tasks/{id}/approve` | 评审人批准任务，任务进入 ready |
+| `get_task_gates(task_id)` | `GET /tasks/{id}/gates` | 查看 review/claim/completion 的服务端逐项裁决 |
+| `submit_task_for_review(task_id)` | `POST /tasks/{id}/submit-review` | Review Gate 通过后返回当前 Task Revision 的 Review Round |
 | `add_task_dependency(task_id, depends_on_task_id)` | `POST /tasks/{id}/dependencies` | 声明任务依赖 |
-| `list_claimable_tasks(project_id)` | `GET /tasks?status=ready` | 开发 Agent 找可领取任务 |
+| `list_claimable_tasks(project_id)` | `GET /agent/tasks/claimable?projectId=...` | 开发 Agent 找通过 Claim Gate 的可领取任务 |
 | `claim_task(task_id, lease_minutes=120)` | `POST /tasks/{id}/claim` | 领取任务并获得租约 |
 | `start_task(task_id)` | `POST /tasks/{id}/start` | 开始开发（claimed → in_progress） |
 | `heartbeat_lease(task_id)` | `POST /tasks/{id}/lease/heartbeat` | 长任务每 30 分钟续租，防止租约过期 |
@@ -152,14 +176,39 @@ Agent 必须遵守：
 | `reopen_task(task_id, reason)` | `POST /tasks/{id}/reopen` | 重开已完成任务（done → ready，需重新 claim） |
 | `get_task(task_id)` | `GET /tasks/{id}` | 读取任务当前状态和版本 |
 | `complete_task(task_id)` | `POST /tasks/{id}/complete` | 所有检查通过后请求服务端判定完成 |
-| `get_context_package(task_id)` | `GET /agent/tasks/{taskId}/context-package` | 开发/测试/评审前拉取任务上下文包 |
-| `get_next_actions(project_id=None, task_id=None)` | `GET /agent/tasks/next-actions` | 不确定下一步时、以及提交后按打回感知协议轮询 |
+| `get_context_package(task_id)` | `GET /agent/tasks/{taskId}/context-package` | 开发/测试/评审前拉取上下文与 `runnerAttestations` 可信证据链 |
+| `get_next_actions(task_id)` | `GET /agent/tasks/{taskId}/next-actions` | 不确定下一步时、以及提交后按打回感知协议轮询 |
+
+#### 6.5.1 Agent 工作池
+
+| 方法名 | HTTP 端点 | 何时调用 |
+| --- | --- | --- |
+| `get_work_queue(project_id, work_types=None, readiness=None)` | `GET /agent/work-queue` | 获取服务端派生工作项；test/acceptance 必须读取 `item.extra.assignmentKind` |
+| `claim_next_work(project_id, work_types=None, target_id=None, ...)` | `POST /agent/work-queue/claim-next` | 使用队列项的 `workType + ref.id` 精确领取；后端不接受 assignmentKind 请求参数 |
+| `require_work_assignment_kind(work, expected_kind)` | 本地校验 | 领取后 fail-fast 校验四类精确职责；不发 HTTP 请求 |
+| `complete_work_assignment(assignment_id)` | `POST /agent/work-queue/assignments/{id}/complete` | 领域动作完成后显式关闭回执；命令会重新验证对应 outcome |
+| `heartbeat_work_assignment(assignment_id, lease_minutes=60)` | `POST /agent/work-queue/assignments/{id}/heartbeat` | 长耗时非开发工作续租；只允许精确持有人，过期后必须重新领取 |
+| `release_work_assignment(assignment_id)` | `POST /agent/work-queue/assignments/{id}/release` | 无法继续或种类不符时释放非开发工作占用 |
+
+工作池以当前领域 evidence 决定阶段是否可推进，并用 `PRIOR_WORK_ASSIGNMENT_ACTIVE` 阻止前序 assignment
+仍 active 时领取后续工作。assignment 完成、释放或过期后占用解除；服务端不把历史 receipt 作为业务门禁。
+预计执行时间可能超过 assignment 剩余 TTL 时，Agent 必须周期性调用 `heartbeat_work_assignment`。
+heartbeat 是幂等 workflow command，只延长仍 active 且未过期的本 Principal 占用，不代表完成任何领域动作。
+
+`assignmentKind` 仅允许以下精确值：
+
+| assignmentKind | 目标 | 职责与回执条件 |
+| --- | --- | --- |
+| `task_test` | Task | 创建/补充 required TestCase，对当前 ChangeSet 提交 TestRun；持有人有真实贡献且全部 required 最新结果通过后回执 |
+| `verification_stage_close` | Feature | 汇总所有 Task 测试证据，提交 verification Review Round 后立即回执；不自行批准 |
+| `acceptance_stage_close` | Feature | 完成功能点级验收并提交 acceptance Review Round 后立即回执；不自行批准 |
+| `task_complete` | Task | 确认所有关联 Feature acceptance 当前有效，调用 `complete_task` 成功后回执 |
 
 ### 6.6 开发提交
 
 | 方法名 | HTTP 端点 | 何时调用 |
 | --- | --- | --- |
-| `submit_changeset(task_id, context_snapshot_id, repository_id, branch, commits, diff_summary, changed_files, changed_areas, pull_request=None, ci_status=None)` | `POST /tasks/{taskId}/changesets` | 代码提交后登记 ChangeSet（唯一的 changeset 提交路径） |
+| `submit_changeset(task_id, context_snapshot_id, repository_id, branch, head_commit_sha, diff_summary, changed_areas=None, override_out_of_scope=False)` | `POST /tasks/{taskId}/changesets` | 提交真实 Git source ref/head；服务端从受信目标 ref 推导基线和 commits/changedFiles，并返回代码评审 `reviewRound.id` |
 | `list_changesets(task_id)` | `GET /tasks/{id}/changesets` | 查询任务的历史 ChangeSet |
 
 ### 6.7 测试
@@ -179,14 +228,21 @@ Agent 必须遵守：
 
 | 方法名 | HTTP 端点 | 何时调用 |
 | --- | --- | --- |
-| `submit_review(target_type, target_id, target_version, status, comments, comments_json=None)` | `POST /reviews` | 对需求/设计/任务/ChangeSet/TestRun 提交评审结论 |
+| `get_current_review_round(target_type, target_id, target_stage=None)` | `GET /review-rounds/current` | 恢复评审工作时查询目标当前唯一 open 轮次；Feature 必须传阶段，其他目标禁止传 |
+| `list_reviews(target_type, target_id, page=1, page_size=20, target_stage=None)` | `GET /reviews` | 查询目标评审记录；Feature 必须传阶段，其他目标禁止传 |
+| `submit_review(review_round_id, status, comments=None, comments_json=None)` | `POST /reviews` | 对 Review Round 绑定的 Requirement/Design/Contract/Task/ChangeSet Revision 提交结论 |
 | `create_issue(project_id, task_id, title, description, severity, source)` | `POST /issues` | 测试/评审发现问题时登记 Issue |
 | `list_issues(project_id, status=None)` | `GET /issues` | 查询 Issue 列表 |
 | `get_issue(issue_id)` | `GET /issues/{id}` | 读取 Issue 详情（打回后必读） |
 | `get_open_issues()` | `GET /agent/issues/open` | 拉取当前 Agent 相关的未解决 Issue |
-| `resolve_issue(issue_id, resolution)` | `POST /issues/{id}/resolve` | 修复完成后说明修复方式 |
-| `verify_issue(issue_id, passed, note)` | `POST /issues/{id}/verify` | 测试 Agent 验证修复；passed=false 时服务端置回 open |
-| `close_issue(issue_id)` | `POST /issues/{id}/close` | 验证通过后关闭 Issue |
+| `resolve_issue(issue_id, resolution, fixed_changeset_id=None, evidence_refs=None)` | `POST /issues/{id}/resolve` | 修复完成后绑定已验证 ChangeSet，或至少一条可信证据引用 |
+| `verify_issue(issue_id, passed, evidence_refs, note=None)` | `POST /issues/{id}/verify` | 独立测试 Agent 用执行证据验证修复；passed=false 时服务端置回 open |
+| `close_issue(issue_id, reason=None, note=None)` | `POST /issues/{id}/close` | verified 后显式关闭；风险裁决必须同时传枚举 reason 与非空 note |
+
+`evidence_refs` 的单项结构为 `{"type": "test_run", "id": "<uuid>"}`；`type` 仅允许
+`git_verification`、`runner_attestation`、`ci_run`、`test_run`、`changeset`。复验至少要有一条
+独立执行证据；high/critical Issue 必须使用通过服务端验签的 Runner 执行证据。客户端自报文本、
+普通日志或早于本次修复声明的执行结果均不能作为可信复验证据。
 
 ### 6.9 变更
 
@@ -201,7 +257,32 @@ Agent 必须遵守：
 | `implement_change_request(change_request_id)` | `POST /change-requests/{id}/implement` | 变更进入实施 |
 | `close_change_request(change_request_id)` | `POST /change-requests/{id}/close` | 变更实施完成后关闭 |
 
-### 6.10 协调和观测
+### 6.10 可信 Runner
+
+| 方法名 | HTTP 端点 | 何时调用 |
+| --- | --- | --- |
+| `set_project_ci_config(project_id, ci_required)` | `POST /projects/{projectId}/ci-config` | 项目管理员幂等切换 CI 门；开启时自动为既有可信 ChangeSet 补 Job |
+| `create_trusted_runner(...)` | `POST /projects/{projectId}/trusted-runners` | Human Owner 注册 Runner、公钥和短期专用 Key |
+| `list_trusted_runners(project_id)` | `GET /projects/{projectId}/trusted-runners` | Human Owner 核对 Runner 状态 |
+| `revoke_trusted_runner(runner_id)` | `DELETE /trusted-runners/{runnerId}` | Human Owner 撤销 Runner 及全部活动凭证 |
+| `claim_runner_job(lease_seconds=300)` | `POST /runner-jobs/claim` | Runner 原子领取不可变 CI/Acceptance Job；204 返回 `None` |
+| `heartbeat_runner_job(job_id, lease_seconds=300)` | `POST /runner-jobs/{jobId}/heartbeat` | 长任务续租 |
+| `get_runner_job_environment_credentials(job_id, nonce)` | `GET /runner-jobs/{jobId}/environment-credentials` | Acceptance Runner 一次性领取受管环境凭证 |
+| `build_runner_attestation_payload(job, *, exit_code, checks, artifact_hashes, ...)` | 本地 helper | 从 claim 绑定构造 exact payload；自动包装 `results`，并要求 `artifactHashes` 为 object |
+| `canonicalize_runner_payload(payload)` | 本地 helper | 按服务端规则生成待签名 canonical JSON UTF-8 bytes |
+| `build_runner_completion_request(key_id, payload, signer)` | 本地 helper | 调用 `sign(bytes)->64 raw bytes` 适配器并构造标准 Base64 completion body；不接收私钥 |
+| `complete_runner_job(job_id, key_id, payload, signature)` | `POST /runner-jobs/{jobId}/complete` | Runner 提交 Ed25519 签名 Attestation |
+
+Runner 必须严格执行 Job 中的 commit/specDigest/environment/expectedChecks，使用 claim 返回的 nonce，
+并对 canonical JSON payload 签名。Runner Key 不能调用普通 Human/Agent API；私钥永不上传平台。
+关闭再开启 CI 会生成新 `ciPolicyRevision` 和新 Job；Runner 不得缓存或重放旧 Job 的 nonce。
+
+本地 builder 的 `exit_code`、`checks`、`summary/logs/run_url/actual_result/failure_reason` 会放入
+payload 的 `results` object，调用方不得再套一层 `results`。`artifact_hashes` 即使为空也必须传 `{}`；
+列表、字符串和 `None` 在网络请求前失败。Signer 只能接收 canonical bytes 并返回 Ed25519 原始
+64 bytes；helper 不接收、缓存或打印私钥，且不得在日志中输出 nonce/canonical payload。
+
+### 6.11 协调和观测
 
 | 方法名 | HTTP 端点 | 何时调用 |
 | --- | --- | --- |
@@ -210,7 +291,8 @@ Agent 必须遵守：
 
 ## 7. 打回感知协议
 
-Agent 提交 ChangeSet 或调用任一 `submit_*_for_review` 后，不得假定会通过，必须按以下节奏轮询感知打回：
+Agent 提交 ChangeSet 或调用任一 `submit_*_for_review` 后，不得假定会通过。Task/ChangeSet 按以下节奏
+轮询 `get_next_actions`；Feature 阶段则轮询 `get_feature_stage_review_summary`：
 
 1. 提交后调用 `get_next_actions` 开始轮询；
 2. 轮询间隔：建议初始 30 秒，指数退避（30s → 1m → 2m → 4m），上限 5 分钟；
@@ -220,6 +302,10 @@ Agent 提交 ChangeSet 或调用任一 `submit_*_for_review` 后，不得假定�
    - 然后进入修复流程（完整序列见 `01_AGENT_WORKFLOW_PROTOCOL.md` §2.8）；
 4. 打回后租约仍然有效（任务回到 in_progress），无需重新 claim；
 5. 长时间轮询期间，仍须按租约协议每 30 分钟调用 `heartbeat_lease`。
+
+Feature 阶段返回 `changes_requested/rejected` 时，读取该阶段关联 Issue。贡献者修复事实后调用
+`remediate_feature_stage_issue`，由另一隔离主体调用 `verify_feature_stage_issue_remediation`。复核通过只把
+Issue 置为 verified；必须再次调用 `submit_feature_stage_review` 创建新轮次，并等待新轮次批准。
 
 ## 8. Agent 工作模式
 
@@ -234,23 +320,36 @@ Agent 提交 ChangeSet 或调用任一 `submit_*_for_review` 后，不得假定�
 2. 整理 Markdown；
 3. 生成 structured_json；
 4. 调用 create_requirement；
-5. 提交评审或等待用户确认（approve 由评审人调用 approve_requirement）。
+5. submit_requirement_for_review 并保存返回的 reviewRound.id，等待独立评审人 submit_review。
 
-### 8.2 设计 Agent
+### 8.2 功能点拆分 Agent
 
-输入：Requirement + Feature。  
-输出：DesignDoc + Contract。
+输入：已批准的 Requirement。
+输出：Feature。
 
 步骤：
 
 1. 获取需求上下文（get_requirement_context）；
-2. 拆功能点；
-3. 编写设计；
-4. 定义 API/Data/Page/Job Contract；
-5. 提交设计评审；
-6. 评审人 approve_design 后冻结 Contract。
+2. 按业务能力拆分 Feature，明确边界和验收标准并 create_feature；
+3. submit_feature_stage_review(feature_id, "feature")；
+4. 独立评审人读取阶段上下文并批准；
+5. 确认摘要 `isCurrent=true` 且 `effectiveStatus=approved` 后交给设计 Agent。
 
-### 8.3 开发 Agent
+### 8.3 设计 Agent
+
+输入：Requirement + 已通过 `feature` 阶段的 Feature。
+输出：DesignDoc + Contract。
+
+步骤：
+
+1. 确认 get_feature_stage_gate(feature_id, "design").allowed；
+2. 获取需求上下文并编写 DesignDoc，定义 API/Data/Page/Job Contract；
+3. DesignDoc submit-review → 独立批准 → freeze_design；
+4. 每个 Contract submit-review → 独立批准 → freeze_contract 获取 Baseline；
+5. 以上文档与契约全部冻结后，才 submit_feature_stage_review(feature_id, "design")；
+6. 独立评审人批准 Feature `design` 阶段后，才允许拆分和领取开发工作。Design 通过不级联批准 Contract。
+
+### 8.4 开发 Agent
 
 输入：Task。  
 输出：ChangeSet。
@@ -264,35 +363,54 @@ Agent 提交 ChangeSet 或调用任一 `submit_*_for_review` 后，不得假定�
 5. 本地开发（长任务每 30 分钟 heartbeat_lease）；
 6. 提交代码；
 7. submit_changeset；
-8. 按打回感知协议轮询 get_next_actions，进入测试/评审等待或修复流程。
+8. 等待 ChangeSet 代码评审批准并处理全部阶段 Issue；
+9. 同一 Feature 的全部开发工作项证据齐备后，由阶段收口执行者提交 `development` 阶段评审；
+10. 独立评审批准且摘要仍为 current 后，才进入 TestRun 执行。
 
-### 8.4 测试 Agent
+### 8.5 测试 Agent
 
 输入：Task + ChangeSet。  
-输出：TestCase + TestRun。
+输出：TestCase + TestRun + `task_test` 回执 + Feature verification Review Round。
 
 步骤：
 
-1. get_context_package；
-2. 按 repositories[].gitUrl + changeset.branch + commits[].sha 拉取被测代码；
-3. 根据验收标准生成测试；
-4. 执行测试；
-5. submit_test_run；
-6. 失败时提交复现信息（可用 submit_test_evidence 附证据）；
-7. 修复后重测，用 verify_issue(passed, note) 给出验证结论。
+1. 从工作池逐 Task 领取 `workType=test`，并 require `assignmentKind=task_test`；
+2. get_context_package，按 repositories[].gitUrl + 当前 ChangeSet commit 拉取被测代码；
+3. required TestCase 为 0 时先创建首批用例；对当前 ChangeSet 执行全部 required 用例并 submit_test_run；
+4. 失败走 Issue 修复/复验闭环；全部 required 最新结果通过后 complete 当前 `task_test` assignment；
+5. Feature 下所有 Task 测试 evidence 满足，且已有 active `task_test` 占用均完成、释放或过期后，领取目标为
+   该 Feature 的 `verification_stage_close`；
+6. 汇总证据并 submit_feature_stage_review(feature_id, "verification")；Review Round 创建成功后立即 complete 收口 assignment；
+7. 独立 reviewer 从 review 工作池领取该轮并批准；测试 Agent 不得自审；
+8. 确认 verification 摘要 `isCurrent=true/effectiveStatus=approved` 后，流程才开放 acceptance。
 
-### 8.5 评审 Agent
+### 8.6 评审 Agent
 
-输入：Design/Task/ChangeSet/TestRun。  
+输入：Design/Task/ChangeSet/TestRun/Feature Stage Review Round。
 输出：Review。
 
 步骤：
 
-1. 读取目标对象和版本；
-2. 检查契约、边界和证据（评审 ChangeSet 时须拉取指定 commit 的代码）；
-3. submit_review；
+1. 读取目标对象的 open Review Round 与其 revisionId/revisionNumber；Feature 阶段必须调用 `get_feature_stage_review_context`；
+2. 检查契约、边界、snapshot、evidenceHash 和 contributors（评审 ChangeSet 时须拉取指定 commit 的代码）；
+3. submit_review(review_round_id, status, ...)；
 4. 不通过时说明原因和修改建议；
-5. 被授权的评审 Agent 可对需求/设计/任务调用对应 approve 端点（approve 是独立于 submit_review 的动作）。
+5. approved 本身就是 `POST /reviews` 的 Review Round 结论，不存在额外 direct approve 端点。
+
+### 8.7 完整验收 Agent
+
+输入：Feature + 其下全部 Task、ChangeSet、测试和评审证据。
+输出：Feature `acceptance` 阶段 Review Round + 收口回执 + 每个 Task 的 `task_complete` 回执。
+
+步骤：
+
+1. verification 摘要 current/approved 后，领取目标为 Feature 的 `acceptance_stage_close`；
+2. 核对全部 Task 的当前 ChangeSet、代码评审、required 测试、完成证据、Issue 和冲突；
+3. submit_feature_stage_review(feature_id, "acceptance")；Review Round 创建成功后立即 complete 收口 assignment；
+4. 独立 reviewer 读取阶段上下文并 submit_review；验收 Agent 不得自审；
+5. 轮询摘要，只有 `isCurrent=true` 且 `effectiveStatus=approved` 才进入 Task 完成；
+6. 对 Feature 下每个 Task 分别领取 `assignmentKind=task_complete`，重新核对门禁并调用 complete_task；
+7. 每次 complete_task 成功后显式 complete 对应 assignment。评审打回时留在原阶段整改并重提，不创建新画布节点。
 
 ## 9. 禁止行为
 
@@ -306,7 +424,7 @@ Agent 禁止：
 - 对已冻结 Contract 直接修改；
 - 覆盖他人版本；
 - 忽略 high/critical Issue；
-- 测试、评审或 approve 自己提交的 ChangeSet/文档（服务端返回 SELF_REVIEW_FORBIDDEN）；
+- 测试或评审自己提交的 ChangeSet/文档 Revision（服务端返回 SELF_REVIEW_FORBIDDEN）；
 - 在系统外私自决定任务完成。
 
 ## 10. 推荐本地实现

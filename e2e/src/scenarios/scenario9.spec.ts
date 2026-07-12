@@ -2,7 +2,7 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import {
   newProject, call, ok, BASE_URL, openStream, SseStream,
-  createRequirement, createFeature, createDesignDoc,
+  createRequirement, approveRequirement, createFeature, approveFeatureStage, createDesignDoc,
 } from '../api.js';
 
 const openStreams: SseStream[] = [];
@@ -14,10 +14,12 @@ describe('场景 9：人类多人实时协作', () => {
   it('在线列表互见、A 保存文档 B 收到更新、A 拖拽节点 B 2 秒内同步、stream token 一次性', async () => {
     // 1. 用户 A、用户 B 打开同一需求画布
     const ctx = await newProject('s9');
-    const userA = { ...ctx.dev, agentName: undefined };
-    const userB = { ...ctx.reviewer, agentName: undefined };
+    const userA = ctx.owner;
+    const userB = ctx.humanReviewer;
     const requirement = await createRequirement(ctx, '实时协作需求');
     const feature = await createFeature(ctx, [requirement.id], '协作功能点');
+    await approveRequirement(ctx, requirement.id);
+    await approveFeatureStage(ctx, feature.id, 'feature');
     const design = await createDesignDoc(ctx, [feature.id], '协作设计文档');
     const canvas = ok(
       await call('GET', `/canvas?projectId=${ctx.projectId}&requirementId=${requirement.id}`, { actor: userA }),
@@ -40,14 +42,15 @@ describe('场景 9：人类多人实时协作', () => {
     const { stream: streamB } = await openStream(userB, ctx.projectId);
     openStreams.push(streamB);
 
-    // 2. 在线用户列表互相可见：A 的流收到 B 上线；B 的流收到 A（第二会话）上线
+    // 2. 在线用户列表互相可见：A 收到 B 的上线转换；B 的初始快照已包含先上线的 A。
+    // 同一身份打开第二个标签页不会重复产生 agent.online，避免在线状态闪烁。
     await streamA.waitFor(
       (e) => e.event === 'agent.online' && e.data?.accountId === userB.accountId,
     );
-    const { stream: streamA2 } = await openStream(userA, ctx.projectId);
-    openStreams.push(streamA2);
     await streamB.waitFor(
-      (e) => e.event === 'agent.online' && e.data?.accountId === userA.accountId,
+      (e) => e.event === 'presence.snapshot'
+        && Array.isArray(e.data?.agents)
+        && e.data.agents.some((agent: any) => agent.accountId === userA.accountId),
     );
 
     // 3-6. A 编辑并保存设计文档 → B 收到文档更新（版本更新）
@@ -80,7 +83,13 @@ describe('场景 9：人类多人实时协作', () => {
     expect(moveEvent.data.movedBy.accountId).toBe(userA.accountId);
 
     // B 端读取画布，位置已同步（last-write-wins 落库）
-    const canvasForB = ok(await call('GET', `/canvas?projectId=${ctx.projectId}`, { actor: userB }));
+    const canvasForB = ok(
+      await call(
+        'GET',
+        `/canvas?projectId=${ctx.projectId}&canvasViewId=${canvas.canvasViewId}`,
+        { actor: userB },
+      ),
+    );
     const movedNode = canvasForB.nodes.find((n: any) => n.id === someNode.id);
     expect(movedNode.position).toEqual({ x: 888, y: 666 });
 

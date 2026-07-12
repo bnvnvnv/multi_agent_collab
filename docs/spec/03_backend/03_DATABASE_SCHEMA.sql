@@ -56,6 +56,10 @@ CREATE TABLE projects (
     name TEXT NOT NULL,
     description TEXT,
     status TEXT NOT NULL DEFAULT 'active',
+    review_isolation TEXT NOT NULL DEFAULT 'api_key',
+    ci_required BOOLEAN NOT NULL DEFAULT false,
+    ci_policy_revision BIGINT NOT NULL DEFAULT 0 CHECK (ci_policy_revision >= 0),
+    machine_acceptance_required BOOLEAN NOT NULL DEFAULT false,
     created_by_account_id UUID REFERENCES accounts(id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -670,6 +674,9 @@ CREATE TABLE canvas_views (
     root_entity_type TEXT,
     root_entity_id UUID,
     layout_type TEXT NOT NULL DEFAULT 'radial',
+    -- 业务事实 revision 与投影算法 version 共同决定物化缓存是否有效。
+    materialized_revision BIGINT,
+    projection_version BIGINT NOT NULL DEFAULT 0 CHECK (projection_version >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

@@ -5,7 +5,9 @@ import { requireScope, assertProjectRole } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
+import { repositoryVerifierConfig } from '../changeset/git-verifier.js';
 import { DEFAULT_WORK_PROMPTS, WORK_TYPES } from '../work-queue/prompts.js';
+import { reconcileProjectCiPolicy } from '../runner/runner-jobs.js';
 
 export const projectRouter = Router();
 
@@ -29,6 +31,10 @@ projectRouter.post(
           project.id,
           req.auth.accountId,
         ]);
+        await client.query(
+          `INSERT INTO api_key_project_scopes (api_key_id, project_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
+          [req.auth.apiKeyId, project.id],
+        );
         await client.query(`INSERT INTO canvas_views (project_id, name, view_type) VALUES ($1,'default','project')`, [
           project.id,
         ]);
@@ -49,19 +55,22 @@ projectRouter.post(
 projectRouter.get(
   '/projects',
   h(async (req, res) => {
+    requireScope(req.auth, 'project', 'read');
     const p = parsePagination(req);
     const total = (
       await getPool().query(
         `SELECT count(*)::int AS n FROM projects pr
-         JOIN project_members m ON m.project_id = pr.id AND m.account_id = $1`,
-        [req.auth.accountId],
+         JOIN project_members m ON m.project_id = pr.id AND m.account_id = $1
+         WHERE pr.id = ANY($2::uuid[])`,
+        [req.auth.accountId, req.auth.projectIds],
       )
     ).rows[0].n;
     const rows = await getPool().query(
       `SELECT pr.id, pr.name, pr.description, pr.status, pr.created_at, m.role AS my_role
        FROM projects pr JOIN project_members m ON m.project_id = pr.id AND m.account_id = $1
-       ORDER BY pr.created_at DESC LIMIT $2 OFFSET $3`,
-      [req.auth.accountId, p.pageSize, p.offset],
+       WHERE pr.id = ANY($2::uuid[])
+       ORDER BY pr.created_at DESC LIMIT $3 OFFSET $4`,
+      [req.auth.accountId, req.auth.projectIds, p.pageSize, p.offset],
     );
     res.json(listResponse(rows.rows.map((r) => ({ ...toProject(r), myRole: r.my_role })), total, p));
   }),
@@ -145,13 +154,73 @@ projectRouter.delete(
   }),
 );
 
+const projectAgentRoleSchema = z.enum([
+  'analyst', 'developer', 'reviewer', 'tester', 'acceptor', 'architect', 'coordinator',
+]);
+
+projectRouter.post(
+  '/projects/:projectId/agent-roles',
+  h(async (req, res) => {
+    const projectId = pathParam(req, 'projectId');
+    await assertProjectRole(getPool(), req.auth, projectId, 'admin');
+    const body = parseBody(z.object({ agentId: z.string().uuid(), role: projectAgentRoleSchema }), req.body);
+    const identity = (
+      await getPool().query(
+        `SELECT ai.id, ai.name
+         FROM agent_identities ai
+         JOIN project_members pm ON pm.account_id = ai.account_id AND pm.project_id = $1
+         WHERE ai.id = $2 AND ai.status = 'active'`,
+        [projectId, body.agentId],
+      )
+    ).rows[0];
+    if (!identity) throw Errors.notFound('Agent Identity', body.agentId);
+    const row = (
+      await getPool().query(
+        `INSERT INTO project_agent_roles (project_id, agent_id, role, assigned_by_account_id)
+         VALUES ($1,$2,$3,$4)
+         ON CONFLICT (project_id, agent_id) DO UPDATE
+         SET role = EXCLUDED.role, status = 'active', assigned_by_account_id = EXCLUDED.assigned_by_account_id,
+             updated_at = now()
+         RETURNING project_id, agent_id, role, status, created_at, updated_at`,
+        [projectId, body.agentId, body.role, req.auth.accountId],
+      )
+    ).rows[0];
+    res.status(201).json({
+      projectId: row.project_id, agentId: row.agent_id, agentName: identity.name,
+      role: row.role, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at,
+    });
+  }),
+);
+
+projectRouter.get(
+  '/projects/:projectId/agent-roles',
+  h(async (req, res) => {
+    const projectId = pathParam(req, 'projectId');
+    await assertProjectRole(getPool(), req.auth, projectId, 'read');
+    const rows = await getPool().query(
+      `SELECT par.project_id, par.agent_id, ai.name AS agent_name, par.role, par.status,
+              par.created_at, par.updated_at
+       FROM project_agent_roles par JOIN agent_identities ai ON ai.id = par.agent_id
+       WHERE par.project_id = $1 ORDER BY ai.name`,
+      [projectId],
+    );
+    res.json({
+      items: rows.rows.map((row) => ({
+        projectId: row.project_id, agentId: row.agent_id, agentName: row.agent_name,
+        role: row.role, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at,
+      })),
+      total: rows.rows.length,
+    });
+  }),
+);
+
 /** 任务态分组（stats 与驾驶舱健康度条共用口径） */
 const TASK_ACTIVE_STATUSES = ['claimed', 'in_progress', 'changeset_submitted', 'ci_running', 'code_reviewing', 'testing'];
 const TASK_ATTENTION_STATUSES = ['test_failed', 'review_failed', 'blocked', 'context_stale'];
 const ISSUE_OPEN_STATUSES = ['open', 'fixing'];
 
 /**
- * 驾驶舱统计（UI 重设计 §9.3）：健康度计数 + "需要处理"清单。
+ * 驾驶舱统计（UI 设计系统 §9.3）：健康度计数 + "需要处理"清单。
  * 清单四类来源统一信封 {kind, severity, since, ...}，按紧急度权重降序、等待时间升序。
  */
 projectRouter.get(
@@ -279,7 +348,7 @@ projectRouter.get(
 );
 
 /**
- * 项目设置（UI 重设计 §9.7，产品决策 D1/D3）：自评隔离粒度 + CI 门 + 每工种提示词模板。
+ * 项目设置（UI 设计系统 §9.7，产品决策 D1/D3）：自评隔离粒度 + CI 门 + 每工种提示词模板。
  * workPrompts 值为 null 表示恢复内置默认模板。
  */
 projectRouter.get(
@@ -323,14 +392,30 @@ projectRouter.patch(
     );
     await withTransaction(async (client) => {
       const before = (
-        await client.query(`SELECT review_isolation, ci_required FROM projects WHERE id = $1 FOR UPDATE`, [projectId])
+        await client.query(
+          `SELECT review_isolation, ci_required, ci_policy_revision
+             FROM projects WHERE id = $1 FOR UPDATE`,
+          [projectId],
+        )
       ).rows[0];
       if (!before) throw Errors.notFound('项目', projectId);
+      const nextCiRequired = body.ciRequired ?? before.ci_required as boolean;
+      const ciChanged = nextCiRequired !== before.ci_required;
+      const nextCiPolicyRevision = Number(before.ci_policy_revision) + (ciChanged ? 1 : 0);
       if (body.reviewIsolation !== undefined || body.ciRequired !== undefined) {
         await client.query(
           `UPDATE projects SET review_isolation = COALESCE($2, review_isolation),
-             ci_required = COALESCE($3, ci_required), updated_at = now() WHERE id = $1`,
-          [projectId, body.reviewIsolation ?? null, body.ciRequired ?? null],
+             ci_required = $3, ci_policy_revision = $4, updated_at = now() WHERE id = $1`,
+          [projectId, body.reviewIsolation ?? null, nextCiRequired, nextCiPolicyRevision],
+        );
+      }
+      if (body.ciRequired !== undefined) {
+        await reconcileProjectCiPolicy(
+          client,
+          req.auth,
+          projectId,
+          before.ci_required as boolean,
+          nextCiRequired,
         );
       }
       for (const [workType, prompt] of Object.entries(body.workPrompts ?? {})) {
@@ -357,6 +442,7 @@ projectRouter.patch(
         payload: {
           reviewIsolation: body.reviewIsolation,
           ciRequired: body.ciRequired,
+          ciPolicyRevision: nextCiPolicyRevision,
           workPromptsChanged: Object.keys(body.workPrompts ?? {}),
         },
       });
@@ -396,12 +482,17 @@ projectRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
+    const verifierConfig = await repositoryVerifierConfig(body.gitUrl);
     const { result } = await withIdempotency(req, 'repository:create', async (client) => {
         const row = (
           await client.query(
-            `INSERT INTO repositories (project_id, name, git_url, default_branch, description)
-             VALUES ($1,$2,$3,$4,$5) RETURNING id, project_id, name, git_url, default_branch, description, created_at`,
-            [body.projectId, body.name, body.gitUrl, body.defaultBranch, body.description ?? null],
+            `INSERT INTO repositories
+               (project_id, name, git_url, default_branch, description, git_verifier_config)
+             VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+            [
+              body.projectId, body.name, body.gitUrl, body.defaultBranch, body.description ?? null,
+              JSON.stringify(verifierConfig),
+            ],
           )
         ).rows[0];
         await writeTimeline(client, req.auth, {
@@ -429,7 +520,7 @@ projectRouter.get(
       await getPool().query('SELECT count(*)::int AS n FROM repositories WHERE project_id = $1', [projectId])
     ).rows[0].n;
     const rows = await getPool().query(
-      `SELECT id, project_id, name, git_url, default_branch, description, created_at
+      `SELECT *
        FROM repositories WHERE project_id = $1 ORDER BY created_at LIMIT $2 OFFSET $3`,
       [projectId, p.pageSize, p.offset],
     );
@@ -443,6 +534,11 @@ function toProject(r: Record<string, unknown>) {
 function toRepository(r: Record<string, unknown>) {
   return {
     id: r.id, projectId: r.project_id, name: r.name, gitUrl: r.git_url,
-    defaultBranch: r.default_branch, description: r.description, createdAt: r.created_at,
+    defaultBranch: r.default_branch, description: r.description,
+    gitVerifierConfig: r.git_verifier_config ?? {},
+    gitVerificationStatus: r.git_verification_status ?? 'unverified',
+    gitVerifiedAt: r.git_verified_at ?? null,
+    gitVerificationError: r.git_verification_error ?? null,
+    createdAt: r.created_at,
   };
 }

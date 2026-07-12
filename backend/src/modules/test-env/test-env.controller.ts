@@ -1,25 +1,32 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { z } from 'zod';
-import type pg from 'pg';
 import { getPool, withTransaction, type Queryable } from '../../database/db.js';
 import { requireScope, assertProjectRole, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
-import { withIdempotency } from '../../common/infra.js';
+import { withIdempotency, writeTimeline } from '../../common/infra.js';
+import { appLogger } from '../../observability/logger.js';
+import {
+  recordRuntimeWorkerError,
+  recordRuntimeWorkerSuccess,
+} from '../../observability/workers.js';
+import {
+  decryptEnvironmentCredentials,
+  encryptEnvironmentCredentials,
+  getTestEnvironmentCapability,
+  requireTestEnvironmentProvider,
+} from './capability.js';
+import type {
+  DatabaseCredentials,
+  PublicDatabaseConnection,
+  SnapshotDataset,
+} from './docker-postgres-provider.js';
+import { enqueueAcceptanceJob } from '../runner/runner-jobs.js';
 
 export const testEnvRouter = Router();
 
-/**
- * 测试数据与环境子系统（10_TEST_DATA_ENVIRONMENT_DESIGN v0.2）。
- *
- * 时间线说明：05_EVENT_AND_TIMELINE_MODEL 未定义测试数据/环境类事件，本子系统按
- * 10 号文档 §7.3 写入 test_data_audit_logs 专用审计表（快照/环境/凭证全操作留痕）。
- * 一次性凭证：每租约周期只可获取一次（credentials_issued_at 非空即拒绝），
- * 释放/过期回收时立即轮换（重新生成并置 issued_at = NULL）。
- */
-
-const DEFAULT_LEASE_SECONDS = 3600;
+/** 测试数据与真实隔离环境子系统（10_TEST_DATA_ENVIRONMENT_DESIGN v0.2）。 */
 
 async function writeTestDataAudit(
   db: Queryable,
@@ -35,14 +42,6 @@ async function writeTestDataAudit(
       auth.accountId, auth.apiKeyId, auth.agentId, JSON.stringify(input.details ?? {}),
     ],
   );
-}
-
-/** 随机凭证生成（存 JSONB，一次性下发）。 */
-function generateCredentials(): { username: string; password: string } {
-  return {
-    username: `tu_${crypto.randomBytes(4).toString('hex')}`,
-    password: crypto.randomBytes(16).toString('hex'),
-  };
 }
 
 function toSnapshot(r: Record<string, unknown>) {
@@ -285,60 +284,577 @@ testEnvRouter.post(
 
 // ---------- 环境租约 ----------
 
-/**
- * 过期租约惰性回收（10 §3.2：in_use --lease_expired--> recycling --recycled--> available）。
- * 不起定时器（测试可控），在 list / claim 前调用；回收即清租约 + 凭证轮换 + 写审计。
- */
-export async function recycleExpiredEnvironments(projectId?: string): Promise<number> {
-  return withTransaction(async (client) => {
-    const params: unknown[] = [];
-    let where = `status = 'in_use' AND lease_expires_at IS NOT NULL AND lease_expires_at < now()`;
-    if (projectId) {
-      params.push(projectId);
-      where += ` AND project_id = $1`;
-    }
-    const expired = (
-      await client.query(`SELECT * FROM test_environments WHERE ${where} FOR UPDATE SKIP LOCKED`, params)
-    ).rows;
-    for (const env of expired) {
-      // recycling 为瞬时中间态：清理完成即回 available
-      await client.query(`UPDATE test_environments SET status = 'recycling', updated_at = now() WHERE id = $1`, [env.id]);
-      await client.query(
-        `UPDATE test_environments SET status = 'available',
-           leased_by_account_id = NULL, leased_by_api_key_id = NULL, leased_by_agent_id = NULL,
-           leased_for_task_id = NULL, leased_for_test_case_id = NULL,
-           lease_expires_at = NULL, lease_heartbeat_at = NULL,
-           credentials = $2, credentials_issued_at = NULL, updated_at = now()
-         WHERE id = $1`,
-        [env.id, JSON.stringify(generateCredentials())],
-      );
-      await client.query(
-        `INSERT INTO test_data_audit_logs (project_id, environment_id, action, actor_account_id, details)
-         VALUES ($1,$2,'lease_expired_recycled',$3,$4)`,
-        [
-          env.project_id, env.id, env.leased_by_account_id,
-          JSON.stringify({ expiredAt: env.lease_expires_at, previousHolderAccountId: env.leased_by_account_id }),
-        ],
-      );
-    }
-    return expired.length;
-  });
+interface StoredEnvironmentCredentials {
+  database: DatabaseCredentials;
 }
 
-/** 租约持有者校验（同账户 + 同 Agent 身份）。 */
-function assertEnvHolder(env: Record<string, unknown>, auth: AuthContext): void {
+type EnvironmentOperationType = 'provision' | 'apply_snapshot' | 'release' | 'recycle';
+const ENVIRONMENT_OPERATION_LEASE_SECONDS = 600;
+
+interface ProvisionOperationReservation {
+  replay: null;
+  operation: Record<string, unknown>;
+  token: string;
+  task: Record<string, unknown>;
+  environment: Record<string, unknown>;
+  snapshot: Record<string, unknown> | null;
+  generation: number;
+}
+
+type EnvironmentOperationReplay =
+  | { state: 'succeeded'; response: Record<string, unknown> }
+  | { state: 'running'; operationId: string; leaseExpiresAt: string };
+
+function sha256(value: string): string {
+  return `sha256:${crypto.createHash('sha256').update(value).digest('hex')}`;
+}
+
+function operationIdentity(req: Request, operationType: EnvironmentOperationType) {
+  const suppliedKey = typeof req.headers['idempotency-key'] === 'string'
+    ? req.headers['idempotency-key'].trim()
+    : '';
+  const key = suppliedKey || req.requestId;
+  const subject = req.auth.agentId
+    ? `agent:${req.auth.agentId}`
+    : `api-key:${req.auth.apiKeyId}`;
+  const requestHash = crypto.createHash('sha256')
+    .update(`${req.method} ${req.baseUrl}${req.path}\n${JSON.stringify(req.body ?? {})}`)
+    .digest('hex');
+  return { key, subject, requestHash, operationType };
+}
+
+function assertOperationToken(operation: Record<string, unknown>, rawToken: string): void {
   if (
-    env.leased_by_account_id !== auth.accountId ||
-    ((env.leased_by_agent_id as string | null) ?? null) !== (auth.agentId ?? null)
+    operation.status !== 'running'
+    || operation.lease_token_hash !== sha256(rawToken)
+    || new Date(operation.lease_expires_at as string).getTime() <= Date.now()
   ) {
-    throw Errors.forbidden('只有环境租约持有者可以执行该操作', { environmentId: env.id as string });
+    throw Errors.conflict('TEST_ENV_OPERATION_LEASE_LOST', '测试环境操作租约已失效，不能提交外部副作用结果', {
+      operationId: operation.id,
+      environmentId: operation.environment_id,
+    });
   }
 }
 
-async function loadEnvironment(client: pg.PoolClient, id: string) {
-  const env = (await client.query(`SELECT * FROM test_environments WHERE id = $1 FOR UPDATE`, [id])).rows[0];
-  if (!env) throw Errors.notFound('测试环境', id);
-  return env;
+function replayEnvironmentOperation(
+  operation: Record<string, unknown>,
+  requestHash: string,
+): EnvironmentOperationReplay {
+  if (operation.request_hash !== requestHash) {
+    throw Errors.conflict('IDEMPOTENCY_KEY_REUSED', '同一 Idempotency-Key 被用于不同测试环境请求');
+  }
+  if (operation.status === 'succeeded' && operation.response_json) {
+    return { state: 'succeeded', response: operation.response_json as Record<string, unknown> };
+  }
+  if (operation.status === 'running') {
+    return {
+      state: 'running',
+      operationId: operation.id as string,
+      leaseExpiresAt: new Date(operation.lease_expires_at as string).toISOString(),
+    };
+  }
+  throw Errors.conflict('TEST_ENV_OPERATION_FAILED', '相同幂等请求此前执行失败，请使用新的 Idempotency-Key', {
+    operationId: operation.id,
+    errorCode: operation.error_code ?? null,
+  });
+}
+
+async function awaitEnvironmentOperation(
+  replay: EnvironmentOperationReplay,
+  requestHash: string,
+): Promise<Record<string, unknown>> {
+  if (replay.state === 'succeeded') return replay.response;
+  const waitMs = Math.min(
+    300_000,
+    Math.max(10_000, Number(process.env.TEST_ENV_IDEMPOTENCY_WAIT_MS ?? 180_000)),
+  );
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const operation = (
+      await getPool().query('SELECT * FROM test_environment_operations WHERE id = $1', [replay.operationId])
+    ).rows[0];
+    if (!operation) throw Errors.conflict('TEST_ENV_OPERATION_LOST', '幂等测试环境操作记录不存在');
+    const current = replayEnvironmentOperation(operation, requestHash);
+    if (current.state === 'succeeded') return current.response;
+  }
+  throw Errors.conflict('TEST_ENV_OPERATION_IN_PROGRESS', '同一测试环境操作仍在执行', {
+    operationId: replay.operationId,
+    leaseExpiresAt: replay.leaseExpiresAt,
+  });
+}
+
+async function failEnvironmentOperation(
+  operationId: string,
+  rawToken: string,
+  details: Record<string, unknown>,
+  options: { resetToAvailable: boolean },
+): Promise<void> {
+  await withTransaction(async (client) => {
+    const operation = (
+      await client.query('SELECT * FROM test_environment_operations WHERE id = $1 FOR UPDATE', [operationId])
+    ).rows[0];
+    if (!operation || operation.status !== 'running' || operation.lease_token_hash !== sha256(rawToken)) return;
+    await client.query(
+      `UPDATE test_environment_operations
+          SET status = 'failed', error_code = $2, error_details = $3,
+              completed_at = now(), updated_at = now()
+        WHERE id = $1`,
+      [operation.id, String(details.operation ?? 'provider_failure'), JSON.stringify(details)],
+    );
+    if (options.resetToAvailable) {
+      await client.query(
+        `UPDATE test_environments
+            SET status = 'available', connection = '{}'::jsonb, current_snapshot_id = NULL,
+                leased_by_account_id = NULL, leased_by_api_key_id = NULL, leased_by_agent_id = NULL,
+                leased_for_task_id = NULL, leased_for_test_case_id = NULL,
+                lease_expires_at = NULL, lease_heartbeat_at = NULL, lease_duration_seconds = NULL,
+                credentials = NULL, credentials_issued_at = NULL,
+                credential_ciphertext = NULL, credential_iv = NULL, credential_tag = NULL,
+                provider_name = NULL, provider_resource_id = NULL, provider_state = '{}'::jsonb,
+                provisioned_at = NULL, updated_at = now()
+          WHERE id = $1 AND status = 'maintenance' AND provider_generation = $2`,
+        [operation.environment_id, operation.generation],
+      );
+    } else {
+      await client.query(
+        `UPDATE test_environments
+            SET status = 'error', lease_expires_at = LEAST(COALESCE(lease_expires_at, now()), now()),
+                updated_at = now()
+          WHERE id = $1 AND provider_generation = $2`,
+        [operation.environment_id, operation.generation],
+      );
+    }
+  });
+}
+
+function assertLeaseHolder(environment: Record<string, unknown>, auth: AuthContext): void {
+  if (
+    environment.leased_by_account_id !== auth.accountId
+    || environment.leased_by_api_key_id !== auth.apiKeyId
+    || (environment.leased_by_agent_id ?? null) !== (auth.agentId ?? null)
+  ) {
+    throw Errors.forbidden('只有当前测试环境租约持有者可以执行该操作', {
+      environmentId: environment.id,
+      projectId: environment.project_id,
+    });
+  }
+}
+
+function assertActiveLease(environment: Record<string, unknown>, auth: AuthContext): void {
+  assertLeaseHolder(environment, auth);
+  if (environment.status !== 'in_use' || !environment.lease_expires_at) {
+    throw Errors.invalidState('测试环境当前没有有效租约', {
+      environmentId: environment.id,
+      status: environment.status,
+    });
+  }
+  if (new Date(environment.lease_expires_at as string).getTime() <= Date.now()) {
+    throw Errors.environmentLeaseExpired(environment.id as string);
+  }
+}
+
+function environmentConnection(environment: Record<string, unknown>): PublicDatabaseConnection {
+  const connection = (environment.connection ?? {}) as { database?: Partial<PublicDatabaseConnection> };
+  const database = connection.database;
+  if (
+    !database
+    || typeof database.host !== 'string'
+    || typeof database.port !== 'number'
+    || typeof database.database !== 'string'
+  ) {
+    throw Errors.serverConfiguration('测试环境连接元数据不完整', { environmentId: environment.id });
+  }
+  return database as PublicDatabaseConnection;
+}
+
+function environmentCredentials(environment: Record<string, unknown>): StoredEnvironmentCredentials {
+  if (
+    typeof environment.credential_ciphertext !== 'string'
+    || typeof environment.credential_iv !== 'string'
+    || typeof environment.credential_tag !== 'string'
+  ) {
+    throw Errors.serverConfiguration('测试环境缺少加密凭证', { environmentId: environment.id });
+  }
+  return decryptEnvironmentCredentials<StoredEnvironmentCredentials>(
+    environment.id as string,
+    Number(environment.provider_generation),
+    {
+      ciphertext: environment.credential_ciphertext,
+      iv: environment.credential_iv,
+      tag: environment.credential_tag,
+    },
+  );
+}
+
+function providerFailure(operation: string, cause?: unknown): never {
+  const providerMessage = cause instanceof Error ? cause.message.slice(0, 2_000) : null;
+  throw Errors.serverConfiguration('真实测试环境 Provider 操作失败', { operation, providerMessage });
+}
+
+async function writeSystemRecycleFacts(environment: Record<string, unknown>, success: boolean): Promise<void> {
+  const pool = getPool();
+  await withTransaction(async (client) => {
+    await client.query(
+      `INSERT INTO test_data_audit_logs (project_id, environment_id, action, details)
+       VALUES ($1,$2,$3,$4)`,
+      [
+        environment.project_id,
+        environment.id,
+        success ? 'environment_recycled' : 'environment_recycle_failed',
+        JSON.stringify({ providerResourceId: environment.provider_resource_id, actor: 'system' }),
+      ],
+    );
+    const timeline = (
+      await client.query(
+        `INSERT INTO timeline_events (
+           project_id, event_type, target_type, target_id, actor_display_name, summary, payload
+         ) VALUES ($1,$2,'test_environment',$3,'system',$4,$5) RETURNING id`,
+        [
+          environment.project_id,
+          success ? 'test_environment.recycled' : 'test_environment.recycle_failed',
+          environment.id,
+          success
+            ? `测试环境「${environment.name}」租约到期并完成真实资源回收`
+            : `测试环境「${environment.name}」真实资源回收失败，已隔离等待重试`,
+          JSON.stringify({ providerResourceId: environment.provider_resource_id }),
+        ],
+      )
+    ).rows[0];
+    await client.query(
+      `INSERT INTO event_outbox (event_type, payload) VALUES ($1,$2)`,
+      [
+        success ? 'test_environment.recycled' : 'test_environment.recycle_failed',
+        JSON.stringify({
+          eventId: timeline.id,
+          projectId: environment.project_id,
+          targetType: 'test_environment',
+          targetId: environment.id,
+          providerResourceId: environment.provider_resource_id,
+        }),
+      ],
+    );
+  });
+}
+
+/** 过期租约只在真实资源销毁成功后回到 available；失败资源进入 error 并由后续轮询重试。 */
+export async function recycleExpiredEnvironments(projectId?: string): Promise<number> {
+  const provider = requireTestEnvironmentProvider();
+  const params: unknown[] = [];
+  let projectFilter = '';
+  if (projectId) {
+    params.push(projectId);
+    projectFilter = `AND project_id = $${params.length}`;
+  }
+  const candidates = (
+    await getPool().query(
+      `SELECT id FROM test_environments
+        WHERE provider_name = 'docker-postgres' AND provider_resource_id IS NOT NULL
+          AND lease_expires_at <= now() AND status IN ('in_use','error') ${projectFilter}
+        ORDER BY lease_expires_at LIMIT 50`,
+      params,
+    )
+  ).rows;
+  let recycled = 0;
+  for (const candidate of candidates) {
+    const token = crypto.randomBytes(32).toString('base64url');
+    const reserved = await withTransaction(async (client) => {
+      const environment = (
+        await client.query(
+          `SELECT * FROM test_environments
+            WHERE id = $1 AND provider_resource_id IS NOT NULL
+              AND lease_expires_at <= now() AND status IN ('in_use','error')
+            FOR UPDATE`,
+          [candidate.id],
+        )
+      ).rows[0];
+      if (!environment) return undefined;
+      const active = (
+        await client.query(
+          `SELECT id FROM test_environment_operations
+            WHERE environment_id = $1 AND status = 'running' FOR UPDATE`,
+          [environment.id],
+        )
+      ).rows[0];
+      if (active) return undefined;
+      const operation = (
+        await client.query(
+          `INSERT INTO test_environment_operations
+             (environment_id, project_id, operation_type, generation, snapshot_id,
+              lease_token_hash, lease_expires_at, idempotency_subject, idempotency_key,
+              request_hash, request_json, provider_resource_id)
+           VALUES ($1,$2,'recycle',$3,$4,$5,
+                   now() + make_interval(secs => $6),'system:testenv-recycler',$7,$8,'{}'::jsonb,$9)
+           RETURNING *`,
+          [
+            environment.id,
+            environment.project_id,
+            environment.provider_generation,
+            environment.current_snapshot_id,
+            sha256(token),
+            ENVIRONMENT_OPERATION_LEASE_SECONDS,
+            crypto.randomUUID(),
+            crypto.createHash('sha256').update(`${environment.id}:${environment.provider_generation}`).digest('hex'),
+            environment.provider_resource_id,
+          ],
+        )
+      ).rows[0];
+      await client.query(
+        `UPDATE test_environments SET status = 'recycling', updated_at = now() WHERE id = $1`,
+        [environment.id],
+      );
+      return { environment, operation };
+    });
+    if (!reserved) continue;
+    try {
+      await provider.destroy(reserved.environment.provider_resource_id as string);
+      await withTransaction(async (client) => {
+        const operation = (
+          await client.query('SELECT * FROM test_environment_operations WHERE id = $1 FOR UPDATE', [reserved.operation.id])
+        ).rows[0];
+        assertOperationToken(operation, token);
+        const cleared = await client.query(
+          `UPDATE test_environments
+            SET status = 'available', connection = '{}'::jsonb, current_snapshot_id = NULL,
+                leased_by_account_id = NULL, leased_by_api_key_id = NULL, leased_by_agent_id = NULL,
+                leased_for_task_id = NULL, leased_for_test_case_id = NULL,
+                lease_expires_at = NULL, lease_heartbeat_at = NULL, lease_duration_seconds = NULL,
+                credentials = NULL, credentials_issued_at = NULL,
+                credential_ciphertext = NULL, credential_iv = NULL, credential_tag = NULL,
+                provider_name = NULL, provider_resource_id = NULL, provider_state = '{}'::jsonb,
+                provisioned_at = NULL, last_health_check_at = now(), updated_at = now()
+           WHERE id = $1 AND status = 'recycling' AND provider_generation = $2
+             AND provider_resource_id = $3`,
+          [reserved.environment.id, operation.generation, operation.provider_resource_id],
+        );
+        if (cleared.rowCount !== 1) {
+          throw Errors.conflict('TEST_ENV_OPERATION_STALE', '回收操作对应的环境代次已失效', {
+            environmentId: reserved.environment.id,
+          });
+        }
+        await client.query(
+          `UPDATE test_environment_operations
+              SET status = 'succeeded', response_json = $2, completed_at = now(), updated_at = now()
+            WHERE id = $1`,
+          [operation.id, JSON.stringify({ environmentId: reserved.environment.id, status: 'available' })],
+        );
+      });
+      recycled += 1;
+      await writeSystemRecycleFacts(reserved.environment, true);
+    } catch {
+      await failEnvironmentOperation(
+        reserved.operation.id,
+        token,
+        { operation: 'recycle', providerResourceId: reserved.environment.provider_resource_id },
+        { resetToAvailable: false },
+      );
+      await writeSystemRecycleFacts(reserved.environment, false);
+    }
+  }
+  return recycled;
+}
+
+/** Reconcile operation leases and Docker labels after process/container crashes. */
+export async function reconcileTestEnvironmentResources(): Promise<void> {
+  const provider = requireTestEnvironmentProvider();
+  let resources = await provider.listManagedResources();
+  const staleOperations = (
+    await getPool().query(
+      `SELECT id FROM test_environment_operations
+        WHERE status = 'running' AND lease_expires_at <= now()
+        ORDER BY lease_expires_at LIMIT 50`,
+    )
+  ).rows;
+  for (const candidate of staleOperations) {
+    const takeoverToken = crypto.randomBytes(32).toString('base64url');
+    const operation = await withTransaction(async (client) => (
+      await client.query(
+        `UPDATE test_environment_operations
+            SET lease_token_hash = $2,
+                lease_expires_at = now() + make_interval(secs => $3), updated_at = now()
+          WHERE id = $1 AND status = 'running' AND lease_expires_at <= now()
+          RETURNING *`,
+        [candidate.id, sha256(takeoverToken), ENVIRONMENT_OPERATION_LEASE_SECONDS],
+      )
+    ).rows[0] as Record<string, unknown> | undefined);
+    if (!operation) continue;
+
+    const matching = resources.filter((resource) =>
+      resource.environmentId === operation.environment_id
+      && resource.generation === Number(operation.generation));
+    const resourceIds = new Set([
+      ...matching.map((resource) => resource.resourceId),
+      ...(typeof operation.provider_resource_id === 'string' ? [operation.provider_resource_id] : []),
+    ]);
+    if (operation.operation_type === 'provision') {
+      let destroyed = true;
+      for (const resourceId of resourceIds) {
+        destroyed = await provider.destroy(resourceId).then(() => destroyed, () => false);
+      }
+      await failEnvironmentOperation(
+        operation.id as string,
+        takeoverToken,
+        { operation: 'stale_provision_reconciled', resourceIds: [...resourceIds] },
+        { resetToAvailable: destroyed },
+      );
+      continue;
+    }
+    if (operation.operation_type === 'release' || operation.operation_type === 'recycle') {
+      let destroyed = true;
+      for (const resourceId of resourceIds) {
+        destroyed = await provider.destroy(resourceId).then(() => destroyed, () => false);
+      }
+      if (!destroyed) {
+        await failEnvironmentOperation(
+          operation.id as string,
+          takeoverToken,
+          { operation: 'stale_destroy_retry_failed', resourceIds: [...resourceIds] },
+          { resetToAvailable: false },
+        );
+        continue;
+      }
+      await withTransaction(async (client) => {
+        const current = (
+          await client.query('SELECT * FROM test_environment_operations WHERE id = $1 FOR UPDATE', [operation.id])
+        ).rows[0];
+        assertOperationToken(current, takeoverToken);
+        await client.query(
+          `UPDATE test_environments
+              SET status = 'available', connection = '{}'::jsonb, current_snapshot_id = NULL,
+                  leased_by_account_id = NULL, leased_by_api_key_id = NULL, leased_by_agent_id = NULL,
+                  leased_for_task_id = NULL, leased_for_test_case_id = NULL,
+                  lease_expires_at = NULL, lease_heartbeat_at = NULL, lease_duration_seconds = NULL,
+                  credentials = NULL, credentials_issued_at = NULL,
+                  credential_ciphertext = NULL, credential_iv = NULL, credential_tag = NULL,
+                  provider_name = NULL, provider_resource_id = NULL, provider_state = '{}'::jsonb,
+                  provisioned_at = NULL, last_health_check_at = now(), updated_at = now()
+            WHERE id = $1 AND provider_generation = $2 AND status IN ('recycling','error')`,
+          [current.environment_id, current.generation],
+        );
+        await client.query(
+          `UPDATE test_environment_operations
+              SET status = 'succeeded', response_json = $2, completed_at = now(), updated_at = now()
+            WHERE id = $1`,
+          [current.id, JSON.stringify({ environmentId: current.environment_id, status: 'available', recovered: true })],
+        );
+      });
+      continue;
+    }
+    await failEnvironmentOperation(
+      operation.id as string,
+      takeoverToken,
+      { operation: 'stale_snapshot_apply_quarantined' },
+      { resetToAvailable: false },
+    );
+  }
+
+  resources = await provider.listManagedResources();
+  const environments = (
+    await getPool().query(
+      `SELECT e.*,
+              EXISTS (
+                SELECT 1 FROM test_environment_operations operation
+                 WHERE operation.environment_id = e.id AND operation.status = 'running'
+                   AND operation.lease_expires_at > now()
+              ) AS has_active_operation
+         FROM test_environments e
+        WHERE e.provider_name = 'docker-postgres' OR e.status IN ('in_use','recycling','maintenance','error')`,
+    )
+  ).rows;
+  const matchedResourceIds = new Set<string>();
+  const activeOperations = (
+    await getPool().query(
+      `SELECT environment_id, generation, provider_resource_id
+         FROM test_environment_operations
+        WHERE status = 'running' AND lease_expires_at > now()`,
+    )
+  ).rows;
+  for (const operation of activeOperations) {
+    for (const resource of resources) {
+      if (
+        (operation.provider_resource_id && resource.resourceId === operation.provider_resource_id)
+        || (
+          resource.environmentId === operation.environment_id
+          && resource.generation === Number(operation.generation)
+        )
+      ) {
+        matchedResourceIds.add(resource.resourceId);
+      }
+    }
+  }
+  for (const environment of environments) {
+    const matching = resources.find((resource) =>
+      resource.resourceId === environment.provider_resource_id
+      && resource.environmentId === environment.id
+      && resource.generation === Number(environment.provider_generation));
+    if (matching) matchedResourceIds.add(matching.resourceId);
+    if (environment.status === 'maintenance' && environment.has_active_operation) continue;
+    if (environment.status !== 'in_use') continue;
+    if (!matching || matching.health !== 'healthy') {
+      await getPool().query(
+        `UPDATE test_environments
+            SET status = 'error', lease_expires_at = now(), last_health_check_at = now(),
+                provider_state = jsonb_set(provider_state, '{health}', to_jsonb($2::text)), updated_at = now()
+          WHERE id = $1 AND status = 'in_use' AND provider_generation = $3`,
+        [environment.id, matching?.health ?? 'missing', environment.provider_generation],
+      );
+    } else {
+      await getPool().query(
+        `UPDATE test_environments
+            SET last_health_check_at = now(),
+                provider_state = jsonb_set(provider_state, '{health}', '"healthy"'::jsonb), updated_at = now()
+          WHERE id = $1 AND status = 'in_use' AND provider_generation = $2`,
+        [environment.id, environment.provider_generation],
+      );
+    }
+  }
+  for (const resource of resources) {
+    if (!matchedResourceIds.has(resource.resourceId)) {
+      await provider.destroy(resource.resourceId).catch(() => undefined);
+    }
+  }
+}
+
+let recycleTimer: NodeJS.Timeout | null = null;
+let recycleCycle: Promise<void> | null = null;
+
+async function runTestEnvironmentCycle(): Promise<void> {
+  await reconcileTestEnvironmentResources();
+  await recycleExpiredEnvironments();
+  recordRuntimeWorkerSuccess('test_environment');
+}
+
+function scheduleTestEnvironmentCycle(): void {
+  if (recycleCycle) return;
+  recycleCycle = runTestEnvironmentCycle()
+    .catch((error) => {
+      recordRuntimeWorkerError('test_environment', error);
+      appLogger.error('test_environment_reconcile_failed', { error });
+    })
+    .finally(() => {
+      recycleCycle = null;
+    });
+}
+
+export async function startTestEnvironmentService(): Promise<void> {
+  if (recycleTimer || !getTestEnvironmentCapability().available) return;
+  const interval = Math.min(300_000, Math.max(5_000, Number(process.env.TEST_ENV_RECYCLE_POLL_MS ?? 30_000)));
+  try {
+    await runTestEnvironmentCycle();
+  } catch (error) {
+    recordRuntimeWorkerError('test_environment', error);
+    appLogger.error('test_environment_start_failed', { error });
+    throw error;
+  }
+  recycleTimer = setInterval(scheduleTestEnvironmentCycle, interval);
+  recycleTimer.unref();
+}
+
+export async function stopTestEnvironmentService(): Promise<void> {
+  if (recycleTimer) clearInterval(recycleTimer);
+  recycleTimer = null;
+  await recycleCycle?.catch(() => undefined);
+  recycleCycle = null;
 }
 
 testEnvRouter.get(
@@ -347,7 +863,6 @@ testEnvRouter.get(
     const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
     if (!projectId) throw Errors.validation('缺少 projectId 查询参数');
     await assertProjectRole(getPool(), req.auth, projectId, 'read');
-    await recycleExpiredEnvironments(projectId); // 惰性回收
 
     const p = parsePagination(req);
     const params: unknown[] = [projectId];
@@ -381,122 +896,294 @@ testEnvRouter.post(
   '/test-environments/claim',
   h(async (req, res) => {
     requireScope(req.auth, 'test_environment', 'claim');
+    const provider = requireTestEnvironmentProvider();
     const body = parseBody(
       z.object({
         taskId: z.string().uuid(),
         testCaseId: z.string().uuid().optional(),
-        leaseDuration: z.number().int().min(60).max(86_400).default(DEFAULT_LEASE_SECONDS),
+        leaseDuration: z.number().int().min(60).max(86_400).default(3_600),
         requiredSnapshotId: z.string().uuid().optional(),
-        tags: z.array(z.string()).default([]),
+        tags: z.array(z.string().min(1).max(100)).max(20).default([]),
       }),
       req.body,
     );
-    const task = (
-      await getPool().query(`SELECT * FROM tasks WHERE id = $1 AND deleted_at IS NULL`, [body.taskId])
-    ).rows[0];
-    if (!task) throw Errors.notFound('任务', body.taskId);
-    await assertProjectRole(getPool(), req.auth, task.project_id, 'write');
-    await recycleExpiredEnvironments(task.project_id); // 惰性回收
-
-    const { result } = await withIdempotency(req, 'test-env:claim', async (client) => {
-        // 优先匹配 tags 的可用环境，无则任意可用（FOR UPDATE SKIP LOCKED 保证并发领取互斥）
-        let env = body.tags.length
-          ? (
-              await client.query(
-                `SELECT * FROM test_environments WHERE project_id = $1 AND status = 'available' AND tags @> $2
-                 ORDER BY name LIMIT 1 FOR UPDATE SKIP LOCKED`,
-                [task.project_id, body.tags],
-              )
-            ).rows[0]
-          : undefined;
-        env ??= (
-          await client.query(
-            `SELECT * FROM test_environments WHERE project_id = $1 AND status = 'available'
-             ORDER BY name LIMIT 1 FOR UPDATE SKIP LOCKED`,
-            [task.project_id],
-          )
+    const identity = operationIdentity(req, 'provision');
+    const reservation = await withTransaction(async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `${identity.subject}:${identity.operationType}:${identity.key}`,
+      ]);
+      const existing = (
+        await client.query(
+          `SELECT * FROM test_environment_operations
+            WHERE idempotency_subject = $1 AND idempotency_key = $2 AND operation_type = $3`,
+          [identity.subject, identity.key, identity.operationType],
+        )
+      ).rows[0];
+      if (existing) return { replay: replayEnvironmentOperation(existing, identity.requestHash) };
+      const task = (
+        await client.query('SELECT * FROM tasks WHERE id = $1 AND deleted_at IS NULL', [body.taskId])
+      ).rows[0];
+      if (!task) throw Errors.notFound('任务', body.taskId);
+      await assertProjectRole(client, req.auth, task.project_id, 'write');
+      if (body.testCaseId) {
+        const testCase = (
+          await client.query('SELECT id FROM test_cases WHERE id = $1 AND task_id = $2 AND project_id = $3', [
+            body.testCaseId,
+            task.id,
+            task.project_id,
+          ])
         ).rows[0];
-        if (!env) throw Errors.environmentNotAvailable();
-
-        let snapshotApplied = false;
-        if (body.requiredSnapshotId) {
-          const snapshot = (
+        if (!testCase) throw Errors.notFound('测试用例', body.testCaseId);
+      }
+      const snapshot = body.requiredSnapshotId
+        ? (
             await client.query(
-              `SELECT id FROM test_data_snapshots WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL`,
+              'SELECT * FROM test_data_snapshots WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL',
               [body.requiredSnapshotId, task.project_id],
             )
-          ).rows[0];
-          if (!snapshot) throw Errors.notFound('测试数据快照', body.requiredSnapshotId);
-          snapshotApplied = true;
+          ).rows[0]
+        : null;
+      if (body.requiredSnapshotId && !snapshot) throw Errors.notFound('测试数据快照', body.requiredSnapshotId);
+      if (snapshot && Array.isArray(snapshot.mocks) && snapshot.mocks.length > 0) {
+        throw Errors.validation('docker-postgres Provider 不支持外部服务 Mock，不能声称已应用该快照', {
+          snapshotId: snapshot.id,
+        });
+      }
+      const environment = (
+        await client.query(
+          `SELECT * FROM test_environments
+            WHERE project_id = $1 AND status = 'available' AND env_type IN ('docker','postgres')
+              AND tags @> $2::text[]
+            ORDER BY updated_at, name
+            FOR UPDATE SKIP LOCKED LIMIT 1`,
+          [task.project_id, body.tags],
+        )
+      ).rows[0];
+      if (!environment) throw Errors.environmentNotAvailable();
+
+      const generation = Number(environment.provider_generation) + 1;
+      const token = crypto.randomBytes(32).toString('base64url');
+      const operation = (
+        await client.query(
+          `INSERT INTO test_environment_operations
+             (environment_id, project_id, operation_type, generation, snapshot_id,
+              lease_token_hash, lease_expires_at, idempotency_subject, idempotency_key,
+              request_hash, request_json, requested_by_account_id, requested_by_api_key_id,
+              requested_by_agent_id)
+           VALUES ($1,$2,'provision',$3,$4,$5,
+                   now() + make_interval(secs => $6),$7,$8,$9,$10,$11,$12,$13)
+           RETURNING *`,
+          [
+            environment.id,
+            task.project_id,
+            generation,
+            snapshot?.id ?? null,
+            sha256(token),
+            ENVIRONMENT_OPERATION_LEASE_SECONDS,
+            identity.subject,
+            identity.key,
+            identity.requestHash,
+            JSON.stringify(body),
+            req.auth.accountId,
+            req.auth.apiKeyId,
+            req.auth.agentId,
+          ],
+        )
+      ).rows[0];
+      await client.query(
+        `UPDATE test_environments
+            SET status = 'maintenance', provider_generation = $2, current_snapshot_id = NULL,
+                last_health_check_at = NULL, updated_at = now()
+          WHERE id = $1`,
+        [environment.id, generation],
+      );
+      return { replay: null, operation, token, task, environment, snapshot, generation };
+    });
+    if (reservation.replay) {
+      res.json(await awaitEnvironmentOperation(reservation.replay, identity.requestHash));
+      return;
+    }
+    const active = reservation as ProvisionOperationReservation;
+
+    let provisioned: Awaited<ReturnType<typeof provider.provision>> | null = null;
+    let providerResourceCleared = true;
+    try {
+      provisioned = await provider.provision(active.environment.id as string, active.generation);
+      const ready = provisioned;
+      providerResourceCleared = false;
+      await getPool().query(
+        `UPDATE test_environment_operations SET provider_resource_id = $2, updated_at = now()
+          WHERE id = $1 AND status = 'running' AND lease_token_hash = $3`,
+        [active.operation.id, ready.resourceId, sha256(active.token)],
+      );
+      let snapshotResult = null;
+      if (active.snapshot) {
+        snapshotResult = await provider.applySnapshot(
+          ready.connection.database,
+          ready.credentials.database,
+          active.snapshot.datasets as SnapshotDataset[],
+          { cleanBeforeApply: true, validateAfterApply: true },
+        );
+      }
+      const encrypted = encryptEnvironmentCredentials(
+        active.environment.id as string,
+        active.generation,
+        ready.credentials,
+      );
+      const result = await withTransaction(async (client) => {
+        const operation = (
+          await client.query('SELECT * FROM test_environment_operations WHERE id = $1 FOR UPDATE', [active.operation.id])
+        ).rows[0];
+        assertOperationToken(operation, active.token);
+        const environment = (
+          await client.query('SELECT * FROM test_environments WHERE id = $1 FOR UPDATE', [active.environment.id])
+        ).rows[0];
+        if (environment.status !== 'maintenance' || Number(environment.provider_generation) !== active.generation) {
+          throw Errors.conflict('TEST_ENV_OPERATION_STALE', '测试环境已被其他代次接管', {
+            environmentId: environment.id,
+            generation: active.generation,
+          });
         }
         const updated = (
           await client.query(
-            `UPDATE test_environments SET status = 'in_use',
-               leased_by_account_id = $2, leased_by_api_key_id = $3, leased_by_agent_id = $4,
-               leased_for_task_id = $5, leased_for_test_case_id = $6,
-               lease_expires_at = now() + make_interval(secs => $7),
-               lease_heartbeat_at = now(),
-               credentials = $8, credentials_issued_at = NULL,
-               current_snapshot_id = COALESCE($9, current_snapshot_id),
-               updated_at = now()
-             WHERE id = $1 RETURNING *`,
+            `UPDATE test_environments
+                SET env_type = 'docker', status = 'in_use', connection = $2, current_snapshot_id = $3,
+                    leased_by_account_id = $4, leased_by_api_key_id = $5, leased_by_agent_id = $6,
+                    leased_for_task_id = $7, leased_for_test_case_id = $8,
+                    lease_expires_at = now() + make_interval(secs => $9), lease_heartbeat_at = now(),
+                    lease_duration_seconds = $9, credentials = NULL, credentials_issued_at = NULL,
+                    credential_ciphertext = $10, credential_iv = $11, credential_tag = $12,
+                    provider_name = $13, provider_resource_id = $14, provider_generation = $15,
+                    provider_state = $16, provisioned_at = now(), last_health_check_at = now(), updated_at = now()
+              WHERE id = $1 RETURNING *`,
             [
-              env.id, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
-              task.id, body.testCaseId ?? null, body.leaseDuration,
-              JSON.stringify(generateCredentials()), body.requiredSnapshotId ?? null,
+              environment.id,
+              JSON.stringify(ready.connection),
+              active.snapshot?.id ?? null,
+              req.auth.accountId,
+              req.auth.apiKeyId,
+              req.auth.agentId,
+              active.task.id,
+              body.testCaseId ?? null,
+              body.leaseDuration,
+              encrypted.ciphertext,
+              encrypted.iv,
+              encrypted.tag,
+              ready.providerName,
+              ready.resourceId,
+              active.generation,
+              JSON.stringify(ready.providerState),
             ],
           )
         ).rows[0];
         await writeTestDataAudit(client, req.auth, {
-          projectId: task.project_id, environmentId: env.id, snapshotId: body.requiredSnapshotId ?? null,
-          action: 'claimed', details: { taskId: task.id, leaseDuration: body.leaseDuration, tags: body.tags },
+          projectId: active.task.project_id as string,
+          environmentId: environment.id,
+          snapshotId: (active.snapshot?.id as string | undefined) ?? null,
+          action: 'environment_claimed',
+          details: {
+            taskId: active.task.id,
+            generation: active.generation,
+            provider: ready.providerName,
+            snapshotResult,
+            operationId: operation.id,
+          },
         });
-        // 响应不含凭证：凭证经 credentialsEndpoint 一次性获取（10 §3.3）
-        return {
+        await writeTimeline(client, req.auth, {
+          projectId: active.task.project_id as string,
+          eventType: 'test_environment.claimed',
+          targetType: 'test_environment',
+          targetId: environment.id,
+          summary: `领取并启动真实测试环境「${environment.name}」`,
+          payload: {
+            taskId: active.task.id,
+            generation: active.generation,
+            snapshotId: active.snapshot?.id ?? null,
+            operationId: operation.id,
+          },
+        });
+        if (body.testCaseId && active.snapshot) {
+          const activeChangeset = (
+            await client.query(
+              `SELECT cs.id FROM changesets cs
+                JOIN git_verifications gv ON gv.id = cs.git_verification_id AND gv.status = 'verified'
+               WHERE cs.task_id = $1 AND cs.status <> 'superseded'
+               ORDER BY cs.submitted_at DESC LIMIT 1`,
+              [active.task.id],
+            )
+          ).rows[0];
+          if (activeChangeset) {
+            await enqueueAcceptanceJob(client, req.auth, body.testCaseId, activeChangeset.id);
+          }
+        }
+        const response = {
           environmentId: updated.id,
-          name: updated.name,
-          connection: updated.connection ?? {},
+          connection: updated.connection,
           credentialsEndpoint: `/api/v1/test-environments/${updated.id}/credentials`,
           leaseExpiresAt: updated.lease_expires_at,
-          snapshotApplied,
+          snapshotApplied: Boolean(active.snapshot),
+          provider: ready.providerName,
+          generation: active.generation,
         };
-      },
-    );
-    res.json(result);
+        await client.query(
+          `UPDATE test_environment_operations
+              SET status = 'succeeded', response_json = $2, completed_at = now(), updated_at = now()
+            WHERE id = $1`,
+          [operation.id, JSON.stringify(response)],
+        );
+        return response;
+      });
+      res.json(result);
+    } catch (error) {
+      if (provisioned) {
+        providerResourceCleared = await provider.destroy(provisioned.resourceId).then(() => true, () => false);
+      }
+      await failEnvironmentOperation(
+        active.operation.id as string,
+        active.token,
+        {
+          operation: 'provision_or_initialize',
+          message: error instanceof Error ? error.message.slice(0, 2_000) : String(error),
+        },
+        { resetToAvailable: providerResourceCleared },
+      );
+      providerFailure('provision_or_initialize', error);
+    }
   }),
 );
 
-/** 一次性凭证获取：仅租约持有者；每租约周期只成功一次；调用写审计（10 §3.3）。 */
 testEnvRouter.get(
   '/test-environments/:environmentId/credentials',
   h(async (req, res) => {
+    const provider = requireTestEnvironmentProvider();
     const result = await withTransaction(async (client) => {
-      const env = await loadEnvironment(client, pathParam(req, 'environmentId'));
-      await assertProjectRole(client, req.auth, env.project_id, 'write');
-      if (env.status !== 'in_use' || !env.leased_by_account_id) {
-        throw Errors.invalidState('环境当前没有活跃租约', { environmentId: env.id, status: env.status });
-      }
-      assertEnvHolder(env, req.auth);
-      if (env.lease_expires_at && new Date(env.lease_expires_at) <= new Date()) {
-        throw Errors.environmentLeaseExpired(env.id);
-      }
-      if (env.credentials_issued_at) throw Errors.credentialsAlreadyIssued(env.id);
-      const issued = (
-        await client.query(
-          `UPDATE test_environments SET credentials_issued_at = now(), updated_at = now() WHERE id = $1 RETURNING *`,
-          [env.id],
-        )
+      const environment = (
+        await client.query('SELECT * FROM test_environments WHERE id = $1 FOR UPDATE', [pathParam(req, 'environmentId')])
       ).rows[0];
+      if (!environment) throw Errors.notFound('测试环境', pathParam(req, 'environmentId'));
+      await assertProjectRole(client, req.auth, environment.project_id, 'read');
+      assertActiveLease(environment, req.auth);
+      if (environment.credentials_issued_at) throw Errors.credentialsAlreadyIssued(environment.id);
+      if (!await provider.isHealthy(environment.provider_resource_id)) {
+        throw Errors.conflict('TEST_ENVIRONMENT_UNHEALTHY', '真实测试环境健康检查未通过', {
+          environmentId: environment.id,
+        });
+      }
+      const credentials = environmentCredentials(environment);
+      const issuedAt = new Date().toISOString();
+      await client.query(
+        `UPDATE test_environments
+            SET credentials_issued_at = $2, last_health_check_at = now(), updated_at = now()
+          WHERE id = $1`,
+        [environment.id, issuedAt],
+      );
       await writeTestDataAudit(client, req.auth, {
-        projectId: env.project_id, environmentId: env.id, action: 'credentials_issued',
-        details: { leaseExpiresAt: env.lease_expires_at },
+        projectId: environment.project_id,
+        environmentId: environment.id,
+        action: 'credentials_issued',
+        details: { generation: environment.provider_generation },
       });
-      return {
-        environmentId: env.id,
-        database: issued.credentials ?? {},
-        issuedAt: issued.credentials_issued_at,
-        leaseExpiresAt: issued.lease_expires_at,
-      };
+      return { database: credentials.database, issuedAt, leaseExpiresAt: environment.lease_expires_at };
     });
     res.json(result);
   }),
@@ -506,6 +1193,7 @@ testEnvRouter.post(
   '/test-environments/:environmentId/apply-snapshot',
   h(async (req, res) => {
     requireScope(req.auth, 'test_environment', 'update');
+    const provider = requireTestEnvironmentProvider();
     const body = parseBody(
       z.object({
         snapshotId: z.string().uuid(),
@@ -514,38 +1202,175 @@ testEnvRouter.post(
       }),
       req.body,
     );
-    const result = await withTransaction(async (client) => {
-      const env = await loadEnvironment(client, pathParam(req, 'environmentId'));
-      await assertProjectRole(client, req.auth, env.project_id, 'write');
-      if (env.status !== 'in_use' || !env.leased_by_account_id) {
-        throw Errors.invalidState('环境当前没有活跃租约，不能应用快照', { environmentId: env.id, status: env.status });
-      }
-      assertEnvHolder(env, req.auth);
+    const identity = operationIdentity(req, 'apply_snapshot');
+    const reservation = await withTransaction(async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `${identity.subject}:${identity.operationType}:${identity.key}`,
+      ]);
+      const existing = (
+        await client.query(
+          `SELECT * FROM test_environment_operations
+            WHERE idempotency_subject = $1 AND idempotency_key = $2 AND operation_type = $3`,
+          [identity.subject, identity.key, identity.operationType],
+        )
+      ).rows[0];
+      if (existing) return { replay: replayEnvironmentOperation(existing, identity.requestHash) };
+      const environment = (
+        await client.query('SELECT * FROM test_environments WHERE id = $1 FOR UPDATE', [pathParam(req, 'environmentId')])
+      ).rows[0];
+      if (!environment) throw Errors.notFound('测试环境', pathParam(req, 'environmentId'));
+      await assertProjectRole(client, req.auth, environment.project_id, 'write');
+      assertActiveLease(environment, req.auth);
       const snapshot = (
         await client.query(
-          `SELECT * FROM test_data_snapshots WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL`,
-          [body.snapshotId, env.project_id],
+          'SELECT * FROM test_data_snapshots WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL',
+          [body.snapshotId, environment.project_id],
         )
       ).rows[0];
       if (!snapshot) throw Errors.notFound('测试数据快照', body.snapshotId);
-      const updated = (
+      if (Array.isArray(snapshot.mocks) && snapshot.mocks.length > 0) {
+        throw Errors.validation('docker-postgres Provider 不支持外部服务 Mock，不能声称已应用该快照', {
+          snapshotId: snapshot.id,
+        });
+      }
+      const activeOperation = (
         await client.query(
-          `UPDATE test_environments SET current_snapshot_id = $2, updated_at = now() WHERE id = $1 RETURNING *`,
-          [env.id, snapshot.id],
+          `SELECT id FROM test_environment_operations
+            WHERE environment_id = $1 AND status = 'running' FOR UPDATE`,
+          [environment.id],
         )
       ).rows[0];
-      await writeTestDataAudit(client, req.auth, {
-        projectId: env.project_id, environmentId: env.id, snapshotId: snapshot.id, action: 'snapshot_applied',
-        details: { cleanBeforeApply: body.cleanBeforeApply, validateAfterApply: body.validateAfterApply },
-      });
+      if (activeOperation) {
+        throw Errors.conflict('TEST_ENV_OPERATION_IN_PROGRESS', '测试环境已有外部操作正在执行', {
+          environmentId: environment.id,
+          operationId: activeOperation.id,
+        });
+      }
+      const token = crypto.randomBytes(32).toString('base64url');
+      const operation = (
+        await client.query(
+          `INSERT INTO test_environment_operations
+             (environment_id, project_id, operation_type, generation, snapshot_id,
+              lease_token_hash, lease_expires_at, idempotency_subject, idempotency_key,
+              request_hash, request_json, provider_resource_id, requested_by_account_id,
+              requested_by_api_key_id, requested_by_agent_id)
+           VALUES ($1,$2,'apply_snapshot',$3,$4,$5,
+                   now() + make_interval(secs => $6),$7,$8,$9,$10,$11,$12,$13,$14)
+           RETURNING *`,
+          [
+            environment.id,
+            environment.project_id,
+            environment.provider_generation,
+            snapshot.id,
+            sha256(token),
+            ENVIRONMENT_OPERATION_LEASE_SECONDS,
+            identity.subject,
+            identity.key,
+            identity.requestHash,
+            JSON.stringify(body),
+            environment.provider_resource_id,
+            req.auth.accountId,
+            req.auth.apiKeyId,
+            req.auth.agentId,
+          ],
+        )
+      ).rows[0];
       return {
-        environmentId: updated.id,
-        snapshotId: snapshot.id,
-        appliedAt: updated.updated_at,
-        validated: body.validateAfterApply,
+        replay: null,
+        operation,
+        token,
+        environment,
+        snapshot,
+        connection: environmentConnection(environment),
+        credentials: environmentCredentials(environment).database,
       };
     });
-    res.json(result);
+    if (reservation.replay) {
+      res.json(await awaitEnvironmentOperation(reservation.replay, identity.requestHash));
+      return;
+    }
+    const active = reservation as {
+      replay: null;
+      operation: Record<string, unknown>;
+      token: string;
+      environment: Record<string, unknown>;
+      snapshot: Record<string, unknown>;
+      connection: PublicDatabaseConnection;
+      credentials: DatabaseCredentials;
+    };
+    try {
+      const applied = await provider.applySnapshot(
+        active.connection,
+        active.credentials,
+        active.snapshot.datasets as SnapshotDataset[],
+        body,
+      );
+      const result = await withTransaction(async (client) => {
+        const operation = (
+          await client.query('SELECT * FROM test_environment_operations WHERE id = $1 FOR UPDATE', [active.operation.id])
+        ).rows[0];
+        assertOperationToken(operation, active.token);
+        const environment = (
+          await client.query('SELECT * FROM test_environments WHERE id = $1 FOR UPDATE', [active.environment.id])
+        ).rows[0];
+        assertActiveLease(environment, req.auth);
+        if (
+          Number(environment.provider_generation) !== Number(operation.generation)
+          || environment.provider_resource_id !== operation.provider_resource_id
+        ) {
+          throw Errors.conflict('TEST_ENV_OPERATION_STALE', '快照应用结果对应的环境代次已失效', {
+            environmentId: environment.id,
+          });
+        }
+      await client.query(
+        `UPDATE test_environments
+            SET current_snapshot_id = $2, last_health_check_at = now(), updated_at = now()
+          WHERE id = $1`,
+        [environment.id, active.snapshot.id],
+      );
+      await writeTestDataAudit(client, req.auth, {
+        projectId: environment.project_id,
+        environmentId: environment.id,
+        snapshotId: active.snapshot.id as string,
+        action: 'snapshot_applied',
+        details: { ...applied, cleanBeforeApply: body.cleanBeforeApply },
+      });
+      await writeTimeline(client, req.auth, {
+        projectId: environment.project_id,
+        eventType: 'test_environment.snapshot_applied',
+        targetType: 'test_environment',
+        targetId: environment.id,
+        summary: `真实测试环境「${environment.name}」已应用快照「${active.snapshot.name}」`,
+        payload: { snapshotId: active.snapshot.id, validated: applied.validated, tables: applied.tables },
+      });
+      const response = {
+        environmentId: environment.id,
+        snapshotId: active.snapshot.id,
+        appliedAt: new Date().toISOString(),
+        validated: applied.validated,
+        tables: applied.tables,
+      };
+        await client.query(
+          `UPDATE test_environment_operations
+              SET status = 'succeeded', response_json = $2, completed_at = now(), updated_at = now()
+            WHERE id = $1`,
+          [operation.id, JSON.stringify(response)],
+        );
+        return response;
+      });
+      res.json(result);
+    } catch (error) {
+      await failEnvironmentOperation(
+        active.operation.id as string,
+        active.token,
+        {
+          operation: 'apply_snapshot',
+          message: error instanceof Error ? error.message.slice(0, 2_000) : String(error),
+        },
+        { resetToAvailable: false },
+      );
+      providerFailure('apply_snapshot', error);
+    }
   }),
 );
 
@@ -553,47 +1378,160 @@ testEnvRouter.post(
   '/test-environments/:environmentId/release',
   h(async (req, res) => {
     requireScope(req.auth, 'test_environment', 'update');
+    const provider = requireTestEnvironmentProvider();
     const body = parseBody(
       z.object({
         cleanupData: z.boolean().default(true),
-        testResult: z
-          .object({
-            testRunId: z.string().uuid().optional(),
-            passed: z.boolean().optional(),
-            preserveDataForDebug: z.boolean().optional(),
-          })
-          .optional(),
+        testResult: z.object({
+          testRunId: z.string().uuid().optional(),
+          passed: z.boolean().optional(),
+          preserveDataForDebug: z.boolean().default(false),
+        }).optional(),
       }),
       req.body ?? {},
     );
-    const result = await withTransaction(async (client) => {
-      const env = await loadEnvironment(client, pathParam(req, 'environmentId'));
-      await assertProjectRole(client, req.auth, env.project_id, 'write');
-      if (env.status !== 'in_use' || !env.leased_by_account_id) {
-        throw Errors.invalidState('环境当前没有活跃租约，无需释放', { environmentId: env.id, status: env.status });
-      }
-      assertEnvHolder(env, req.auth);
-      // 释放：清租约 + 凭证立即轮换失效（重新生成，issued_at 置 NULL）
+    if (body.testResult?.preserveDataForDebug) {
+      throw Errors.validation('动态环境释放时不能保留可访问凭证；请先导出新的数据快照用于排障');
+    }
+    const identity = operationIdentity(req, 'release');
+    const reservation = await withTransaction(async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `${identity.subject}:${identity.operationType}:${identity.key}`,
+      ]);
+      const existing = (
+        await client.query(
+          `SELECT * FROM test_environment_operations
+            WHERE idempotency_subject = $1 AND idempotency_key = $2 AND operation_type = $3`,
+          [identity.subject, identity.key, identity.operationType],
+        )
+      ).rows[0];
+      if (existing) return { replay: replayEnvironmentOperation(existing, identity.requestHash) };
+      const environment = (
+        await client.query('SELECT * FROM test_environments WHERE id = $1 FOR UPDATE', [pathParam(req, 'environmentId')])
+      ).rows[0];
+      if (!environment) throw Errors.notFound('测试环境', pathParam(req, 'environmentId'));
+      await assertProjectRole(client, req.auth, environment.project_id, 'write');
+      assertActiveLease(environment, req.auth);
+      const token = crypto.randomBytes(32).toString('base64url');
+      const operation = (
+        await client.query(
+          `INSERT INTO test_environment_operations
+             (environment_id, project_id, operation_type, generation, snapshot_id,
+              lease_token_hash, lease_expires_at, idempotency_subject, idempotency_key,
+              request_hash, request_json, provider_resource_id, requested_by_account_id,
+              requested_by_api_key_id, requested_by_agent_id)
+           VALUES ($1,$2,'release',$3,$4,$5,
+                   now() + make_interval(secs => $6),$7,$8,$9,$10,$11,$12,$13,$14)
+           RETURNING *`,
+          [
+            environment.id,
+            environment.project_id,
+            environment.provider_generation,
+            environment.current_snapshot_id,
+            sha256(token),
+            ENVIRONMENT_OPERATION_LEASE_SECONDS,
+            identity.subject,
+            identity.key,
+            identity.requestHash,
+            JSON.stringify(body),
+            environment.provider_resource_id,
+            req.auth.accountId,
+            req.auth.apiKeyId,
+            req.auth.agentId,
+          ],
+        )
+      ).rows[0];
+      await client.query(
+        `UPDATE test_environments SET status = 'recycling', updated_at = now() WHERE id = $1`,
+        [environment.id],
+      );
+      return { replay: null, operation, token, environment };
+    });
+    if (reservation.replay) {
+      res.json(await awaitEnvironmentOperation(reservation.replay, identity.requestHash));
+      return;
+    }
+    const active = reservation as {
+      replay: null;
+      operation: Record<string, unknown>;
+      token: string;
+      environment: Record<string, unknown>;
+    };
+    try {
+      await provider.destroy(active.environment.provider_resource_id as string);
+      const result = await withTransaction(async (client) => {
+        const operation = (
+          await client.query('SELECT * FROM test_environment_operations WHERE id = $1 FOR UPDATE', [active.operation.id])
+        ).rows[0];
+        assertOperationToken(operation, active.token);
+        const environment = (
+          await client.query('SELECT * FROM test_environments WHERE id = $1 FOR UPDATE', [active.environment.id])
+        ).rows[0];
+        if (
+          environment.status !== 'recycling'
+          || Number(environment.provider_generation) !== Number(operation.generation)
+          || environment.provider_resource_id !== operation.provider_resource_id
+        ) {
+          throw Errors.conflict('TEST_ENV_OPERATION_STALE', '释放操作对应的环境代次已失效', {
+            environmentId: environment.id,
+          });
+        }
       const updated = (
         await client.query(
-          `UPDATE test_environments SET status = 'available',
-             leased_by_account_id = NULL, leased_by_api_key_id = NULL, leased_by_agent_id = NULL,
-             leased_for_task_id = NULL, leased_for_test_case_id = NULL,
-             lease_expires_at = NULL, lease_heartbeat_at = NULL,
-             credentials = $2, credentials_issued_at = NULL,
-             current_snapshot_id = CASE WHEN $3 THEN NULL ELSE current_snapshot_id END,
-             updated_at = now()
-           WHERE id = $1 RETURNING *`,
-          [env.id, JSON.stringify(generateCredentials()), body.cleanupData && !(body.testResult?.preserveDataForDebug ?? false)],
+          `UPDATE test_environments
+              SET status = 'available', connection = '{}'::jsonb, current_snapshot_id = NULL,
+                  leased_by_account_id = NULL, leased_by_api_key_id = NULL, leased_by_agent_id = NULL,
+                  leased_for_task_id = NULL, leased_for_test_case_id = NULL,
+                  lease_expires_at = NULL, lease_heartbeat_at = NULL, lease_duration_seconds = NULL,
+                  credentials = NULL, credentials_issued_at = NULL,
+                  credential_ciphertext = NULL, credential_iv = NULL, credential_tag = NULL,
+                  provider_name = NULL, provider_resource_id = NULL, provider_state = '{}'::jsonb,
+                  provisioned_at = NULL, last_health_check_at = now(), updated_at = now()
+            WHERE id = $1 RETURNING *`,
+          [environment.id],
         )
       ).rows[0];
       await writeTestDataAudit(client, req.auth, {
-        projectId: env.project_id, environmentId: env.id, action: 'released',
-        details: { cleanupData: body.cleanupData, testResult: body.testResult ?? null },
+        projectId: environment.project_id,
+        environmentId: environment.id,
+        action: 'environment_released',
+        details: {
+          generation: environment.provider_generation,
+          cleanupData: body.cleanupData,
+          testResult: body.testResult,
+          operationId: operation.id,
+        },
       });
-      return toEnvironment(updated, null);
-    });
-    res.json(result);
+      await writeTimeline(client, req.auth, {
+        projectId: environment.project_id,
+        eventType: 'test_environment.released',
+        targetType: 'test_environment',
+        targetId: environment.id,
+        summary: `释放并销毁真实测试环境「${environment.name}」`,
+        payload: { generation: environment.provider_generation, operationId: operation.id },
+      });
+        const response = toEnvironment(updated);
+        await client.query(
+          `UPDATE test_environment_operations
+              SET status = 'succeeded', response_json = $2, completed_at = now(), updated_at = now()
+            WHERE id = $1`,
+          [operation.id, JSON.stringify(response)],
+        );
+        return response;
+      });
+      res.json(result);
+    } catch (error) {
+      await failEnvironmentOperation(
+        active.operation.id as string,
+        active.token,
+        {
+          operation: 'destroy',
+          message: error instanceof Error ? error.message.slice(0, 2_000) : String(error),
+        },
+        { resetToAvailable: false },
+      );
+      providerFailure('destroy', error);
+    }
   }),
 );
 
@@ -601,46 +1539,43 @@ testEnvRouter.post(
   '/test-environments/:environmentId/lease/heartbeat',
   h(async (req, res) => {
     requireScope(req.auth, 'test_environment', 'update');
-    const body = parseBody(
-      z.object({ leaseDuration: z.number().int().min(60).max(86_400).default(DEFAULT_LEASE_SECONDS) }),
-      req.body ?? {},
-    );
-    // 过期判定与续期在同一事务；回收放到事务之外（事务内抛错会回滚回收写入）
+    const provider = requireTestEnvironmentProvider();
     const result = await withTransaction(async (client) => {
-      const env = await loadEnvironment(client, pathParam(req, 'environmentId'));
-      await assertProjectRole(client, req.auth, env.project_id, 'write');
-      if (env.status !== 'in_use' || !env.leased_by_account_id) {
-        throw Errors.invalidState('环境当前没有活跃租约', { environmentId: env.id, status: env.status });
-      }
-      assertEnvHolder(env, req.auth);
-      // 已过期：标记后在事务外回收并拒绝续期（需重新领取）
-      if (env.lease_expires_at && new Date(env.lease_expires_at) <= new Date()) {
-        return { expired: true as const, projectId: env.project_id as string, environmentId: env.id as string };
+      const environment = (
+        await client.query('SELECT * FROM test_environments WHERE id = $1 FOR UPDATE', [pathParam(req, 'environmentId')])
+      ).rows[0];
+      if (!environment) throw Errors.notFound('测试环境', pathParam(req, 'environmentId'));
+      await assertProjectRole(client, req.auth, environment.project_id, 'write');
+      assertActiveLease(environment, req.auth);
+      if (!await provider.isHealthy(environment.provider_resource_id)) {
+        throw Errors.conflict('TEST_ENVIRONMENT_UNHEALTHY', '真实测试环境健康检查未通过', {
+          environmentId: environment.id,
+        });
       }
       const updated = (
         await client.query(
-          `UPDATE test_environments SET lease_heartbeat_at = now(),
-             lease_expires_at = now() + make_interval(secs => $2), updated_at = now()
-           WHERE id = $1 RETURNING *`,
-          [env.id, body.leaseDuration],
+          `UPDATE test_environments
+              SET lease_heartbeat_at = now(),
+                  lease_expires_at = now() + make_interval(secs => lease_duration_seconds),
+                  last_health_check_at = now(), updated_at = now()
+            WHERE id = $1 RETURNING *`,
+          [environment.id],
         )
       ).rows[0];
+      await writeTestDataAudit(client, req.auth, {
+        projectId: environment.project_id,
+        environmentId: environment.id,
+        action: 'environment_lease_heartbeat',
+        details: { leaseExpiresAt: updated.lease_expires_at },
+      });
       return {
-        expired: false as const,
-        data: {
-          environmentId: updated.id,
-          taskId: updated.leased_for_task_id ?? null,
-          heartbeatAt: updated.lease_heartbeat_at,
-          leaseExpiresAt: updated.lease_expires_at,
-        },
+        environmentId: updated.id,
+        taskId: updated.leased_for_task_id,
+        heartbeatAt: updated.lease_heartbeat_at,
+        leaseExpiresAt: updated.lease_expires_at,
       };
     });
-    if (result.expired) {
-      // 独立事务回收（写 lease_expired_recycled 审计 + 凭证轮换），再返回 409
-      await recycleExpiredEnvironments(result.projectId);
-      throw Errors.environmentLeaseExpired(result.environmentId);
-    }
-    res.json(result.data);
+    res.json(result);
   }),
 );
 
@@ -751,46 +1686,13 @@ testEnvRouter.get(
   }),
 );
 
-/** 按复现包给出复现指引（不真正执行测试，返回 instructions）。 */
 testEnvRouter.post(
   '/test-runs/reproduce',
-  h(async (req, res) => {
+  h(async (req, _res) => {
     requireScope(req.auth, 'test_data', 'create');
-    const body = parseBody(
-      z
-        .object({
-          testRunId: z.string().uuid().optional(),
-          reproductionPackageId: z.string().uuid().optional(),
-          environmentId: z.string().uuid().optional(),
-        })
-        .refine((b) => b.testRunId || b.reproductionPackageId, { message: '缺少 testRunId 或 reproductionPackageId' }),
-      req.body,
-    );
-    const pkg = (
-      await getPool().query(
-        body.reproductionPackageId
-          ? `SELECT * FROM reproduction_packages WHERE id = $1`
-          : `SELECT * FROM reproduction_packages WHERE test_run_id = $1`,
-        [body.reproductionPackageId ?? body.testRunId],
-      )
-    ).rows[0];
-    if (!pkg) throw Errors.notFound('复现包', body.reproductionPackageId ?? body.testRunId);
-    await assertProjectRole(getPool(), req.auth, pkg.project_id, 'write');
-    const contents = (pkg.contents ?? {}) as Record<string, unknown>;
-    const instructions = [
-      ...(Array.isArray(contents.reproductionSteps) ? (contents.reproductionSteps as string[]) : []),
-      body.environmentId ? `目标环境：${body.environmentId}` : '未指定环境：请先领取测试环境',
-    ];
-    await writeTestDataAudit(getPool(), req.auth, {
-      projectId: pkg.project_id, environmentId: body.environmentId ?? null, snapshotId: pkg.snapshot_id ?? null,
-      action: 'reproduce_requested', details: { reproductionPackageId: pkg.id, testRunId: pkg.test_run_id },
-    });
-    res.status(201).json({
-      reproduced: true,
-      newTestRunId: null,
-      reproductionPackageId: pkg.id,
-      instructions,
-      differences: {},
+    requireTestEnvironmentProvider();
+    throw Errors.capabilityNotConfigured('test_reproduction_runner', {
+      reason: 'trusted_reproduction_runner_not_implemented',
     });
   }),
 );

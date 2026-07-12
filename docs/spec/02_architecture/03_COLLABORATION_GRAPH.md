@@ -1,6 +1,7 @@
 # 研发协作图谱设计
 
-版本：v0.2
+版本：v0.4
+日期：2026-07-12
 
 ## 1. 设计目标
 
@@ -68,7 +69,9 @@
 | shares_resource | 共享资源：A 与 B 操作同一资源，需要协调执行 |
 | data_flow | 数据流：A 的输出是 B 的输入 |
 
-## 4. 单需求图谱
+## 4. Canonical 单需求图谱
+
+Canonical graph 是完整事实源，必须保留所有事实对象和关系。它不受主画布为提升可读性而进行的聚合影响：
 
 ```text
 Requirement
@@ -89,17 +92,50 @@ Requirement
   └── Feature B
 ```
 
+上图中的 Task 是 TaskContract/Agent 执行契约，不是界面主面板中的功能点。一个 Feature 可以关联多个
+TaskContract；设计、开发、测试、评审、验收、分诊和拆分等工作对 Agent 都是可执行工作项，但不因此
+成为主流程的业务节点。
+
 ## 5. 图谱投影视图
 
-系统应支持多种视图：
+系统应支持主流程投影和多种专项审计视图。任何投影都不得反向覆盖 canonical graph，也不得因节点聚合
+丢失版本、证据、评审或问题事实。
 
-### 5.1 单需求视图
+### 5.1 单需求主流程投影
 
-以某个需求为中心，展示完整链路。
+默认产品画布固定展示：
+
+```text
+需求提出 -> 功能点 -> 方案设计 -> 编码实现 -> 测试用例 -> 完整验收
+```
+
+投影规则：
+
+- 每个 Requirement 生成一个“需求提出”节点；
+- 每个 Feature 生成一条横向泳道，包含 Feature 和四个合成阶段节点；
+- 合成节点类型为 `design_phase`、`development_phase`、`verification_phase`、`acceptance_phase`；
+- 每个功能点恰好一个“测试用例”阶段节点，该节点可聚合任意数量 TestCase 和 TestRun；
+- TaskContract、ImpactArea、Contract、ChangeSet、Commit、TestCase、TestRun、Review、Issue、
+  ChangeRequest 和 Decision 不独立出现在主流程画布；
+- 每个阶段节点携带 `detailTarget`、评审轮次摘要、关键计数、Agent 工位摘要和未关闭 Issue 摘要；
+- 阶段状态由服务端基于完整 canonical facts 聚合，前端不得依据懒加载子集计算；
+- 评审打回、测试失败和返工只更新原阶段的聚合状态与时间线，不创建“打回”或“返工”节点；
+- 多轮对抗评审始终绑定不可变版本：Requirement 使用 Requirement Revision；Feature 的各主流程阶段使用
+  `feature_stage_revisions` 的服务端事实快照。阶段 ReviewRound 目标固定为真实
+  `target_type=feature + target_id=Feature.id + target_stage`，历史轮次在原节点详情内展示；
+- 所有功能点的完整验收通过后，Requirement 才能完成。
+
+合成阶段只具有投影身份，不是新的领域事实，也不能成为 Review、Issue 或 workflow command 的伪目标。
+阶段评审的事实身份来自 Feature、`target_stage` 和不可变 FeatureStageRevision，而不是 synthetic phase id。
+交互必须落到服务端返回的 `detailTarget`。CanvasNode 可以保存其坐标和折叠状态，但不能替代任何业务边。
+
+持久化 Canvas 投影的缓存身份是 `(project_graph_revision, projection_version)` 二元组：业务事实变化只推进
+项目图 revision，投影算法语义变化只推进代码级 projection version。任一不匹配都必须在读取时加锁重物化，
+并保留已有节点坐标；不得为了刷新展示缓存伪造业务事实变化，也不得让部署后的旧物化结果无限存活。
 
 ### 5.2 问题视图
 
-只显示红色节点：
+按 Issue 和关联事实展开失败、阻塞、冲突和过期上下文：
 
 - 测试失败；
 - 评审失败；
@@ -109,15 +145,30 @@ Requirement
 
 ### 5.3 任务依赖视图
 
-展示任务依赖和阻塞关系。
+展示 TaskContract、ImpactArea、依赖和阻塞关系。该专项视图可逐项展示 Task 节点，但入口和队列统一
+称“Agent 工作池”，避免与 Feature/功能点混淆。
 
 ### 5.4 测试覆盖视图
 
-展示验收标准到测试用例、测试执行的覆盖关系。
+展示验收标准到 TestCase、TestRun、ChangeSet 的覆盖关系。该审计视图允许一个用例一个节点；切回
+主流程时必须重新聚合为每个功能点一个“测试用例”阶段节点。
 
 ### 5.5 Agent 工作视图
 
-展示不同 Agent 当前领取、处理、提交的任务。
+展示不同 Agent 当前可领取、已领取、处理中、阻塞和已提交的 Agent 工作项，以及租约、上下文快照和
+所属需求/功能点/阶段。
+
+测试与验收工种必须继续按 `assignmentKind` 区分事实目标：`task_test`、`task_complete` 指向 Task，
+`verification_stage_close`、`acceptance_stage_close` 指向 Feature。四类工作占用是执行回执，不增加主流程
+节点，也不替代 ReviewRound、阶段批准或 `complete_task`。固定编排为 Task 测试领域证据全部满足且没有
+active 测试占用后收口 verification，独立批准且没有 active verification 收口占用后收口 acceptance，
+再经独立批准且没有 active acceptance 收口占用后逐 Task 完成。领域 evidence 是阶段放行事实源；
+`completed` assignment 历史不是业务门禁，释放或过期的占用也不能永久阻塞后续阶段。
+
+### 5.6 评审与变更追溯视图
+
+展示 Review 的目标版本和轮次、Issue 的修复/验证证据，以及 Contract Baseline、ChangeSet、Commit、
+PR/MR 和 ChangeRequest 的完整追溯链。该视图用于审计，不改变默认主流程节点集合。
 
 ## 6. 图谱查询能力
 
@@ -134,7 +185,10 @@ GET /api/v1/graph/projects/{projectId}/conflicts
 
 - 需求删除后，图谱关系软删除；
 - 任务完成前，不允许删除必要测试用例；
-- Contract 冻结后，相关任务记录 contract version；
+- Contract 冻结后生成绑定不可变 Revision/content hash 的 Baseline；任务只记录 `contractBaselineId`，不保存裸 version；
 - ChangeRequest 接受后，需要生成影响边；
 - Issue 关闭必须记录验证证据；
-- CanvasEdge 不能替代图谱业务边。
+- CanvasEdge 不能替代图谱业务边；
+- 主流程投影节点的增删不得级联增删 canonical facts；
+- 新增 TestCase、TestRun、Review、Issue 或 ChangeSet 不得增加主流程节点数量；
+- Review 打回必须保持原阶段投影节点身份和坐标，仅更新状态、轮次、问题摘要与时间线。

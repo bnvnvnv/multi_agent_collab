@@ -1,57 +1,102 @@
 # 备份与恢复
 
-## 1. 备份范围
+版本：v0.3
+更新日期：2026-07-11
 
-必须备份：
+## 1. 责任边界
 
-- PostgreSQL；
-- 对象存储中的测试证据；
-- 配置文件；
-- OpenAPI 和迁移文件。
+仓库内脚本负责 PostgreSQL 全量备份、归档校验、受控恢复和恢复演练。正式部署还必须由运行环境负责：
 
-不备份：
+- PostgreSQL WAL 归档或等价增量备份；
+- 外部对象存储中的测试附件与证据；
+- `.env` 之外的密钥托管配置；
+- OpenAPI、迁移文件和部署清单对应的 Git revision。
 
-- API Key 原文，因为系统不保存原文；
-- 临时日志。
+API Key 原文、Session Token 和一次性凭证不在备份范围内，因为服务端不持久化这些原文。
 
-## 2. 备份频率
+## 2. 全量备份
 
-本地开发/演示环境：
+`scripts/backup.sh` 在 `REPEATABLE READ READ ONLY` 事务中导出 PostgreSQL snapshot，使用同一 snapshot
+生成 custom archive 与 Manifest v2。Manifest 包含迁移 head、归档大小、明文/最终归档 SHA-256，以及以下
+19 张关键表的一致性计数：
 
-- 每日全量备份；
-- 重要演示前手动备份。
+```text
+accounts, api_keys, projects, requirements, features, design_docs, contracts, tasks,
+changesets, test_runs, reviews, issues, timeline_events, audit_logs, event_outbox,
+canvas_views, canvas_nodes, canvas_edges, schema_migrations
+```
 
-正式团队部署：
+直接连接数据库：
 
-- 每日全量；
-- 每小时增量或 WAL；
-- 保留至少 30 天。
+```bash
+DATABASE_URL=postgresql://... \
+BACKUP_DIR=/var/backups/macs \
+BACKUP_REQUIRE_ENCRYPTION=true \
+BACKUP_AGE_RECIPIENT=age1... \
+./scripts/backup.sh
+```
 
-## 3. 恢复流程
+Compose 部署可省略 `DATABASE_URL`，脚本默认使用 `postgres` 服务；也可通过
+`POSTGRES_CONTAINER` 指定容器。正式环境应启用 age 加密，并可配置 `BACKUP_S3_URI`、
+`BACKUP_S3_SSE` 与 `BACKUP_REQUIRE_UPLOAD=true` 使上传失败直接导致备份失败。
 
-1. 停止应用写入；
-2. 恢复数据库；
-3. 恢复对象存储；
-4. 启动后端；
-5. 执行健康检查；
-6. 抽查项目、需求、任务、时间线；
-7. 执行 smoke test。
+建议频率：
 
-## 4. 数据一致性检查
+- 每日一次全量备份，`RETENTION_DAYS` 至少为 30；
+- 正式团队部署启用每小时 WAL/增量归档；
+- 高风险迁移或重要演示前额外执行一次全量备份。
 
-恢复后检查：
+## 3. 恢复前校验
 
-- Requirement 数量；
-- Task 数量；
-- Timeline 数量；
-- Issue 状态；
-- Canvas 节点；
-- API Key 状态。
+任何恢复都必须先校验归档。Manifest 是完整备份的提交标记，缺失、重复字段、未知字段、文件名不符、
+大小或任一 SHA-256 不符都会 fail closed。
 
-## 5. 灾难恢复演练
+```bash
+./scripts/verify-backup.sh \
+  --manifest /var/backups/macs/example.dump.age.manifest \
+  --identity /run/secrets/backup-age-key \
+  /var/backups/macs/example.dump.age
+```
 
-至少每月演练一次：
+## 4. 恢复流程
 
-- 使用备份恢复到临时环境；
-- 执行 E2E smoke；
-- 确认任务状态和时间线一致。
+1. 停止后端写入并记录待恢复归档、Manifest 和目标 Git revision。
+2. 运行 `verify-backup.sh`。
+3. 优先恢复到新数据库名并完成演练校验。
+4. 恢复外部对象存储和部署密钥。
+5. 启动与 Manifest migration head 对应的后端版本。
+6. 检查 `/api/v1/readyz`、登录、项目查询、图谱和时间线。
+7. 执行 API 与浏览器 smoke test 后再开放流量。
+
+恢复到随机新库：
+
+```bash
+DATABASE_URL=postgresql://... ./scripts/restore.sh \
+  --manifest backups/example.dump.manifest backups/example.dump
+```
+
+覆盖已有数据库必须传 `--confirm-destructive`。恢复到 live `collab` 同样必须显式确认；
+`postgres`、`template0` 和 `template1` 永远禁止作为目标。失败恢复创建的临时库会自动清理。
+
+## 5. 恢复演练
+
+至少每月运行一次自动演练：
+
+```bash
+DATABASE_URL=postgresql://... ./scripts/restore-drill.sh \
+  --manifest backups/example.dump.manifest backups/example.dump
+```
+
+演练会恢复到随机数据库，验证 19 表计数和迁移 head，并检查：
+
+- Requirement、Feature、Design、Contract、Task 当前版本均有对应不可变版本快照；
+- API Key 仍绑定有效 Account；
+- ChangeSet、TestRun 和 Canvas 节点/边没有跨项目关联；
+- 临时演练数据库在成功或失败后均被删除。
+
+仓库脚本自身的发布门禁使用非空隔离数据集，并覆盖篡改拒绝和危险恢复门禁：
+
+```bash
+POSTGRES_CONTAINER=mac-phase-pg BACKUP_TEST_DB_NAME=collab_test \
+  ./scripts/test-backup-restore.sh
+```

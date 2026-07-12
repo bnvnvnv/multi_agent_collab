@@ -1,19 +1,18 @@
 # Context Package 规范
 
-> 版本：v0.2
+> 版本：v0.3
 
 ## 1. 用途
 
 Context Package 是 Agent 执行任务前必须读取的完整上下文。它也是判断 Agent 是否基于过期信息开发的依据。
 
-获取端点：`GET /agent/tasks/{taskId}/context-package`。字段名以后端 v0.2 返回为准。
+获取端点：`GET /agent/tasks/{taskId}/context-package`。字段名以后端 v0.3 返回为准。
 
 ## 2. 顶层结构
 
 ```json
 {
   "contextSnapshotId": "ctx_001",
-  "generatedAt": "2026-06-29T10:00:00Z",
   "task": {},
   "requirements": [],
   "features": [],
@@ -27,6 +26,7 @@ Context Package 是 Agent 执行任务前必须读取的完整上下文。它也
   "changesets": [],
   "testCases": [],
   "testRuns": [],
+  "runnerAttestations": [],
   "reviews": [],
   "issues": [],
   "changeRequests": [],
@@ -44,6 +44,9 @@ Context Package 是 Agent 执行任务前必须读取的完整上下文。它也
 - `blockedBy`：当前实际阻塞本任务的任务/对象列表，非空时不应开始开发；
 - `relatedTasks`：同需求/同影响范围的相关任务，用于避免重复实现和冲突；
 - `changesets`：本任务的历史 ChangeSet（含被 superseded 的旧提交）；
+- `testRuns`：直接包含执行 commit、`attestationId` 与 `trustStatus`，不可把客户端自报日志当作可信机器证据；
+- `runnerAttestations`：当前任务的 Runner/签名 fingerprint/Job/commit/CI Run/TestRun 绑定及撤销状态；不含签名、公钥或私钥；
+- `contracts[].baseline`：任务显式绑定的不可变 Contract Baseline，含 `id/revisionId/revisionNumber/contentHash/status`；同设计下的背景 Contract 可能没有 baseline，不能作为实现依据；
 - `changeRequests`：与本任务关联的变更请求及其状态（关注 change_pending 的文档）；
 - `decisions`：与本任务相关的历史决策记录，开发前必须遵守；
 - `timeline`：本任务的关键事件时间线，用于快速了解来龙去脉。
@@ -69,7 +72,9 @@ Context Package 是 Agent 执行任务前必须读取的完整上下文。它也
       {
         "entityType": "contract",
         "entityId": "contract_001",
-        "version": 2
+        "version": 2,
+        "baselineId": "baseline_001",
+        "contentHash": "sha256:..."
       },
       {
         "entityType": "task",
@@ -109,7 +114,7 @@ Context Package 是 Agent 执行任务前必须读取的完整上下文。它也
 字段说明：
 
 - `mustPassChecks`：complete_task 前必须全部满足的检查项（v0.2 起替代旧字段名 `requiredChecks`）；
-- `contextVersions`：见第 4 节；
+- `contextVersions`：见第 4 节；Contract 项还必须核对 `baselineId` 与 `contentHash`；
 - `requiredTestCaseIds` / `knownRisks` / `openQuestions`：扩展字段，服务端 v0.2 起返回。
 
 ## 6. Agent 使用方式
@@ -118,7 +123,7 @@ Context Package 是 Agent 执行任务前必须读取的完整上下文。它也
 
 1. 读取 task.goal；
 2. 读取 task.boundary；
-3. 读取 contracts；
+3. 读取 contracts，并确认任务所需项都带 active baseline；
 4. 读取 constraints.allowedImpactAreas；
 5. 读取 dependencies 和 blockedBy（blockedBy 非空则不要开工）；
 6. 读取 open issues 和 decisions；
@@ -136,10 +141,11 @@ Context Package 是 Agent 执行任务前必须读取的完整上下文。它也
 
 评审 Agent 应这样使用：
 
-1. 读取目标版本（constraints.contextVersions）；
-2. 对照 requirement/design/task/contract；
+1. 读取目标 open Review Round 的 revisionId/revisionNumber；
+2. 对照 requirement/design/task/contract 与 Contract Baseline hash；
 3. 检查 ChangeSet 是否满足任务契约；
-4. 提交 review。
+4. 核对 `runnerAttestations[].trustStatus`、subject commit 和对应 CI Run/TestRun；
+5. 提交 review。
 
 ## 7. 过期判断
 
@@ -148,7 +154,7 @@ Context Package 是 Agent 执行任务前必须读取的完整上下文。它也
 ```text
 requirement version changed
 design version changed
-contract version changed
+contract baseline id/revision/content hash changed or baseline superseded
 task version changed
 dependency status changed
 ```
@@ -163,10 +169,11 @@ dependency status changed
 - related requirements；
 - related features；
 - related design docs；
-- related contracts；
+- related contracts；任务绑定项必须带 active Baseline；
 - repositories；
 - dependencies 和 blockedBy；
 - impact areas；
-- constraints（含 mustPassChecks 和 contextVersions）。
+- constraints（含 mustPassChecks 和 contextVersions）；
+- 当前任务的 `runnerAttestations` 数组（允许为空，但字段不能缺失）。
 
 缺少这些字段时，Agent 不应开发。

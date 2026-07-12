@@ -193,8 +193,8 @@
 交付：
 
 - ChangeSet；
-- commits；
-- PR；
+- repositoryId / source branch / headCommitSha（base 由服务端目标 ref 推导）；
+- 服务端 Git Verification 及派生 commits / changedFiles / diffHash；
 - diffSummary；
 - contextSnapshotId。
 

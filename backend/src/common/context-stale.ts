@@ -5,7 +5,7 @@ import { assertTransition } from './state-machine.js';
 import { recomputeUpstreamStatus } from './upstream-status.js';
 
 /**
- * 上下文过期传播（07 §12 / 对抗审核 P1：PATCH 需求/设计同样要传播 stale）。
+ * 上下文过期传播（07 §12）：PATCH 需求/设计同样要传播 stale。
  * 变更请求 accept 与 requirement/design 直接 PATCH 共用。
  */
 

@@ -8,6 +8,7 @@ import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import * as api from '../../api/client';
 import { ApiError } from '../../api/client';
+import type { IssueEvidenceType } from '../../api/types';
 import { toast, toastApiError } from '../../state/ui';
 
 export interface ActionBarProps {
@@ -25,10 +26,21 @@ const MISSING_CONDITION_LABELS: Record<string, string> = {
   code_review_approved: '代码评审未通过',
   required_tests_passed: '必测用例未全部通过',
   critical_high_issues_closed: '存在未关闭的严重/高危问题',
-  hard_dependencies_done: '存在未完成的依赖任务',
+  hard_dependencies_done: '存在未完成的依赖 Agent 工作项',
   ci_passed: 'CI 验证未通过（等待独立 CI Runner 回报）',
   machine_acceptance_passed: '机器验收未通过（必测用例需由 Acceptance Runner 按契约执行）',
+  contract_baselines_active: 'Agent 工作项引用的契约基线已失效',
+  context_snapshot_current: '变更集上下文快照已过期',
+  critical_conflicts_resolved: '存在未解决的严重冲突',
 };
+
+const ISSUE_EVIDENCE_TYPES: Array<{ value: IssueEvidenceType; label: string }> = [
+  { value: 'changeset', label: '变更集' },
+  { value: 'git_verification', label: 'Git 验证' },
+  { value: 'test_run', label: '测试执行' },
+  { value: 'ci_run', label: 'CI 执行' },
+  { value: 'runner_attestation', label: 'Runner 签名' },
+];
 
 function missingConditionsText(err: ApiError): string | null {
   const list = err.details?.missingConditions;
@@ -36,12 +48,7 @@ function missingConditionsText(err: ApiError): string | null {
   return list.map((c) => MISSING_CONDITION_LABELS[String(c)] ?? String(c)).join('；');
 }
 
-/** 评审打回目标类型（POST /reviews 的 targetType 枚举） */
-function reviewTargetType(entityType: string): string {
-  return entityType === 'design' ? 'design_doc' : entityType;
-}
-
-export default function ActionBar({ entityType, entityId, status, version }: ActionBarProps) {
+export default function ActionBar({ entityType, entityId, status }: ActionBarProps) {
   const queryClient = useQueryClient();
   const s = (status ?? '').toLowerCase();
   /** 打回意见输入区是否展开 */
@@ -50,13 +57,24 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
   /** Issue 解决说明输入区 */
   const [resolving, setResolving] = useState(false);
   const [resolution, setResolution] = useState('');
+  const [fixedChangesetId, setFixedChangesetId] = useState('');
+  const [resolveEvidenceType, setResolveEvidenceType] = useState<IssueEvidenceType>('changeset');
+  const [resolveEvidenceId, setResolveEvidenceId] = useState('');
+  /** Issue 独立复验与风险裁决输入区 */
+  const [verifyPassed, setVerifyPassed] = useState<boolean | null>(null);
+  const [verifyNote, setVerifyNote] = useState('');
+  const [verifyEvidenceType, setVerifyEvidenceType] = useState<IssueEvidenceType>('test_run');
+  const [verifyEvidenceId, setVerifyEvidenceId] = useState('');
+  const [adjudicating, setAdjudicating] = useState(false);
+  const [closeReason, setCloseReason] = useState<'wont_fix' | 'duplicate' | 'invalid'>('wont_fix');
+  const [closeNote, setCloseNote] = useState('');
   /** 重新打开（D2 可重做）/ 人工暂停（§9.6）的原因输入区 */
   const [reopening, setReopening] = useState(false);
   const [reopenReason, setReopenReason] = useState('');
   const [pausing, setPausing] = useState(false);
   const [pauseReason, setPauseReason] = useState('');
 
-  /** 动作成功后：失效详情/画布/时间线/任务池，一律以后端为准 */
+  /** 动作成功后：失效详情/画布/时间线/Agent 工作池，一律以后端为准 */
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: ['entity'] });
     queryClient.invalidateQueries({ queryKey: ['canvas'] });
@@ -66,6 +84,7 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
     queryClient.invalidateQueries({ queryKey: ['issue', entityId] });
     queryClient.invalidateQueries({ queryKey: ['work-queue'] });
     queryClient.invalidateQueries({ queryKey: ['project-stats'] });
+    queryClient.invalidateQueries({ queryKey: ['feature-stage-review'] });
   };
 
   const action = useMutation({
@@ -74,10 +93,17 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
       toast(`「${input.label}」已执行`, 'success');
       setRejecting(false);
       setResolving(false);
+      setVerifyPassed(null);
+      setAdjudicating(false);
       setReopening(false);
       setPausing(false);
       setComments('');
       setResolution('');
+      setFixedChangesetId('');
+      setResolveEvidenceId('');
+      setVerifyNote('');
+      setVerifyEvidenceId('');
+      setCloseNote('');
       setReopenReason('');
       setPauseReason('');
       invalidate();
@@ -102,8 +128,8 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
   const buttons: React.ReactNode[] = [];
   const hints: string[] = [];
 
-  if (entityType === 'requirement' || entityType === 'design' || entityType === 'task') {
-    if (s === 'draft' || s === 'changes_requested' || s === 'clarifying') {
+  if (entityType === 'requirement' || entityType === 'design' || entityType === 'contract' || entityType === 'task') {
+    if (s === 'draft' || s === 'changes_requested' || s === 'clarifying' || s === 'change_pending') {
       buttons.push(
         <button key="submit" className="btn btn--sm btn--primary" disabled={busy}
           onClick={() => run('提交评审', () => api.submitEntityReview(entityType, entityId))}>
@@ -111,10 +137,10 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
         </button>,
       );
     }
-    if (s === 'submitted_for_review') {
+    if (s === 'submitted_for_review' || (entityType === 'contract' && s === 'reviewing')) {
       buttons.push(
         <button key="approve" className="btn btn--sm btn--primary" disabled={busy}
-          onClick={() => run('评审通过', () => api.approveEntity(entityType, entityId))}>
+          onClick={() => run('评审通过', () => api.reviewEntity(entityType, entityId, 'approved'))}>
           通过
         </button>,
         <button key="reject" className="btn btn--sm btn--danger" disabled={busy}
@@ -125,7 +151,7 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
     }
   }
 
-  // 重新打开（UI 重设计 §9.5，D2 可重做）：done 的需求/功能点/任务回到工作态
+  // 重新打开（UI 设计系统 §9.5，D2 可重做）：done 的需求/功能点/任务回到工作态
   if ((entityType === 'requirement' || entityType === 'feature' || entityType === 'task') && s === 'done') {
     buttons.push(
       <button key="reopen" className="btn btn--sm" disabled={busy} onClick={() => setReopening((v) => !v)}>
@@ -143,11 +169,20 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
     );
   }
 
+  if (entityType === 'contract' && s === 'approved') {
+    buttons.push(
+      <button key="freeze-contract" className="btn btn--sm" disabled={busy}
+        onClick={() => run('冻结契约', () => api.freezeContract(entityId))}>
+        冻结契约
+      </button>,
+    );
+  }
+
   if (entityType === 'task') {
     if (s === 'ready') {
       buttons.push(
         <button key="claim" className="btn btn--sm btn--primary" disabled={busy}
-          onClick={() => run('认领任务', () => api.claimTask(entityId))}>
+          onClick={() => run('认领开发工作项', () => api.claimTask(entityId))}>
           认领
         </button>,
       );
@@ -165,15 +200,15 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
       buttons.push(
         <button key="release" className="btn btn--sm" disabled={busy}
           onClick={() => {
-            if (window.confirm('释放任务将清空当前领取与租约，任务回到 ready。确定释放吗？')) {
-              run('释放任务', () => api.releaseTask(entityId));
+            if (window.confirm('释放开发工作项将清空当前领取与租约，工作项回到 ready。确定释放吗？')) {
+              run('释放开发工作项', () => api.releaseTask(entityId));
             }
           }}>
-          释放任务
+          释放工作项
         </button>,
       );
     }
-    // 人工暂停（UI 重设计 §9.6）：交付链路中的任务可被协调者按下暂停键
+    // 人工暂停（UI 设计系统 §9.6）：交付链路中的任务可被协调者按下暂停键
     if (['ready', 'claimed', 'in_progress', 'changeset_submitted', 'ci_running', 'code_reviewing', 'testing', 'test_failed', 'review_failed'].includes(s)) {
       buttons.push(
         <button key="block" className="btn btn--sm" disabled={busy} onClick={() => setPausing((v) => !v)}>
@@ -198,7 +233,7 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
           确认新上下文并恢复
         </button>,
       );
-      hints.push('上游需求/设计/契约已变更：请先查看最新内容，确认无冲突后再恢复任务');
+      hints.push('上游需求/设计/契约已变更：请先查看最新内容，确认无冲突后再恢复工作项');
     }
     if (s === 'test_failed' || s === 'review_failed') {
       hints.push('等待 Agent 修复（测试/评审未通过由负责 Agent 提交新变更集修复）');
@@ -218,27 +253,29 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
     if (s === 'open' || s === 'fixing') {
       buttons.push(
         <button key="resolve" className="btn btn--sm btn--primary" disabled={busy}
-          onClick={() => setResolving((v) => !v)}>
+          onClick={() => {
+            setResolving((v) => !v);
+            setAdjudicating(false);
+          }}>
           标记已解决
         </button>,
-        <button key="wontfix" className="btn btn--sm" disabled={busy}
+        <button key="adjudicate" className="btn btn--sm" disabled={busy}
           onClick={() => {
-            if (window.confirm('确认以"不修复（wont_fix）"关闭该问题？关闭后不再阻塞任务完成。')) {
-              run('不修复关闭', () => api.closeIssue(entityId, { reason: 'wont_fix' }));
-            }
+            setAdjudicating((v) => !v);
+            setResolving(false);
           }}>
-          不修复关闭
+          风险裁决
         </button>,
       );
     }
     if (s === 'resolved') {
       buttons.push(
         <button key="verify-pass" className="btn btn--sm btn--primary" disabled={busy}
-          onClick={() => run('验证通过', () => api.verifyIssue(entityId, true))}>
+          onClick={() => setVerifyPassed((value) => value === true ? null : true)}>
           验证通过
         </button>,
         <button key="verify-fail" className="btn btn--sm btn--danger" disabled={busy}
-          onClick={() => run('验证不通过', () => api.verifyIssue(entityId, false))}>
+          onClick={() => setVerifyPassed((value) => value === false ? null : false)}>
           验证不通过
         </button>,
       );
@@ -251,7 +288,7 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
           关闭问题
         </button>,
       );
-      hints.push('验证已通过：关闭后该问题不再计入任务完成的阻塞条件');
+      hints.push('验证已通过：关闭后该问题不再计入 Agent 工作项完成的阻塞条件');
     }
   }
 
@@ -276,15 +313,10 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
           <div className="drawer__actions-row">
             <button
               className="btn btn--sm btn--danger"
-              disabled={busy || !comments.trim() || version === undefined}
+              disabled={busy || !comments.trim()}
               onClick={() =>
                 run('打回', () =>
-                  api.requestChanges({
-                    targetType: reviewTargetType(entityType),
-                    targetId: entityId,
-                    targetVersion: version!,
-                    comments: comments.trim(),
-                  }),
+                  api.reviewEntity(entityType, entityId, 'changes_requested', comments.trim()),
                 )
               }
             >
@@ -302,7 +334,7 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
             className="input form-textarea drawer__actions-textarea"
             placeholder={
               entityType === 'task'
-                ? '重开原因（建议填写）：重开将作废现有变更集证据链，任务回到就绪待领取…'
+                ? '重开原因（建议填写）：重开将作废现有变更集证据链，工作项回到就绪待领取…'
                 : '重开原因（建议填写）：说明为什么需要重做…'
             }
             value={reopenReason}
@@ -334,7 +366,7 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
             <button
               className="btn btn--sm btn--danger"
               disabled={busy}
-              onClick={() => run('暂停任务', () => api.blockTask(entityId, pauseReason.trim() || undefined))}
+              onClick={() => run('暂停工作项', () => api.blockTask(entityId, pauseReason.trim() || undefined))}
             >
               确认暂停
             </button>
@@ -343,7 +375,7 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
         </div>
       )}
 
-      {/* Issue 解决：需填写 resolution 说明 */}
+      {/* Issue 解决：说明 + 已验证 ChangeSet 或服务端可核验证据。 */}
       {resolving && (
         <div className="drawer__actions-form">
           <textarea
@@ -352,15 +384,136 @@ export default function ActionBar({ entityType, entityId, status, version }: Act
             value={resolution}
             onChange={(e) => setResolution(e.target.value)}
           />
+          <label className="drawer__actions-field">
+            <span>修复 ChangeSet ID</span>
+            <input
+              className="input"
+              placeholder="ChangeSet UUID"
+              value={fixedChangesetId}
+              onChange={(e) => setFixedChangesetId(e.target.value)}
+            />
+          </label>
+          <div className="drawer__actions-evidence">
+            <label className="drawer__actions-field">
+              <span>其他证据</span>
+              <select
+                className="input"
+                value={resolveEvidenceType}
+                onChange={(e) => setResolveEvidenceType(e.target.value as IssueEvidenceType)}
+              >
+                {ISSUE_EVIDENCE_TYPES.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="drawer__actions-field drawer__actions-field--id">
+              <span>证据 ID</span>
+              <input
+                className="input"
+                placeholder="Evidence UUID"
+                value={resolveEvidenceId}
+                onChange={(e) => setResolveEvidenceId(e.target.value)}
+              />
+            </label>
+          </div>
           <div className="drawer__actions-row">
             <button
               className="btn btn--sm btn--primary"
-              disabled={busy || !resolution.trim()}
-              onClick={() => run('标记已解决', () => api.resolveIssue(entityId, resolution.trim()))}
+              disabled={busy || !resolution.trim() || (!fixedChangesetId.trim() && !resolveEvidenceId.trim())}
+              onClick={() => run('标记已解决', () => api.resolveIssue(entityId, {
+                resolution,
+                fixedChangesetId,
+                evidenceRefs: resolveEvidenceId.trim()
+                  ? [{ type: resolveEvidenceType, id: resolveEvidenceId }]
+                  : undefined,
+              }))}
             >
               确认解决
             </button>
             <button className="btn btn--sm" disabled={busy} onClick={() => setResolving(false)}>取消</button>
+          </div>
+        </div>
+      )}
+
+      {/* Issue 复验：结论必须绑定独立执行或 Git 证据。 */}
+      {verifyPassed !== null && (
+        <div className="drawer__actions-form">
+          <textarea
+            className="input form-textarea drawer__actions-textarea"
+            placeholder={verifyPassed ? '验证说明（可选）' : '未通过原因（建议填写）'}
+            value={verifyNote}
+            onChange={(e) => setVerifyNote(e.target.value)}
+          />
+          <div className="drawer__actions-evidence">
+            <label className="drawer__actions-field">
+              <span>复验证据</span>
+              <select
+                className="input"
+                value={verifyEvidenceType}
+                onChange={(e) => setVerifyEvidenceType(e.target.value as IssueEvidenceType)}
+              >
+                {ISSUE_EVIDENCE_TYPES.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="drawer__actions-field drawer__actions-field--id">
+              <span>证据 ID</span>
+              <input
+                className="input"
+                placeholder="Evidence UUID"
+                value={verifyEvidenceId}
+                onChange={(e) => setVerifyEvidenceId(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="drawer__actions-row">
+            <button
+              className={`btn btn--sm ${verifyPassed ? 'btn--primary' : 'btn--danger'}`}
+              disabled={busy || !verifyEvidenceId.trim()}
+              onClick={() => run(verifyPassed ? '验证通过' : '验证不通过', () => api.verifyIssue(entityId, {
+                passed: verifyPassed,
+                note: verifyNote,
+                evidenceRefs: [{ type: verifyEvidenceType, id: verifyEvidenceId }],
+              }))}
+            >
+              提交验证
+            </button>
+            <button className="btn btn--sm" disabled={busy} onClick={() => setVerifyPassed(null)}>取消</button>
+          </div>
+        </div>
+      )}
+
+      {/* open/fixing 的终态裁决必须留下明确、可审计的风险接受理由。 */}
+      {adjudicating && (
+        <div className="drawer__actions-form">
+          <label className="drawer__actions-field">
+            <span>裁决</span>
+            <select
+              className="input"
+              value={closeReason}
+              onChange={(e) => setCloseReason(e.target.value as typeof closeReason)}
+            >
+              <option value="wont_fix">不修复</option>
+              <option value="duplicate">重复问题</option>
+              <option value="invalid">无效问题</option>
+            </select>
+          </label>
+          <textarea
+            className="input form-textarea drawer__actions-textarea"
+            placeholder="风险接受理由（必填）"
+            value={closeNote}
+            onChange={(e) => setCloseNote(e.target.value)}
+          />
+          <div className="drawer__actions-row">
+            <button
+              className="btn btn--sm btn--danger"
+              disabled={busy || !closeNote.trim()}
+              onClick={() => run('风险裁决', () => api.closeIssue(entityId, { reason: closeReason, note: closeNote }))}
+            >
+              确认裁决
+            </button>
+            <button className="btn btn--sm" disabled={busy} onClick={() => setAdjudicating(false)}>取消</button>
           </div>
         </div>
       )}

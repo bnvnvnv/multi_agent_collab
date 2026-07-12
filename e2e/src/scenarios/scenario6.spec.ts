@@ -2,7 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   newProject, call, ok, createRequirement, approveRequirement, createFeature,
-  createTask, approveTask, timeline, timelineTypes,
+  prepareMinimalFeatureDesign, createTask, approveTask, timeline, timelineTypes,
 } from '../api.js';
 
 describe('场景 6：影响范围冲突', () => {
@@ -11,9 +11,11 @@ describe('场景 6：影响范围冲突', () => {
     const requirement = await createRequirement(ctx, '冲突检测需求');
     const feature = await createFeature(ctx, [requirement.id], '支付接口');
     await approveRequirement(ctx, requirement.id);
+    const design = await prepareMinimalFeatureDesign(ctx, feature.id, '冲突检测场景');
 
     // 1. 任务 A：影响 api:POST:/pay，approve → ready（active）
     const taskA = await createTask(ctx, [feature.id], {
+      ...design.taskLinks,
       title: '任务A-改支付接口',
       impactAreas: [{ areaType: 'api', areaKey: 'POST:/pay', changeType: 'modify' }],
     });
@@ -21,6 +23,7 @@ describe('场景 6：影响范围冲突', () => {
 
     // 2-3. 任务 B：同一影响范围，approve → ready（两任务均 active）
     const taskB = await createTask(ctx, [feature.id], {
+      ...design.taskLinks,
       title: '任务B-也改支付接口',
       impactAreas: [{ areaType: 'api', areaKey: 'POST:/pay', changeType: 'modify' }],
     });

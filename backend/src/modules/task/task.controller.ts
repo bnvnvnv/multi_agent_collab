@@ -2,33 +2,44 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, assertNotSameActor, type AuthContext } from '../../common/auth.js';
+import {
+  requireScope, assertProjectRole, assertProjectCapability, type AuthContext,
+} from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
+import { parseRepositoryPathScope } from '../../common/path-scope.js';
 import { assertTransition, RESTORE_PREVIOUS } from '../../common/state-machine.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { detectConflicts } from '../conflict/conflict.controller.js';
+import { openReviewRound, toReviewRound } from '../review/review-rounds.js';
+import { assertFeaturesStageEntryAllowed } from '../review/feature-stage-review.js';
+import { evaluateTaskClaimGate, evaluateTaskCompletionGate, evaluateTaskReviewGate } from './task-gates.js';
 
 export const taskRouter = Router();
 
 /** 任务契约内容可编辑的状态（ready 之后契约即定稿）。 */
 const EDITABLE_STATUSES = ['draft', 'changes_requested'];
-/** 领取前必须完成的硬依赖类型（07 §6：depends_on 任务已 done）。 */
-const HARD_DEPENDENCY_TYPES = ['blocks', 'depends_on'];
-/** Issue 已了结的状态（07 §11，与 changeset/agent-context 同口径）。 */
-const ISSUE_SETTLED_STATUSES = ['closed', 'wont_fix', 'duplicate', 'invalid'];
-
 const priorityEnum = z.enum(['low', 'medium', 'high', 'critical']);
 const boundarySchema = z
   .object({ inScope: z.array(z.string()).min(1), outOfScope: z.array(z.string()).default([]) })
   .passthrough();
-const impactAreaSchema = z.object({
-  areaType: z.enum(['api', 'class', 'table', 'page', 'job', 'config', 'path']),
-  areaKey: z.string().min(1),
-  changeType: z.enum(['create', 'modify', 'delete', 'read']).default('modify'),
-  description: z.string().optional(),
-});
+const impactAreaSchema = z
+  .object({
+    areaType: z.enum(['api', 'class', 'table', 'page', 'job', 'config', 'path']),
+    areaKey: z.string().min(1),
+    changeType: z.enum(['create', 'modify', 'delete', 'read']).default('modify'),
+    description: z.string().optional(),
+  })
+  .superRefine((area, context) => {
+    if (area.areaType === 'path' && !parseRepositoryPathScope(area.areaKey)) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['areaKey'],
+        message: 'path ImpactArea 必须是安全的仓库相对路径，且只能使用末尾 /*、/** 或 * 通配',
+      });
+    }
+  });
 const dependencyTypeEnum = z.enum(['blocks', 'prefers', 'shares_resource', 'data_flow']);
 
 async function loadTask(db: pg.Pool | pg.PoolClient, id: string, forUpdate = false) {
@@ -39,12 +50,48 @@ async function loadTask(db: pg.Pool | pg.PoolClient, id: string, forUpdate = fal
   return row;
 }
 
-async function writeVersionSnapshot(
+async function taskFeatureIds(db: pg.Pool | pg.PoolClient, taskId: string): Promise<string[]> {
+  return (
+    await db.query(
+      `SELECT feature_id FROM feature_tasks
+        WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
+      [taskId],
+    )
+  ).rows.map((row) => row.feature_id as string);
+}
+
+export async function writeTaskVersionSnapshot(
   client: pg.PoolClient,
   row: Record<string, unknown>,
   auth: AuthContext,
   changeSummary: string | null,
 ) {
+  const features = await client.query(
+    'SELECT feature_id FROM feature_tasks WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id',
+    [row.id],
+  );
+  const requirements = await client.query(
+    'SELECT requirement_id FROM task_requirements WHERE task_id = $1 AND deleted_at IS NULL ORDER BY requirement_id',
+    [row.id],
+  );
+  const designs = await client.query(
+    'SELECT design_doc_id FROM task_design_docs WHERE task_id = $1 AND deleted_at IS NULL ORDER BY design_doc_id',
+    [row.id],
+  );
+  const baselines = await client.query(
+    'SELECT baseline_id FROM task_contract_links WHERE task_id = $1 AND deleted_at IS NULL ORDER BY baseline_id',
+    [row.id],
+  );
+  const impactAreas = await client.query(
+    `SELECT area_type, area_key, change_type, description FROM impact_areas
+      WHERE task_id = $1 ORDER BY area_type, area_key, change_type`,
+    [row.id],
+  );
+  const dependencies = await client.query(
+    `SELECT target_task_id, relation_type, description FROM task_dependencies
+      WHERE source_task_id = $1 ORDER BY target_task_id, relation_type`,
+    [row.id],
+  );
   await client.query(
     `INSERT INTO task_versions (task_id, version, markdown_snapshot, structured_json_snapshot,
        change_summary, created_by_account_id, created_by_api_key_id, created_by_agent_id)
@@ -53,12 +100,30 @@ async function writeVersionSnapshot(
       row.id, row.version, row.markdown,
       // 契约字段一并入快照，便于回溯任务契约演变
       JSON.stringify({
+        title: row.title,
+        summary: row.summary ?? null,
+        priority: row.priority,
         structuredJson: row.structured_json ?? {},
         goal: row.goal,
         boundary: row.boundary_json ?? {},
         completionCriteria: row.completion_criteria ?? [],
         testRequirements: row.test_requirements_json ?? [],
         deliverables: row.deliverables_json ?? [],
+        featureIds: features.rows.map((item) => item.feature_id),
+        requirementIds: requirements.rows.map((item) => item.requirement_id),
+        designDocIds: designs.rows.map((item) => item.design_doc_id),
+        contractBaselineIds: baselines.rows.map((item) => item.baseline_id),
+        impactAreas: impactAreas.rows.map((item) => ({
+          areaType: item.area_type,
+          areaKey: item.area_key,
+          changeType: item.change_type,
+          description: item.description ?? null,
+        })),
+        dependencies: dependencies.rows.map((item) => ({
+          targetTaskId: item.target_task_id,
+          relationType: item.relation_type,
+          description: item.description ?? null,
+        })),
       }),
       changeSummary, auth.accountId, auth.apiKeyId, auth.agentId,
     ],
@@ -68,7 +133,7 @@ async function writeVersionSnapshot(
 
 /**
  * 生成 Context Snapshot 内容：除任务版本外落全部上游版本
- * requirementVersions/designVersions/contractVersions（对抗审核 P1：答得出"基于哪版开发"；
+ * requirementVersions/featureVersions/designVersions/contractBaselines（答得出"基于哪版开发"；
  * 提交 ChangeSet 时校验版本一致性，不一致 → CONTEXT_STALE）。
  */
 export async function buildContextSnapshotJson(
@@ -84,19 +149,52 @@ export async function buildContextSnapshotJson(
     taskId: task.id,
     taskVersion: task.version,
     requirementVersions: await collect(
-      `SELECT r.id, r.version FROM requirements r
-       JOIN task_requirements tr ON tr.requirement_id = r.id AND tr.deleted_at IS NULL
-       WHERE tr.task_id = $1 AND r.deleted_at IS NULL`,
+      `SELECT DISTINCT requirement.id, requirement.version FROM requirements requirement
+        WHERE requirement.deleted_at IS NULL AND (
+          EXISTS (
+            SELECT 1 FROM task_requirements direct_link
+             WHERE direct_link.task_id = $1 AND direct_link.requirement_id = requirement.id
+               AND direct_link.deleted_at IS NULL
+          ) OR EXISTS (
+            SELECT 1 FROM feature_tasks feature_task
+            JOIN requirement_features requirement_feature
+              ON requirement_feature.feature_id = feature_task.feature_id
+             AND requirement_feature.requirement_id = requirement.id
+             AND requirement_feature.deleted_at IS NULL
+             WHERE feature_task.task_id = $1 AND feature_task.deleted_at IS NULL
+          )
+        )`,
+    ),
+    featureVersions: await collect(
+      `SELECT feature.id, feature.version FROM features feature
+       JOIN feature_tasks link ON link.feature_id = feature.id AND link.deleted_at IS NULL
+       WHERE link.task_id = $1 AND feature.deleted_at IS NULL`,
     ),
     designVersions: await collect(
       `SELECT d.id, d.version FROM design_docs d
        JOIN task_design_docs td ON td.design_doc_id = d.id AND td.deleted_at IS NULL
        WHERE td.task_id = $1 AND d.deleted_at IS NULL`,
     ),
-    contractVersions: await collect(
-      `SELECT c.id, c.version FROM contracts c
-       JOIN task_contract_links tcl ON tcl.contract_id = c.id AND tcl.deleted_at IS NULL
-       WHERE tcl.task_id = $1 AND c.deleted_at IS NULL`,
+    contractBaselines: Object.fromEntries(
+      (
+        await client.query(
+          `SELECT tcl.contract_id, cb.id AS baseline_id, cb.contract_version_id AS revision_id,
+                  cv.version AS revision_number, cb.content_hash
+             FROM task_contract_links tcl
+             JOIN contract_baselines cb ON cb.id = tcl.baseline_id
+             JOIN contract_versions cv ON cv.id = cb.contract_version_id
+            WHERE tcl.task_id = $1 AND tcl.deleted_at IS NULL`,
+          [task.id],
+        )
+      ).rows.map((row) => [
+        row.contract_id,
+        {
+          baselineId: row.baseline_id,
+          revisionId: row.revision_id,
+          revisionNumber: row.revision_number,
+          contentHash: row.content_hash,
+        },
+      ]),
     ),
   };
 }
@@ -175,6 +273,98 @@ function toTask(r: Record<string, unknown>) {
   };
 }
 
+async function loadTaskDetailRelations(db: pg.Pool | pg.PoolClient, taskId: string) {
+  const queries = [
+    () => db.query(
+      `SELECT feature_id FROM feature_tasks
+        WHERE task_id = $1 AND deleted_at IS NULL
+        ORDER BY feature_id`,
+      [taskId],
+    ),
+    () => db.query(
+      `SELECT requirement_id FROM task_requirements
+        WHERE task_id = $1 AND deleted_at IS NULL
+        ORDER BY requirement_id`,
+      [taskId],
+    ),
+    () => db.query(
+      `SELECT design_doc_id FROM task_design_docs
+        WHERE task_id = $1 AND deleted_at IS NULL
+        ORDER BY design_doc_id`,
+      [taskId],
+    ),
+    () => db.query(
+      `SELECT link.contract_id, link.baseline_id, link.relation_type,
+              contract.status AS contract_status,
+              revision.id AS contract_version_id, revision.version AS revision_number,
+              revision.name_snapshot, revision.contract_type_snapshot,
+              baseline.baseline_number, baseline.content_hash, baseline.status AS baseline_status,
+              baseline.frozen_at
+         FROM task_contract_links link
+         JOIN contracts contract ON contract.id = link.contract_id
+         JOIN contract_baselines baseline
+           ON baseline.id = link.baseline_id AND baseline.contract_id = link.contract_id
+         JOIN contract_versions revision
+           ON revision.id = baseline.contract_version_id AND revision.contract_id = link.contract_id
+        WHERE link.task_id = $1 AND link.deleted_at IS NULL
+        ORDER BY link.contract_id, baseline.baseline_number`,
+      [taskId],
+    ),
+    () => db.query(
+      `SELECT id, area_type, area_key, change_type, description FROM impact_areas
+        WHERE task_id = $1
+        ORDER BY area_type, area_key, change_type, id`,
+      [taskId],
+    ),
+    () => db.query(
+      `SELECT id, target_task_id, relation_type, description FROM task_dependencies
+        WHERE source_task_id = $1
+        ORDER BY target_task_id, relation_type, id`,
+      [taskId],
+    ),
+  ];
+  const results: pg.QueryResult[] = [];
+  if ('release' in db) {
+    for (const query of queries) results.push(await query());
+  } else {
+    results.push(...(await Promise.all(queries.map((query) => query()))));
+  }
+  const [features, requirements, designDocs, contractLinks, impactAreas, dependencies] = results;
+
+  return {
+    featureIds: features.rows.map((item) => item.feature_id),
+    requirementIds: requirements.rows.map((item) => item.requirement_id),
+    designDocIds: designDocs.rows.map((item) => item.design_doc_id),
+    contractLinks: contractLinks.rows.map((link) => ({
+      contractId: link.contract_id,
+      contractBaselineId: link.baseline_id,
+      contractVersionId: link.contract_version_id,
+      revisionNumber: link.revision_number,
+      baselineNumber: link.baseline_number,
+      relationType: link.relation_type,
+      name: link.name_snapshot,
+      contractType: link.contract_type_snapshot,
+      contractStatus: link.contract_status,
+      contentHash: link.content_hash,
+      status: link.baseline_status,
+      frozenAt: link.frozen_at,
+    })),
+    impactAreas: impactAreas.rows.map((area) => ({
+      id: area.id,
+      areaType: area.area_type,
+      areaKey: area.area_key,
+      changeType: area.change_type,
+      description: area.description,
+    })),
+    dependencies: dependencies.rows.map((dependency) => ({
+      id: dependency.id,
+      dependsOnTaskId: dependency.target_task_id,
+      dependencyType: dependency.relation_type,
+      description: dependency.description,
+    })),
+  };
+}
+
 function toLease(l: Record<string, unknown>) {
   return { leaseId: l.id, taskId: l.task_id, heartbeatAt: l.heartbeat_at, expiresAt: l.expires_at };
 }
@@ -200,8 +390,7 @@ taskRouter.post(
         contractLinks: z
           .array(
             z.object({
-              contractId: z.string().uuid(),
-              contractVersion: z.number().int().positive().optional(),
+              contractBaselineId: z.string().uuid(),
               relationType: z.string().default('implements'),
             }),
           )
@@ -222,6 +411,7 @@ taskRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
+    await assertProjectCapability(getPool(), req.auth, body.projectId, 'task:create');
     const { result } = await withIdempotency(req, 'task:create', async (client) => {
         // 校验各关联对象都在同一项目且未删除
         const checkIds = async (table: string, ids: string[], label: string) => {
@@ -236,6 +426,7 @@ taskRouter.post(
         await checkIds('requirements', body.requirementIds, '需求');
         await checkIds('design_docs', body.designDocIds, '设计文档');
         await checkIds('tasks', body.dependencies.map((d) => d.dependsOnTaskId), '依赖任务');
+        await assertFeaturesStageEntryAllowed(client, body.featureIds, 'development');
 
         const row = (
           await client.query(
@@ -252,7 +443,6 @@ taskRouter.post(
             ],
           )
         ).rows[0];
-        await writeVersionSnapshot(client, row, req.auth, '创建任务契约');
         for (const featureId of new Set(body.featureIds)) {
           await client.query(`INSERT INTO feature_tasks (feature_id, task_id) VALUES ($1,$2)`, [featureId, row.id]);
         }
@@ -269,16 +459,24 @@ taskRouter.post(
           ]);
         }
         for (const link of body.contractLinks) {
-          const contract = (
+          const baseline = (
             await client.query(
-              `SELECT id, version FROM contracts WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL`,
-              [link.contractId, body.projectId],
+              `SELECT cb.id, cb.contract_id
+                 FROM contract_baselines cb
+                 JOIN contracts c ON c.id = cb.contract_id AND c.deleted_at IS NULL
+                WHERE cb.id = $1 AND c.project_id = $2 AND cb.status = 'active'
+                  AND c.status = 'frozen' AND c.active_baseline_id = cb.id`,
+              [link.contractBaselineId, body.projectId],
             )
           ).rows[0];
-          if (!contract) throw Errors.notFound('契约', link.contractId);
+          if (!baseline) {
+            throw Errors.validation('任务只能绑定同项目 Contract 的当前冻结 Baseline', {
+              contractBaselineId: link.contractBaselineId,
+            });
+          }
           await client.query(
-            `INSERT INTO task_contract_links (task_id, contract_id, contract_version, relation_type) VALUES ($1,$2,$3,$4)`,
-            [row.id, link.contractId, link.contractVersion ?? contract.version, link.relationType],
+            `INSERT INTO task_contract_links (task_id, contract_id, baseline_id, relation_type) VALUES ($1,$2,$3,$4)`,
+            [row.id, baseline.contract_id, baseline.id, link.relationType],
           );
         }
         for (const area of body.impactAreas) {
@@ -296,6 +494,7 @@ taskRouter.post(
             [body.projectId, row.id, dep.dependsOnTaskId, dep.dependencyType, dep.description ?? null],
           );
         }
+        await writeTaskVersionSnapshot(client, row, req.auth, '创建任务契约');
         await writeTimeline(client, req.auth, {
           projectId: body.projectId,
           eventType: 'task.created',
@@ -307,13 +506,10 @@ taskRouter.post(
         await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
         // 影响范围冲突检测（08_CONFLICT_DETECTION §5：创建任务时机）
         await detectConflicts(client, req.auth, row.id);
+        const relations = await loadTaskDetailRelations(client, row.id);
         return {
           ...toTask(row),
-          featureIds: body.featureIds,
-          requirementIds: body.requirementIds,
-          designDocIds: body.designDocIds,
-          impactAreas: body.impactAreas,
-          dependencies: body.dependencies,
+          ...relations,
         };
       },
     );
@@ -372,24 +568,16 @@ taskRouter.get(
       await withTransaction((client) => sweepExpiredLease(client, req.auth, row.id as string));
       row = await loadTask(getPool(), row.id as string);
     }
-    const deps = await getPool().query(
-      `SELECT id, target_task_id, relation_type, description FROM task_dependencies WHERE source_task_id = $1`,
-      [row.id],
-    );
+    const relations = await loadTaskDetailRelations(getPool(), row.id as string);
     res.json({
       ...toTask(row),
-      dependencies: deps.rows.map((d) => ({
-        id: d.id,
-        dependsOnTaskId: d.target_task_id,
-        dependencyType: d.relation_type,
-        description: d.description,
-      })),
+      ...relations,
     });
   }),
 );
 
 /**
- * 任务关联 Issue（UI 重设计 §9.2）：按 issue_links 查询——评审打回/CI 失败自动建的
+ * 任务关联 Issue（UI 设计系统 §9.2）：按 issue_links 查询——评审打回/CI 失败自动建的
  * Issue 其 source_id 分别是 review/ci_run，此前抽屉按 source_id 过滤导致这两条主要
  * 失败路径的 Issue 在任务详情里不可见（"人被拦但看不到拦他的东西"）。
  */
@@ -417,6 +605,21 @@ taskRouter.get(
   }),
 );
 
+/** 可解释 Gate：界面、Agent next-actions 与命令端点共享同一裁决实现。 */
+taskRouter.get(
+  '/tasks/:taskId/gates',
+  h(async (req, res) => {
+    const row = await loadTask(getPool(), pathParam(req, 'taskId'));
+    await assertProjectRole(getPool(), req.auth, row.project_id, 'read');
+    const [review, claim, completion] = await Promise.all([
+      evaluateTaskReviewGate(getPool(), row.id),
+      evaluateTaskClaimGate(getPool(), row.id),
+      evaluateTaskCompletionGate(getPool(), row.id),
+    ]);
+    res.json({ taskId: row.id, taskStatus: row.status, review, claim, completion });
+  }),
+);
+
 taskRouter.patch(
   '/tasks/:taskId',
   h(async (req, res) => {
@@ -433,6 +636,7 @@ taskRouter.patch(
           goal: z.string().min(1).optional(),
           boundary: boundarySchema.optional(),
           completionCriteria: z.array(z.string()).min(1).optional(),
+          impactAreas: z.array(impactAreaSchema).min(1).optional(),
           testRequirements: z.array(z.string()).optional(),
           deliverables: z.array(z.string()).optional(),
           priority: priorityEnum.optional(),
@@ -446,6 +650,8 @@ taskRouter.patch(
     const result = await withTransaction(async (client) => {
       const row = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'task:update');
+      await assertFeaturesStageEntryAllowed(client, await taskFeatureIds(client, row.id), 'development');
       if (!EDITABLE_STATUSES.includes(row.status)) {
         throw Errors.invalidState(`任务当前状态为 ${row.status}，不允许编辑任务契约`, { currentStatus: row.status });
       }
@@ -479,7 +685,17 @@ taskRouter.patch(
           ],
         )
       ).rows[0];
-      await writeVersionSnapshot(client, updated, req.auth, body.changeSummary ?? '更新任务契约');
+      if (body.impactAreas) {
+        await client.query(`DELETE FROM impact_areas WHERE task_id = $1`, [row.id]);
+        for (const area of body.impactAreas) {
+          await client.query(
+            `INSERT INTO impact_areas (project_id, task_id, area_type, area_key, change_type, description)
+             VALUES ($1,$2,$3,$4,$5,$6)`,
+            [row.project_id, row.id, area.areaType, area.areaKey, area.changeType, area.description ?? null],
+          );
+        }
+      }
+      await writeTaskVersionSnapshot(client, updated, req.auth, body.changeSummary ?? '更新任务契约');
       await writeTimeline(client, req.auth, {
         projectId: row.project_id,
         eventType: 'task.updated',
@@ -503,26 +719,23 @@ taskRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
-      // 任务 Ready 检查（07 §5）：契约要素齐全才能提交评审
-      const missing: string[] = [];
-      if (!row.goal) missing.push('goal');
-      const boundary = (row.boundary_json ?? {}) as { inScope?: unknown[]; outOfScope?: unknown[] };
-      if (!Array.isArray(boundary.inScope) || boundary.inScope.length === 0) missing.push('boundary.inScope');
-      if (!Array.isArray(row.completion_criteria) || row.completion_criteria.length === 0)
-        missing.push('completionCriteria');
-      const impactCount = (
-        await client.query(`SELECT count(*)::int AS n FROM impact_areas WHERE task_id = $1`, [row.id])
-      ).rows[0].n;
-      if (impactCount === 0) missing.push('impactAreas');
-      const featureCount = (
-        await client.query(`SELECT count(*)::int AS n FROM feature_tasks WHERE task_id = $1 AND deleted_at IS NULL`, [
-          row.id,
-        ])
-      ).rows[0].n;
-      if (featureCount === 0) missing.push('featureIds');
-      if (missing.length) throw Errors.validation('任务契约不完整，无法提交评审', { missing });
+      await assertProjectCapability(client, req.auth, row.project_id, 'task:submit');
+      await assertFeaturesStageEntryAllowed(client, await taskFeatureIds(client, row.id), 'development');
+      const gate = await evaluateTaskReviewGate(client, row.id);
+      if (!gate.passed) {
+        throw Errors.validation('任务契约不完整，无法提交评审', {
+          missing: gate.missingConditions,
+          checks: gate.checks,
+        });
+      }
 
       const target = assertTransition('task', row.status, 'submit_review');
+      const reviewRound = await openReviewRound(client, req.auth, {
+        projectId: row.project_id,
+        targetType: 'task',
+        targetId: row.id,
+        revisionNumber: row.version,
+      });
       const updated = (
         await client.query(
           `UPDATE tasks SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
@@ -536,44 +749,15 @@ taskRouter.post(
         targetType: 'task',
         targetId: row.id,
         summary: `任务「${row.title}」提交契约评审`,
-        payload: { fromStatus: row.status, toStatus: target },
+        payload: {
+          fromStatus: row.status,
+          toStatus: target,
+          reviewRoundId: reviewRound.id,
+          revisionId: reviewRound.revision_id,
+          revisionNumber: reviewRound.revision_number,
+        },
       });
-      return toTask(updated);
-    });
-    res.json(result);
-  }),
-);
-
-taskRouter.post(
-  '/tasks/:taskId/approve',
-  h(async (req, res) => {
-    requireScope(req.auth, 'task', 'approve');
-    const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
-    const result = await withTransaction(async (client) => {
-      const row = await loadTask(client, pathParam(req, 'taskId'), true);
-      await assertProjectRole(client, req.auth, row.project_id, 'write');
-      // 评审人不能是提交人（SELF_REVIEW_FORBIDDEN），粒度按项目 review_isolation（D1）
-      await assertNotSameActor(client, row.project_id, {
-        accountId: row.updated_by_account_id, apiKeyId: row.updated_by_api_key_id, agentId: row.updated_by_agent_id,
-      }, req.auth);
-      const target = assertTransition('task', row.status, 'approve');
-      const updated = (
-        await client.query(
-          `UPDATE tasks SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
-             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
-        )
-      ).rows[0];
-      await writeTimeline(client, req.auth, {
-        projectId: row.project_id,
-        eventType: 'task.approved',
-        targetType: 'task',
-        targetId: row.id,
-        summary: `任务「${row.title}」契约评审通过`,
-        payload: { fromStatus: row.status, toStatus: target, note },
-      });
-      await recomputeUpstreamStatus(client, req.auth, { taskId: row.id });
-      return toTask(updated);
+      return { ...toTask(updated), reviewRound: toReviewRound(reviewRound) };
     });
     res.json(result);
   }),
@@ -600,48 +784,11 @@ taskRouter.post(
           throw Errors.taskAlreadyClaimed(row.id);
         }
         assertTransition('task', row.status, 'claim'); // 提前校验，保持"先状态后前置"的报错顺序
-        // 前置：depends_on（硬依赖）任务必须已 done
-        const blocking = await client.query(
-          `SELECT d.target_task_id, t.status FROM task_dependencies d
-           JOIN tasks t ON t.id = d.target_task_id AND t.deleted_at IS NULL
-           WHERE d.source_task_id = $1 AND d.relation_type = ANY($2) AND t.status <> 'done'`,
-          [row.id, HARD_DEPENDENCY_TYPES],
-        );
-        if (blocking.rows.length) {
-          throw Errors.invalidState('存在未完成的依赖任务，不能领取', {
-            blockingTasks: blocking.rows.map((b) => ({ taskId: b.target_task_id, status: b.status })),
-          });
-        }
-        // 前置（07 §6 / 08 §8.2，R2 P1"列表拦、直连不拦"）：critical 级阻断在动作层强制。
-        // 刻意只拦 critical、不拦 high：失败测试自动产生的 high Issue 必须允许返工者
-        // 重新领取修复，否则租约回收后的失败任务会永久无人可领（claimable 推荐列表仍按
-        // critical+high 的更严口径过滤，列表=推荐、动作=硬规则）。
-        const blockingIssues = (
-          await client.query(
-            `SELECT i.id, i.title, i.status FROM issues i
-             JOIN issue_links il ON il.issue_id = i.id AND il.deleted_at IS NULL
-             WHERE il.target_type = 'task' AND il.target_id = $1
-               AND i.severity = 'critical' AND i.status <> ALL($2)`,
-            [row.id, ISSUE_SETTLED_STATUSES],
-          )
-        ).rows;
-        if (blockingIssues.length) {
-          throw Errors.invalidState('存在未了结的 critical Issue，不能领取', {
-            blockingIssues: blockingIssues.map((i) => ({ issueId: i.id, title: i.title, status: i.status })),
-          });
-        }
-        const criticalConflicts = (
-          await client.query(
-            `SELECT id, conflict_type, area_type, area_identifier FROM conflicts
-             WHERE status = 'open' AND severity = 'critical' AND task_ids @> ARRAY[$1::uuid]`,
-            [row.id],
-          )
-        ).rows;
-        if (criticalConflicts.length) {
-          throw Errors.invalidState('存在未解决的 critical 冲突，不能领取（先 resolve 或 acknowledge 后协调）', {
-            criticalConflicts: criticalConflicts.map((c) => ({
-              conflictId: c.id, conflictType: c.conflict_type, areaType: c.area_type, areaIdentifier: c.area_identifier,
-            })),
+        const gate = await evaluateTaskClaimGate(client, row.id);
+        if (!gate.passed) {
+          throw Errors.invalidState('任务未满足领取条件', {
+            missingConditions: gate.missingConditions,
+            checks: gate.checks,
           });
         }
         return performClaim(client, req.auth, row, body.leaseMinutes, body.note);
@@ -664,6 +811,8 @@ export async function performClaim(
   leaseMinutes: number,
   note?: string,
 ) {
+  await assertFeaturesStageEntryAllowed(client, await taskFeatureIds(client, row.id as string), 'development');
+  await assertProjectCapability(client, auth, row.project_id as string, 'task:claim');
   const target = assertTransition('task', row.status as string, 'claim');
   const lease = (
     await client.query(
@@ -711,6 +860,8 @@ taskRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'task:update');
+      await assertFeaturesStageEntryAllowed(client, await taskFeatureIds(client, row.id), 'development');
       const lease = await getActiveLease(client, row.id);
       if (!lease) throw Errors.leaseExpired(row.id);
       assertLeaseHolder(lease, req.auth);
@@ -780,7 +931,7 @@ taskRouter.post(
       const row = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       const target = assertTransition('task', row.status, 'reopen');
-      // 重新打开：作废旧证据链，活跃 ChangeSet 置 superseded（对抗审核 P1：避免读路径误导协调者）
+      // 重新打开时作废旧证据链并 supersede 活跃 ChangeSet，避免读路径误导协调者。
       const superseded = await client.query(
         `UPDATE changesets SET status = 'superseded', updated_at = now()
          WHERE task_id = $1 AND status <> 'superseded' RETURNING id`,
@@ -810,7 +961,7 @@ taskRouter.post(
 );
 
 /**
- * 人工暂停任务（UI 重设计 §9.6）：活跃状态 → blocked，记录 previous_status 供 unblock 恢复。
+ * 人工暂停任务（UI 设计系统 §9.6）：活跃状态 → blocked，记录 previous_status 供 unblock 恢复。
  * 治理动作不要求持有租约（协调者可暂停他人任务）；租约保持不动，unblock 后原持有者继续。
  */
 taskRouter.post(

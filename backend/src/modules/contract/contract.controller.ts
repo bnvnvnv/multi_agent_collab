@@ -2,11 +2,14 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, assertNotSameActor, type AuthContext } from '../../common/auth.js';
+import {
+  requireScope, assertProjectRole, assertProjectCapability, type AuthContext,
+} from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
+import { openReviewRound, toReviewRound } from '../review/review-rounds.js';
 
 export const contractRouter = Router();
 
@@ -18,6 +21,20 @@ async function loadContract(db: pg.Pool | pg.PoolClient, id: string, forUpdate =
   return row;
 }
 
+async function loadContractBaseline(db: pg.Pool | pg.PoolClient, id: string) {
+  const row = (
+    await db.query(
+      `SELECT baseline.*, contract.project_id
+         FROM contract_baselines baseline
+         JOIN contracts contract ON contract.id = baseline.contract_id
+        WHERE baseline.id = $1 AND contract.deleted_at IS NULL`,
+      [id],
+    )
+  ).rows[0];
+  if (!row) throw Errors.notFound('契约 Baseline', id);
+  return row;
+}
+
 async function writeVersionSnapshot(
   client: pg.PoolClient,
   row: Record<string, unknown>,
@@ -25,12 +42,24 @@ async function writeVersionSnapshot(
   changeSummary: string | null,
 ) {
   await client.query(
-    `INSERT INTO contract_versions (contract_id, version, status, markdown_snapshot, schema_json_snapshot,
-       change_summary, created_by_account_id, created_by_api_key_id, created_by_agent_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    `INSERT INTO contract_versions
+       (contract_id, version, status, name_snapshot, contract_type_snapshot, design_doc_id_snapshot,
+        markdown_snapshot, schema_json_snapshot, change_summary, created_by_account_id,
+        created_by_api_key_id, created_by_agent_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
     [
-      row.id, row.version, row.status, row.markdown, JSON.stringify(row.schema_json ?? {}),
-      changeSummary, auth.accountId, auth.apiKeyId, auth.agentId,
+      row.id,
+      row.version,
+      row.status,
+      row.name,
+      row.contract_type,
+      row.design_doc_id ?? null,
+      row.markdown,
+      JSON.stringify(row.schema_json ?? {}),
+      changeSummary,
+      auth.accountId,
+      auth.apiKeyId,
+      auth.agentId,
     ],
   );
 }
@@ -39,7 +68,21 @@ function toContract(r: Record<string, unknown>) {
   return {
     id: r.id, projectId: r.project_id, designDocId: r.design_doc_id, contractType: r.contract_type,
     name: r.name, status: r.status, version: r.version, markdown: r.markdown, schemaJson: r.schema_json,
+    activeBaselineId: r.active_baseline_id ?? null,
     createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+}
+
+function toContractBaseline(r: Record<string, unknown>) {
+  return {
+    id: r.id,
+    contractId: r.contract_id,
+    contractVersionId: r.contract_version_id,
+    baselineNumber: r.baseline_number,
+    contentHash: r.content_hash,
+    status: r.status,
+    frozenAt: r.frozen_at,
+    createdAt: r.created_at,
   };
 }
 
@@ -59,6 +102,7 @@ contractRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
+    await assertProjectCapability(getPool(), req.auth, body.projectId, 'contract:create');
     const { result } = await withIdempotency(req, 'contract:create', async (client) => {
         if (body.designDocId) {
           const design = (
@@ -134,6 +178,15 @@ contractRouter.get(
   }),
 );
 
+contractRouter.get(
+  '/contract-baselines/:baselineId',
+  h(async (req, res) => {
+    const row = await loadContractBaseline(getPool(), pathParam(req, 'baselineId'));
+    await assertProjectRole(getPool(), req.auth, row.project_id, 'read');
+    res.json(toContractBaseline(row));
+  }),
+);
+
 contractRouter.post(
   '/contracts/:contractId/freeze',
   h(async (req, res) => {
@@ -141,33 +194,89 @@ contractRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadContract(client, pathParam(req, 'contractId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'contract:freeze');
       // 仅 approved 可冻结（04_STATUS_MACHINES §4）
       const target = assertTransition('contract', row.status, 'freeze');
-      const updated = (
+      const revision = (
         await client.query(
-          `UPDATE contracts SET status = $2, version = version + 1, updated_by_account_id = $3,
-             updated_by_api_key_id = $4, updated_by_agent_id = $5, updated_at = now()
-           WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
+          `SELECT id, content_hash FROM contract_versions
+            WHERE contract_id = $1 AND version = $2`,
+          [row.id, row.version],
         )
       ).rows[0];
-      // freeze 时生成 contract version snapshot（07 §4）
-      await writeVersionSnapshot(client, updated, req.auth, '冻结契约');
-      // 机器可验收标记（10_MACHINE_ACCEPTANCE §2）：api 契约且规格含 method/path/request/responseSchema
-      // 四要素才可被 Acceptance Runner 执行；只标记不阻断（存量契约不卡死）
-      const sj = (updated.schema_json ?? {}) as Record<string, unknown>;
+      if (!revision) {
+        throw Errors.conflict('REVISION_NOT_FOUND', '契约当前不可变 Revision 不存在', {
+          contractId: row.id,
+          version: row.version,
+        });
+      }
+      await client.query(
+        `UPDATE contract_baselines SET status = 'superseded'
+          WHERE contract_id = $1 AND status = 'active'`,
+        [row.id],
+      );
+      const baselineNumber = (
+        await client.query(
+          `SELECT COALESCE(max(baseline_number), 0)::int + 1 AS next
+             FROM contract_baselines WHERE contract_id = $1`,
+          [row.id],
+        )
+      ).rows[0].next as number;
+      const baseline = (
+        await client.query(
+          `INSERT INTO contract_baselines
+             (contract_id, contract_version_id, baseline_number, content_hash,
+              frozen_by_account_id, frozen_by_api_key_id, frozen_by_agent_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)
+           RETURNING *`,
+          [
+            row.id,
+            revision.id,
+            baselineNumber,
+            revision.content_hash,
+            req.auth.accountId,
+            req.auth.apiKeyId,
+            req.auth.agentId,
+          ],
+        )
+      ).rows[0];
+      const sj = (row.schema_json ?? {}) as Record<string, unknown>;
       const machineVerifiable =
-        updated.contract_type === 'api' && !!sj.method && !!sj.path && !!sj.requestSchema && !!sj.responseSchema;
-      await client.query(`UPDATE contracts SET machine_verifiable = $2 WHERE id = $1`, [row.id, machineVerifiable]);
+        row.contract_type === 'api' && !!sj.method && !!sj.path && !!sj.requestSchema && !!sj.responseSchema;
+      const updated = (
+        await client.query(
+          `UPDATE contracts SET status = $2, active_baseline_id = $3, machine_verifiable = $4,
+             updated_by_account_id = $5, updated_by_api_key_id = $6, updated_by_agent_id = $7,
+             updated_at = now()
+           WHERE id = $1 RETURNING *`,
+          [
+            row.id,
+            target,
+            baseline.id,
+            machineVerifiable,
+            req.auth.accountId,
+            req.auth.apiKeyId,
+            req.auth.agentId,
+          ],
+        )
+      ).rows[0];
       await writeTimeline(client, req.auth, {
         projectId: row.project_id,
         eventType: 'contract.frozen',
         targetType: 'contract',
         targetId: row.id,
-        summary: `冻结契约「${row.name}」v${updated.version}`,
-        payload: { fromStatus: row.status, toStatus: target, version: updated.version },
+        summary: `冻结契约「${row.name}」Baseline #${baseline.baseline_number}`,
+        payload: {
+          fromStatus: row.status,
+          toStatus: target,
+          version: updated.version,
+          revisionId: revision.id,
+          baselineId: baseline.id,
+          baselineNumber: baseline.baseline_number,
+          contentHash: baseline.content_hash,
+        },
       });
-      return toContract(updated);
+      return { ...toContract(updated), baseline: toContractBaseline(baseline) };
     });
     res.json(result);
   }),
@@ -177,8 +286,8 @@ contractRouter.post(
 const EDITABLE_STATUSES = ['draft', 'changes_requested', 'change_pending'];
 
 /**
- * 修改契约（对抗审核 P0 C2：change_pending/changes_requested 此前无修改端点，
- * CR implement 后契约无法落地修改）。乐观锁 + contract_versions 版本表快照。
+ * 修改契约：change_pending/changes_requested 必须具有明确修改入口，否则
+ * Change Request implement 后无法落地契约修改。使用乐观锁和 contract_versions 版本快照。
  */
 contractRouter.patch(
   '/contracts/:contractId',
@@ -202,6 +311,7 @@ contractRouter.patch(
     const result = await withTransaction(async (client) => {
       const row = await loadContract(client, pathParam(req, 'contractId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'contract:update');
       if (!EDITABLE_STATUSES.includes(row.status)) {
         throw Errors.invalidState(
           `契约当前状态为 ${row.status}，不允许直接编辑（frozen 需走 Change Request）`,
@@ -248,7 +358,7 @@ contractRouter.patch(
 
 /**
  * 契约提交评审（04_STATUS_MACHINES §4：draft/changes_requested/change_pending → reviewing；
- * 对抗审核 P0 C1：此前 reviewing 不可达，CR 回环断链）。
+ * 使 reviewing 可达并闭合 Change Request 回环）。
  */
 contractRouter.post(
   '/contracts/:contractId/submit-review',
@@ -257,8 +367,14 @@ contractRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadContract(client, pathParam(req, 'contractId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'contract:submit');
       const target = assertTransition('contract', row.status, 'submit_review');
-      // updated_by_* 三元组记录提交人，approve 时按项目隔离粒度做自评审校验（D1）
+      const reviewRound = await openReviewRound(client, req.auth, {
+        projectId: row.project_id,
+        targetType: 'contract',
+        targetId: row.id,
+        revisionNumber: row.version,
+      });
       const updated = (
         await client.query(
           `UPDATE contracts SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
@@ -272,44 +388,15 @@ contractRouter.post(
         targetType: 'contract',
         targetId: row.id,
         summary: `契约「${row.title ?? row.name}」提交评审`,
-        payload: { fromStatus: row.status, toStatus: target },
+        payload: {
+          fromStatus: row.status,
+          toStatus: target,
+          reviewRoundId: reviewRound.id,
+          revisionId: reviewRound.revision_id,
+          revisionNumber: reviewRound.revision_number,
+        },
       });
-      return toContract(updated);
-    });
-    res.json(result);
-  }),
-);
-
-/** 契约评审通过（reviewing → approved，禁止自审）；通过后方可 freeze。 */
-contractRouter.post(
-  '/contracts/:contractId/approve',
-  h(async (req, res) => {
-    requireScope(req.auth, 'contract', 'approve');
-    const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
-    const result = await withTransaction(async (client) => {
-      const row = await loadContract(client, pathParam(req, 'contractId'), true);
-      await assertProjectRole(client, req.auth, row.project_id, 'write');
-      // 评审人不能是提交人（SELF_REVIEW_FORBIDDEN），粒度按项目 review_isolation（D1）
-      await assertNotSameActor(client, row.project_id, {
-        accountId: row.updated_by_account_id, apiKeyId: row.updated_by_api_key_id, agentId: row.updated_by_agent_id,
-      }, req.auth);
-      const target = assertTransition('contract', row.status, 'approve');
-      const updated = (
-        await client.query(
-          `UPDATE contracts SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
-             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
-        )
-      ).rows[0];
-      await writeTimeline(client, req.auth, {
-        projectId: row.project_id,
-        eventType: 'contract.approved',
-        targetType: 'contract',
-        targetId: row.id,
-        summary: `契约「${row.name}」评审通过`,
-        payload: { fromStatus: row.status, toStatus: target, note },
-      });
-      return toContract(updated);
+      return { ...toContract(updated), reviewRound: toReviewRound(reviewRound) };
     });
     res.json(result);
   }),

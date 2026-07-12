@@ -1,14 +1,12 @@
-# 团队部署编排（详见 docs/spec/08_operations/01_DEPLOYMENT_GUIDE.md）
-# 密码经 .env 注入（POSTGRES_PASSWORD=...），默认值仅供本机试用。
-# 演示数据默认不注入（seed 含固定 dev-key，生产严禁开启）；
-# 首次初始化演示环境可临时对 backend 设 SEED=true 启动一次后移除。
+# 团队部署编排（详见 docs/spec/08_operations/01_DEPLOYMENT_GUIDE.md）。
+# 首次运行先执行 ./scripts/init-compose-env.sh；所有关键秘密均无默认值。
 
 services:
   postgres:
     image: postgres:16.4-alpine
     environment:
       POSTGRES_USER: collab
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-collab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/init-compose-env.sh first}
       POSTGRES_DB: collab
     # 默认不对外发布 5432；需要外部直连时再取消注释
     # ports:
@@ -16,7 +14,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U collab"]
+      test: ["CMD-SHELL", "pg_isready -U collab -d collab"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -25,10 +23,39 @@ services:
   backend:
     build: ./backend
     environment:
-      DATABASE_URL: postgres://collab:${POSTGRES_PASSWORD:-collab}@postgres:5432/collab
+      NODE_ENV: production
+      DATABASE_URL: postgresql://collab:${POSTGRES_PASSWORD:?Run ./scripts/init-compose-env.sh first}@postgres:5432/collab
       PORT: "3000"
-    ports:
-      - "3000:3000"
+      SEED: "false"
+      BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:?Run ./scripts/init-compose-env.sh first}
+      IDEMPOTENCY_ENCRYPTION_KEY: ${IDEMPOTENCY_ENCRYPTION_KEY:?Run ./scripts/init-compose-env.sh first}
+      RATE_LIMIT_HMAC_KEY: ${RATE_LIMIT_HMAC_KEY:?Run ./scripts/init-compose-env.sh first}
+      IDEMPOTENCY_REQUIRE_POST: "true"
+      ALLOW_PUBLIC_ACCOUNT_REGISTRATION: "false"
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Set the browser-facing origin in .env}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:?Set false for local HTTP or true for HTTPS}
+      TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-1}"
+      GIT_VERIFIER_HTTPS_ALLOWLIST: "${GIT_VERIFIER_HTTPS_ALLOWLIST:-}"
+      LOG_REQUESTS: "true"
+      RATE_LIMIT_REGISTRATION_LIMIT: "${RATE_LIMIT_REGISTRATION_LIMIT:-5}"
+      RATE_LIMIT_REGISTRATION_WINDOW_SECONDS: "${RATE_LIMIT_REGISTRATION_WINDOW_SECONDS:-3600}"
+      RATE_LIMIT_LOGIN_FAILURE_LIMIT: "${RATE_LIMIT_LOGIN_FAILURE_LIMIT:-20}"
+      RATE_LIMIT_LOGIN_FAILURE_WINDOW_SECONDS: "${RATE_LIMIT_LOGIN_FAILURE_WINDOW_SECONDS:-60}"
+      RATE_LIMIT_READ_LIMIT: "${RATE_LIMIT_READ_LIMIT:-600}"
+      RATE_LIMIT_READ_WINDOW_SECONDS: "${RATE_LIMIT_READ_WINDOW_SECONDS:-60}"
+      RATE_LIMIT_WRITE_LIMIT: "${RATE_LIMIT_WRITE_LIMIT:-120}"
+      RATE_LIMIT_WRITE_WINDOW_SECONDS: "${RATE_LIMIT_WRITE_WINDOW_SECONDS:-60}"
+      RATE_LIMIT_CLEANUP_INTERVAL_MS: "${RATE_LIMIT_CLEANUP_INTERVAL_MS:-60000}"
+      RATE_LIMIT_CLEANUP_BATCH_SIZE: "${RATE_LIMIT_CLEANUP_BATCH_SIZE:-1000}"
+      RATE_LIMIT_CLEANUP_RETENTION_SECONDS: "${RATE_LIMIT_CLEANUP_RETENTION_SECONDS:-300}"
+      EVENT_WORKER_POLL_MS: "1000"
+      EVENT_LOCK_TIMEOUT_SECONDS: "30"
+      WEBHOOK_TIMEOUT_MS: "5000"
+      WEBHOOK_MAX_ATTEMPTS: "8"
+      WEBHOOK_RETRY_BASE_MS: "1000"
+      ALLOW_PRIVATE_WEBHOOK_TARGETS: "false"
+    expose:
+      - "3000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -43,10 +70,16 @@ services:
   frontend:
     build: ./frontend
     ports:
-      - "5173:80"
+      - "127.0.0.1:${FRONTEND_PORT:-5173}:80"
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
     restart: unless-stopped
 
 volumes:

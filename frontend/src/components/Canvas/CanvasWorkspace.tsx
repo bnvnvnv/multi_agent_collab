@@ -1,6 +1,6 @@
 /**
- * 图谱画布（UI 重设计 §5.2）：
- * - elkjs layered 自动布局：radial 旧视图首载自动转排并落库；工具栏"重新布局"一键回排（300ms 过渡）；
+ * 图谱画布（UI 设计系统 §5.2）：
+ * - elkjs layered 手动布局：工具栏"重新布局"一键回排并落库（300ms 过渡）；
  * - 三级节点卡 + 边语义（归属实线/依赖灰虚线/冲突橙虚线⚡角标/失败红）；
  * - 失败红脉冲全画布限 3 处（防圣诞树）；选中节点=聚焦模式（无关节点降透明 0.25）；
  * - fitView maxZoom 1.1（杜绝"米粒图"）；MiniMap 左下与图例错位；
@@ -27,17 +27,38 @@ import {
   type NodeTypes,
   type ReactFlowInstance,
 } from '@xyflow/react';
-import { LayoutGrid, Zap } from 'lucide-react';
+import { Building2, LayoutGrid, Plus, Zap } from 'lucide-react';
 import * as api from '../../api/client';
 import { navigate } from '../../hooks/useHashRoute';
 import { useCanvasStore, type CanvasFilter } from '../../state/canvas';
 import { useThemeStore } from '../../state/theme';
 import { toast, toastApiError } from '../../state/ui';
 import { resolveToneColor, statusTone } from '../../utils/status';
+import { featureReviewStageForPhase } from '../../utils/stageReview';
 import AgentAvatar from '../AgentAvatar/AgentAvatar';
 import NodeCard from './NodeCard';
+import {
+  DEFAULT_CANVAS_NODE_LIMIT,
+  canvasEntryViewport,
+  canvasFocusFrame,
+  canonicalCanvasEntityType,
+  nextCanvasNodeLimit,
+  normalizeCanvasWindow,
+} from './canvasWindow';
 import { layoutGraph } from './layout';
-import { nodeSize, toFlowEdges, toFlowNodes, type EntityFlowNode, type EntityNodeData } from './canvasMapping';
+import OfficeBackdrop from './OfficeBackdrop';
+import WorkflowStageRail, {
+  suggestedWorkflowPhase,
+  summarizeWorkflowStages,
+} from './WorkflowStageRail';
+import {
+  detailTargetFor,
+  nodeSize,
+  toFlowEdges,
+  toFlowNodes,
+  type EntityFlowNode,
+  type EntityNodeData,
+} from './canvasMapping';
 
 /** nodeTypes / edgeTypes 必须模块级常量，避免 React Flow 每次渲染重建 */
 const nodeTypes: NodeTypes = { entityCard: NodeCard };
@@ -128,12 +149,18 @@ function EdgeLegend() {
 
 /** Agent 拆分指令模板（空态"复制拆分指令"，冷启动引导） */
 const SPLIT_PROMPT = `请阅读本项目的协作平台技能文档（skill/），使用平台 API 完成：
-1. 领取需求并拆分为功能点与开发任务（每个任务给出目标/边界/完成标准）；
+1. 领取需求并拆分为功能点与 Agent 开发工作项（每个工作项给出目标/边界/完成标准）；
 2. 拆分完成后提交需求评审。项目与鉴权信息见环境变量。`;
 
 export interface CanvasWorkspaceProps {
   projectId: string;
   requirementId?: string;
+}
+
+interface CanvasFocusTarget {
+  entityType: string;
+  entityId: string;
+  requestTs: number;
 }
 
 export default function CanvasWorkspace({ projectId, requirementId }: CanvasWorkspaceProps) {
@@ -143,9 +170,24 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
   const focusRequest = useCanvasStore((s) => s.focusRequest);
   const clearFocusRequest = useCanvasStore((s) => s.clearFocusRequest);
   const theme = useThemeStore((s) => s.resolved);
-  const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['canvas', projectId, requirementId ?? null],
-    queryFn: () => api.getCanvas(projectId, requirementId),
+  const [nodeLimit, setNodeLimit] = useState(DEFAULT_CANVAS_NODE_LIMIT);
+  const [focusTarget, setFocusTarget] = useState<CanvasFocusTarget | null>(null);
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
+    queryKey: [
+      'canvas',
+      projectId,
+      requirementId ?? null,
+      nodeLimit,
+      focusTarget?.entityType ?? null,
+      focusTarget?.entityId ?? null,
+    ],
+    queryFn: ({ signal }) => api.getCanvas(projectId, requirementId, {
+      nodeLimit,
+      focus: focusTarget ?? undefined,
+      signal,
+    }),
+    placeholderData: (previous) => previous,
+    select: normalizeCanvasWindow,
   });
 
   const [nodes, setNodes, onNodesChange] = useNodesState<EntityFlowNode>([]);
@@ -154,11 +196,30 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
   const [highlightId, setHighlightId] = useState<string | null>(null);
   /** 选中节点（聚焦模式：无关节点降透明度） */
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  /** 六阶段轨道只控制定位，不进入画布事实节点或业务选中态。 */
+  const [railPhase, setRailPhase] = useState<EntityNodeData['phase'] | null>(null);
   /** 重新布局的 300ms 位移过渡开关 */
   const [animating, setAnimating] = useState(false);
+  const [flowInstance, setFlowInstance] = useState<ReactFlowInstance<EntityFlowNode, Edge> | null>(null);
   const flowRef = useRef<ReactFlowInstance<EntityFlowNode, Edge> | null>(null);
-  /** radial 旧视图只自动转排一次 */
-  const autoLayoutDoneRef = useRef<string | null>(null);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const pendingPositionsRef = useRef(new Map<string, { x: number; y: number }>());
+  const initialFitDoneRef = useRef<string | null>(null);
+
+  // 一次性全局请求转为本视图的稳定查询参数。清空全局请求后，后续实时重取仍会保留目标节点。
+  useEffect(() => {
+    if (!focusRequest) return;
+    setFocusTarget({
+      entityType: canonicalCanvasEntityType(focusRequest.entityType),
+      entityId: focusRequest.entityId,
+      requestTs: focusRequest.ts,
+    });
+  }, [focusRequest]);
+
+  useEffect(() => () => {
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+  }, []);
 
   /** 与选中节点直接相连的节点/边集合（聚焦模式）。
       注意基于服务端 data.edges 计算而非 edges state——后者由下方 effect 重建，
@@ -177,6 +238,17 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
     return { nodeIds, edgeIds };
   }, [selectedNodeId, data]);
 
+  const focusedCanvasNode = useMemo(() => {
+    if (!focusTarget || !data) return null;
+    return data.nodes.find(
+      (node) => canonicalCanvasEntityType(node.entityType) === focusTarget.entityType
+        && node.entityId === focusTarget.entityId,
+    ) ?? null;
+  }, [focusTarget, data]);
+
+  const workflowStageSummaries = useMemo(() => summarizeWorkflowStages(nodes), [nodes]);
+  const activeRailPhase = railPhase ?? suggestedWorkflowPhase(workflowStageSummaries);
+
   // 服务端数据到达/变化时重建节点与边；过滤/高亮/聚焦/脉冲通过 className 与 data 施加
   useEffect(() => {
     if (!data) return;
@@ -190,15 +262,20 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
         .map((n) => n.id),
     );
     setNodes(
-      flowNodes.map((n) => ({
-        ...n,
-        data: { ...n.data, pulse: pulseIds.has(n.id) },
-        className: [
-          matchesFilter(n.data, statusFilter) ? '' : 'is-filtered-out',
-          n.id === highlightId ? 'is-search-hit' : '',
-          related && !related.nodeIds.has(n.id) ? 'is-dimmed' : '',
-        ].join(' ').trim() || undefined,
-      })),
+      flowNodes.map((n) => {
+        const pendingPosition = pendingPositionsRef.current.get(n.id);
+        return {
+          ...n,
+          position: pendingPosition ?? n.position,
+          selected: n.id === selectedNodeId,
+          data: { ...n.data, pulse: pulseIds.has(n.id) },
+          className: [
+            matchesFilter(n.data, statusFilter) ? '' : 'is-filtered-out',
+            n.id === highlightId ? 'is-search-hit' : '',
+            related && !related.nodeIds.has(n.id) ? 'is-dimmed' : '',
+          ].join(' ').trim() || undefined,
+        };
+      }),
     );
     setEdges(
       toFlowEdges(data.edges).map((e) => ({
@@ -206,7 +283,34 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
         className: related && !related.edgeIds.has(e.id) ? 'is-dimmed' : undefined,
       })),
     );
-  }, [data, statusFilter, highlightId, related, setNodes, setEdges]);
+  }, [data, statusFilter, highlightId, selectedNodeId, related, setNodes, setEdges]);
+
+  // React Flow mounts before the async graph arrives, so framing is explicit instead of using
+  // its one-shot fitView prop. Loading more never re-frames an already active viewport.
+  useEffect(() => {
+    if (!data || !flowInstance || focusRequest || focusTarget || data.nodes.length === 0) return;
+    if (nodes.length !== data.nodes.length || initialFitDoneRef.current === data.canvasViewId) return;
+    const firstStage = nodes.find((node) => node.data.phase === 'requirement') ?? nodes[0];
+    const viewport = canvasWrapRef.current?.getBoundingClientRect();
+    if (!firstStage || !viewport) return;
+    const framing = flowInstance.setViewport(
+      canvasEntryViewport(
+        {
+          entityType: firstStage.data.entityType,
+          position: firstStage.position,
+        },
+        { width: viewport.width, height: viewport.height },
+        nodeSize,
+      ),
+    );
+    let cancelled = false;
+    void framing.then((fitted) => {
+      if (fitted && !cancelled) initialFitDoneRef.current = data.canvasViewId;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [data, nodes.length, flowInstance, focusRequest, focusTarget]);
 
   /** 执行 elk 布局并应用 + 落库（首载转排与"重新布局"按钮共用） */
   const applyLayout = useCallback(
@@ -221,7 +325,24 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
       setNodes((prev) => prev.map((n) => ({ ...n, position: positions.get(n.id) ?? n.position })));
       window.setTimeout(() => {
         setAnimating(false);
-        current.fitView({ maxZoom: 1.1, padding: 0.15, duration: 400 });
+        const firstStage = currentNodes.find((node) => node.data.phase === 'requirement') ?? currentNodes[0];
+        const firstPosition = firstStage ? positions.get(firstStage.id) ?? firstStage.position : null;
+        const viewport = canvasWrapRef.current?.getBoundingClientRect();
+        if (firstStage && firstPosition && viewport) {
+          void current.setViewport(
+            canvasEntryViewport(
+              {
+                entityType: firstStage.data.entityType,
+                position: firstPosition,
+              },
+              { width: viewport.width, height: viewport.height },
+              nodeSize,
+            ),
+            { duration: 400 },
+          );
+        } else {
+          void current.fitView({ minZoom: 0.5, maxZoom: 1.1, padding: 0.1, duration: 400 });
+        }
       }, 320);
       if (persist && data.canvasViewId) {
         try {
@@ -237,47 +358,75 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
     [data, setNodes],
   );
 
-  // 旧 radial 视图首载自动转为分层布局并落库（每视图一次）
+  // focus 查询完成后消费全局请求：目标可能原本不在默认 300 节点窗口内。
   useEffect(() => {
-    if (!data || !data.canvasViewId || data.nodes.length === 0) return;
-    if (data.layoutType !== 'radial') return;
-    if (autoLayoutDoneRef.current === data.canvasViewId) return;
-    autoLayoutDoneRef.current = data.canvasViewId;
-    // 等 nodes 状态就绪后执行
-    window.setTimeout(() => void applyLayout(true), 50);
-  }, [data, applyLayout]);
-
-  // 消费全局搜索定位请求：找到节点 → setCenter 居中 + 2s 高亮描边
-  useEffect(() => {
-    if (!focusRequest || !data) return;
-    const node = data.nodes.find(
-      (n) => n.entityType === focusRequest.entityType && n.entityId === focusRequest.entityId,
-    );
-    if (!node) {
+    if (!focusRequest || !focusTarget || !data || !flowInstance || isFetching || isError) return;
+    if (!focusedCanvasNode) {
+      setFocusTarget(null);
       clearFocusRequest();
       toast('目标不在当前图谱视图（可能在其他需求子图或尚未上图），已取消定位', 'info');
       return;
     }
-    clearFocusRequest();
-    const size = nodeSize(node.entityType);
-    flowRef.current?.setCenter(node.position.x + size.width / 2, node.position.y + size.height / 2, {
-      zoom: 1,
-      duration: 600,
+    const viewport = canvasWrapRef.current?.getBoundingClientRect();
+    const frame = canvasFocusFrame(
+      data,
+      focusedCanvasNode.id,
+      { width: viewport?.width ?? 1, height: viewport?.height ?? 1 },
+      nodeSize,
+    );
+    const size = nodeSize(focusedCanvasNode.entityType);
+    let cancelled = false;
+    void flowInstance.setCenter(
+      frame?.x ?? focusedCanvasNode.position.x + size.width / 2,
+      frame?.y ?? focusedCanvasNode.position.y + size.height / 2,
+      {
+        zoom: frame?.zoom ?? 1,
+        duration: 600,
+      },
+    ).then((centered) => {
+      if (!centered || cancelled) return;
+      clearFocusRequest();
+      setHighlightId(focusedCanvasNode.id);
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = window.setTimeout(() => {
+        highlightTimerRef.current = null;
+        setHighlightId(null);
+      }, 2000);
     });
-    setHighlightId(node.id);
-    const t = window.setTimeout(() => setHighlightId(null), 2000);
-    return () => window.clearTimeout(t);
-  }, [focusRequest, data, clearFocusRequest]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    focusRequest,
+    focusTarget,
+    data,
+    focusedCanvasNode,
+    flowInstance,
+    isFetching,
+    isError,
+    clearFocusRequest,
+  ]);
+
+  // 需求子图不包含搜索目标时，恢复该视图的默认窗口，避免一次定位失败阻断整个画布。
+  useEffect(() => {
+    if (!focusRequest || !focusTarget || !isError) return;
+    if (!(error instanceof api.ApiError) || (error.status !== 400 && error.status !== 404)) return;
+    setFocusTarget(null);
+    clearFocusRequest();
+    toast(error.message || '目标不属于当前图谱视图', 'info');
+  }, [focusRequest, focusTarget, isError, error, clearFocusRequest]);
 
   // 拖拽结束保存位置：位置是纯视图状态，允许乐观（失败不回滚仅提示）
   const savePosition = useMutation({
     mutationFn: (input: { id: string; x: number; y: number }) =>
       api.updateCanvasNodePosition(input.id, { x: input.x, y: input.y }),
     onError: (err) => toastApiError(err, '节点位置保存失败（拖动位置未同步到服务器）'),
+    onSettled: (_result, _error, input) => pendingPositionsRef.current.delete(input.id),
   });
 
   const onNodeDragStop = useCallback(
     (_e: unknown, node: EntityFlowNode) => {
+      pendingPositionsRef.current.set(node.id, { x: node.position.x, y: node.position.y });
       savePosition.mutate({ id: node.id, x: node.position.x, y: node.position.y });
     },
     [savePosition],
@@ -286,8 +435,16 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
   const onNodeClick: NodeMouseHandler<EntityFlowNode> = useCallback(
     (_e, node) => {
       setSelectedNodeId(node.id);
+      if (node.data.phase) setRailPhase(node.data.phase);
+      const target = detailTargetFor(node.data);
+      const reviewStage = featureReviewStageForPhase(node.data.phase);
       openDrawer(
-        { entityType: node.data.entityType, entityId: node.data.entityId, label: node.data.label, status: node.data.status },
+        {
+          ...target,
+          label: node.data.label,
+          status: node.data.status,
+          ...(reviewStage ? { featureId: node.data.entityId, reviewStage } : {}),
+        },
         'view',
       );
     },
@@ -297,13 +454,45 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
   // 双击 = 打开抽屉并直接进入编辑态
   const onNodeDoubleClick: NodeMouseHandler<EntityFlowNode> = useCallback(
     (_e, node) => {
+      if (node.data.phase) setRailPhase(node.data.phase);
+      const target = detailTargetFor(node.data);
+      const reviewStage = featureReviewStageForPhase(node.data.phase);
       openDrawer(
-        { entityType: node.data.entityType, entityId: node.data.entityId, label: node.data.label, status: node.data.status },
+        {
+          ...target,
+          label: node.data.label,
+          status: node.data.status,
+          ...(reviewStage ? { featureId: node.data.entityId, reviewStage } : {}),
+        },
         'edit',
       );
     },
     [openDrawer],
   );
+
+  const focusWorkflowPhase = useCallback((phase: NonNullable<EntityNodeData['phase']>) => {
+    const current = flowRef.current;
+    if (!current) return;
+    const candidates = current.getNodes().filter((node) => node.data.phase === phase);
+    if (candidates.length === 0) return;
+    const anchor = selectedNodeId ? current.getNode(selectedNodeId) : null;
+    const target = candidates.find((node) => node.data.entityId === anchor?.data.entityId) ?? candidates[0];
+    const size = nodeSize(target.data.entityType);
+    const viewportWidth = canvasWrapRef.current?.getBoundingClientRect().width ?? window.innerWidth;
+    const minimumZoom = viewportWidth <= 720 ? 0.86 : 0.8;
+    setRailPhase(phase);
+    void current.setCenter(
+      target.position.x + size.width / 2,
+      target.position.y + size.height / 2,
+      { zoom: Math.max(current.getZoom(), minimumZoom), duration: 450 },
+    );
+    setHighlightId(target.id);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightId(null);
+    }, 2000);
+  }, [selectedNodeId]);
 
   const copySplitPrompt = () => {
     navigator.clipboard?.writeText(SPLIT_PROMPT).then(
@@ -312,12 +501,24 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
     );
   };
 
+  const nextLimit = data ? nextCanvasNodeLimit(data, nodeLimit) : null;
+  const recoverableFocusError = Boolean(
+    focusTarget
+    && error instanceof api.ApiError
+    && (error.status === 400 || error.status === 404),
+  );
+
   return (
-    <div className="canvas-wrap" style={animating ? undefined : undefined}>
+    <div
+      ref={canvasWrapRef}
+      className="canvas-wrap"
+      data-projection-revision={data?.projectionRevision}
+    >
       {/* 重新布局时给节点位移加过渡（拖拽时不加，避免手感迟滞） */}
       {animating && (
         <style>{'.react-flow__node { transition: transform 300ms ease-out; }'}</style>
       )}
+      <OfficeBackdrop />
       <ReactFlow<EntityFlowNode, Edge>
         nodes={nodes}
         edges={edges}
@@ -327,13 +528,12 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
         edgeTypes={edgeTypes}
         onInit={(instance) => {
           flowRef.current = instance;
+          setFlowInstance(instance);
         }}
         onNodeDragStop={onNodeDragStop}
         onNodeClick={onNodeClick}
         onNodeDoubleClick={onNodeDoubleClick}
         onPaneClick={() => setSelectedNodeId(null)}
-        fitView
-        fitViewOptions={{ maxZoom: 1.1, padding: 0.15 }}
         minZoom={0.15}
         maxZoom={2}
         onlyRenderVisibleElements
@@ -341,7 +541,13 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
         deleteKeyCode={null}
         proOptions={{ hideAttribution: false }}
       >
-        <Background variant={BackgroundVariant.Dots} gap={22} size={1.5} color="var(--canvas-dot)" />
+        <Background
+          id="office-floor-grid"
+          variant={BackgroundVariant.Lines}
+          gap={32}
+          size={0.45}
+          color="var(--canvas-dot)"
+        />
         <Controls showInteractive={false} position="bottom-left" />
         {/* MiniMap 左下与右下图例错位（key 随主题重建以刷新实色） */}
         <MiniMap
@@ -355,27 +561,80 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
         />
       </ReactFlow>
 
-      {/* 左上工具栏：状态过滤 + 重新布局 */}
+      {/* 左上工具栏：状态过滤、布局和有界窗口控制 */}
       <div className="graph-toolbar">
-        {FILTER_CHIPS.map((c) => (
-          <button
-            key={c.value}
-            className={`btn btn--sm${statusFilter === c.value ? ' btn--active' : ''}`}
-            onClick={() => setStatusFilter(c.value)}
-          >
-            {c.label}
-          </button>
-        ))}
+        <span className="graph-toolbar__office" title="项目研发办公室">
+          <Building2 aria-hidden="true" />
+          <span>项目办公室</span>
+        </span>
+        <div className="graph-toolbar__segments" role="group" aria-label="按流程状态筛选">
+          {FILTER_CHIPS.map((c) => (
+            <button
+              key={c.value}
+              className={`graph-toolbar__segment${statusFilter === c.value ? ' is-active' : ''}`}
+              aria-pressed={statusFilter === c.value}
+              onClick={() => setStatusFilter(c.value)}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
         <span className="graph-toolbar__sep" />
-        <button className="btn btn--sm" title="按 需求→功能点→任务 重新分层排列" onClick={() => void applyLayout(true)}>
-          <LayoutGrid /> 重新布局
+        <button
+          className="btn btn--sm graph-toolbar__layout"
+          title="按完整研发流程重新排列"
+          aria-label="按完整研发流程重新排列"
+          onClick={() => void applyLayout(true)}
+        >
+          <LayoutGrid />
         </button>
+        {data && (
+          <>
+            <span className="graph-toolbar__sep" />
+            <span
+              className="graph-toolbar__count"
+              data-testid="canvas-window-count"
+              title={`图谱投影 revision ${data.projectionRevision}`}
+              aria-live="polite"
+            >
+              显示 <strong>{data.pageInfo.returned}</strong> / {data.pageInfo.total}
+            </span>
+            {nextLimit !== null && (
+              <button
+                className="btn btn--sm graph-toolbar__load"
+                data-testid="canvas-load-more"
+                disabled={isFetching}
+                onClick={() => setNodeLimit(nextLimit)}
+              >
+                <Plus /> {isFetching ? '同步中…' : '加载更多'}
+              </button>
+            )}
+            {data.pageInfo.hasMore && nextLimit === null && isFetching && (
+              <button className="btn btn--sm graph-toolbar__load" data-testid="canvas-load-more" disabled>
+                <Plus /> 加载中…
+              </button>
+            )}
+            {data.pageInfo.hasMore && nextLimit === null && !isFetching && (
+              <span className="graph-toolbar__limit" title="单个画布窗口最多显示 2,000 个节点">
+                已达显示上限
+              </span>
+            )}
+          </>
+        )}
       </div>
+
+      {workflowStageSummaries.some((stage) => stage.count > 0) && (
+        <WorkflowStageRail
+          summaries={workflowStageSummaries}
+          activePhase={activeRailPhase}
+          onSelect={focusWorkflowPhase}
+        />
+      )}
 
       <EdgeLegend />
 
-      {isLoading && <div className="canvas-overlay">图谱加载中…</div>}
-      {isError && (
+      {isLoading && !data && <div className="canvas-overlay">图谱加载中…</div>}
+      {isError && !recoverableFocusError && (
         <div className="canvas-overlay">
           <div className="canvas-overlay__card">
             <p>图谱加载失败：{error instanceof Error ? error.message : '未知错误'}</p>
@@ -388,7 +647,7 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
           <div className="canvas-overlay__card">
             <AgentAvatar state="idle" size={64} name="待命中" />
             <p>图谱会随第一条需求生长</p>
-            <span className="canvas-overlay__hint">创建需求后，让 Agent 拆分功能点与任务，这里会长出完整的项目图谱</span>
+            <span className="canvas-overlay__hint">创建需求后，让 Agent 拆分功能点与执行工作项，这里会形成完整研发流程</span>
             <div className="canvas-overlay__actions">
               <button className="btn btn--primary" onClick={() => navigate('/requirements')}>新建需求</button>
               <button className="btn" onClick={copySplitPrompt}>复制 Agent 拆分指令</button>

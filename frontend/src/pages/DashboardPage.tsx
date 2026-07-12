@@ -1,5 +1,5 @@
 /**
- * 驾驶舱首页（UI 重设计 §5.1）：回答"现在项目健康吗？哪里堵了？今天需要我做什么？"
+ * 驾驶舱首页（UI 设计系统 §5.1）：回答"现在项目健康吗？哪里堵了？今天需要我做什么？"
  * - 健康度条：5 枚大数字章（等宽数字），点击 → 跳图谱并施加对应过滤（打通"数字→图"）；
  * - 需要处理：统一紧急度排序的人类工作队列（待评审/严重 Issue/冲突/失败·阻塞任务），每行 1-2 个直达动作；
  * - 实时动态：全项目事件流（actor 归因 账户/Agent）。
@@ -15,6 +15,7 @@ import StatusBadge from '../components/StatusBadge/StatusBadge';
 import TimelinePanel from '../components/Timeline/TimelinePanel';
 import { navigate } from '../hooks/useHashRoute';
 import { useCanvasStore, type CanvasFilter } from '../state/canvas';
+import { useRealtimeStore } from '../state/realtime';
 import { useSessionStore } from '../state/session';
 import { conflictTypeLabel, statusLabel } from '../utils/status';
 import { formatRelative } from '../utils/time';
@@ -125,8 +126,8 @@ function AttentionRow({ item }: { item: AttentionItem }) {
 export default function DashboardPage() {
   const projectId = useSessionStore((s) => s.projectId);
   const setStatusFilter = useCanvasStore((s) => s.setStatusFilter);
-  const sseConnected = useCanvasStore((s) => s.sseConnected);
-  const onlineAgents = useCanvasStore((s) => s.onlineAgents);
+  const sseConnected = useRealtimeStore((s) => s.connected);
+  const onlineAgents = useRealtimeStore((s) => s.onlineParticipants);
 
   const stats = useQuery({
     queryKey: ['project-stats', projectId],
@@ -219,7 +220,7 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* 任务池速览（§10-6 驾驶舱联动）：待领取/完成计数 + 直达任务池 */}
+      {/* Agent 工作池速览（§10-6 驾驶舱联动）：待领取/完成计数 + 直达工作池 */}
       <section className="card" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
         <Inbox style={{ width: 18, height: 18, color: 'var(--text-sub)' }} />
         <span style={{ flex: 1, fontSize: 13, color: 'var(--text-sub)' }}>
@@ -227,7 +228,7 @@ export default function DashboardPage() {
           最近 7 天完成 <strong className="num">{counts?.done7d ?? '—'}</strong> 项
         </span>
         <button className="btn btn--sm btn--primary" onClick={() => navigate('/work')}>
-          <CircleCheck /> 去任务池领取
+          <CircleCheck /> 去 Agent 工作池
         </button>
       </section>
     </div>

@@ -2,12 +2,13 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, assertNotSameActor, type AuthContext } from '../../common/auth.js';
+import { requireScope, assertProjectRole, assertProjectCapability, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
 import { markTasksContextStale } from '../../common/context-stale.js';
+import { openReviewRound, toReviewRound } from '../review/review-rounds.js';
 
 export const requirementRouter = Router();
 
@@ -88,6 +89,7 @@ requirementRouter.post(
       req.body,
     );
     await assertProjectRole(getPool(), req.auth, body.projectId, 'write');
+    await assertProjectCapability(getPool(), req.auth, body.projectId, 'requirement:create');
     const { result } = await withIdempotency(req, 'requirement:create', async (client) => {
         await assertRepositoriesInProject(client, body.projectId, body.repositoryIds);
         const row = (
@@ -179,6 +181,7 @@ requirementRouter.patch(
     const result = await withTransaction(async (client) => {
       const row = await loadRequirement(client, pathParam(req, 'requirementId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'requirement:update');
       if (!EDITABLE_STATUSES.includes(row.status)) {
         throw Errors.invalidState(`需求当前状态为 ${row.status}，不允许直接编辑内容`, { currentStatus: row.status });
       }
@@ -231,7 +234,7 @@ requirementRouter.patch(
         summary: `更新需求「${updated.title}」至 v${updated.version}`,
         payload: { version: updated.version },
       });
-      // 直接 PATCH 需求同样传播 context_stale（对抗审核 P1：不只 Change Request 流程触发）
+      // 直接 PATCH 需求同样传播 context_stale，不能只依赖 Change Request 流程。
       const downstream = await client.query(
         `SELECT task_id FROM task_requirements WHERE requirement_id = $1 AND deleted_at IS NULL
          UNION
@@ -261,6 +264,7 @@ requirementRouter.delete(
     const result = await withTransaction(async (client) => {
       const row = await loadRequirement(client, pathParam(req, 'requirementId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'requirement:delete');
       // 软删主表 + 关联表跟随（001_base_schema 删除策略）
       await client.query(`UPDATE requirements SET deleted_at = now(), updated_at = now() WHERE id = $1`, [row.id]);
       await client.query(
@@ -292,8 +296,14 @@ requirementRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadRequirement(client, pathParam(req, 'requirementId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'requirement:submit');
       const target = assertTransition('requirement', row.status, 'submit_review');
-      // updated_by_* 三元组记录提交人，approve 时按项目隔离粒度做自评审校验（D1）
+      const reviewRound = await openReviewRound(client, req.auth, {
+        projectId: row.project_id,
+        targetType: 'requirement',
+        targetId: row.id,
+        revisionNumber: row.version,
+      });
       const updated = (
         await client.query(
           `UPDATE requirements SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
@@ -307,69 +317,21 @@ requirementRouter.post(
         targetType: 'requirement',
         targetId: row.id,
         summary: `需求「${row.title}」提交评审`,
-        payload: { fromStatus: row.status, toStatus: target },
+        payload: {
+          fromStatus: row.status,
+          toStatus: target,
+          reviewRoundId: reviewRound.id,
+          revisionId: reviewRound.revision_id,
+          revisionNumber: reviewRound.revision_number,
+        },
       });
-      return toRequirement(updated);
+      return { ...toRequirement(updated), reviewRound: toReviewRound(reviewRound) };
     });
     res.json(result);
   }),
 );
 
-requirementRouter.post(
-  '/requirements/:requirementId/approve',
-  h(async (req, res) => {
-    requireScope(req.auth, 'requirement', 'approve');
-    const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
-    const result = await withTransaction(async (client) => {
-      const row = await loadRequirement(client, pathParam(req, 'requirementId'), true);
-      // 需求 approve 权限 = 项目 write 及以上
-      await assertProjectRole(client, req.auth, row.project_id, 'write');
-      // 评审人不能是提交人（06_SECURITY：SELF_REVIEW_FORBIDDEN），粒度按项目 review_isolation（D1）
-      await assertNotSameActor(client, row.project_id, {
-        accountId: row.updated_by_account_id, apiKeyId: row.updated_by_api_key_id, agentId: row.updated_by_agent_id,
-      }, req.auth);
-      const target = assertTransition('requirement', row.status, 'approve');
-      const updated = (
-        await client.query(
-          `UPDATE requirements SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
-             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
-        )
-      ).rows[0];
-      await writeTimeline(client, req.auth, {
-        projectId: row.project_id,
-        eventType: 'requirement.approved',
-        targetType: 'requirement',
-        targetId: row.id,
-        summary: `需求「${row.title}」评审通过`,
-        payload: { fromStatus: row.status, toStatus: target, note },
-      });
-      // 级联：需求进入 ready_for_design 后，draft 功能点确认为 ready_for_design（07 §14.2）
-      const features = await client.query(
-        `UPDATE features f SET status = 'ready_for_design', updated_at = now()
-         FROM requirement_features rf
-         WHERE rf.feature_id = f.id AND rf.requirement_id = $1 AND rf.deleted_at IS NULL
-           AND f.deleted_at IS NULL AND f.status = 'draft'
-         RETURNING f.id, f.title`,
-        [row.id],
-      );
-      for (const f of features.rows) {
-        await writeTimeline(client, req.auth, {
-          projectId: row.project_id,
-          eventType: 'feature.status_changed',
-          targetType: 'feature',
-          targetId: f.id,
-          summary: `功能点「${f.title}」状态：draft → ready_for_design`,
-          payload: { fromStatus: 'draft', toStatus: 'ready_for_design', reason: 'requirement_approved' },
-        });
-      }
-      return toRequirement(updated);
-    });
-    res.json(result);
-  }),
-);
-
-/** 归档需求（04_STATUS_MACHINES §1：draft/done → archived；对抗审核 P1 补端点）。 */
+/** 归档需求（04_STATUS_MACHINES §1：draft/done -> archived）。 */
 requirementRouter.post(
   '/requirements/:requirementId/archive',
   h(async (req, res) => {
@@ -378,6 +340,7 @@ requirementRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadRequirement(client, pathParam(req, 'requirementId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'requirement:update');
       const target = assertTransition('requirement', row.status, 'archive');
       const updated = (
         await client.query(
@@ -401,7 +364,7 @@ requirementRouter.post(
 );
 
 /**
- * 重新打开需求（UI 重设计 §9.5，D2 可重做）：done → ready_for_dev。
+ * 重新打开需求（UI 设计系统 §9.5，D2 可重做）：done → ready_for_dev。
  * 不级联子对象——重做的具体范围由后续动作表达（重开某任务 / 新增功能点或任务），
  * 上游状态推导（done 在 recompute 白名单内）只会在任务事件后重算，落点稳定。
  */
@@ -413,6 +376,7 @@ requirementRouter.post(
     const result = await withTransaction(async (client) => {
       const row = await loadRequirement(client, pathParam(req, 'requirementId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
+      await assertProjectCapability(client, req.auth, row.project_id, 'requirement:update');
       const target = assertTransition('requirement', row.status, 'reopen');
       const updated = (
         await client.query(

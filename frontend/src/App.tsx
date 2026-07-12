@@ -1,35 +1,38 @@
 /**
  * 应用外壳：轻量 hash 路由 + 顶部栏（项目选择/全局搜索/导航/账户）+ 页面分发。
- * 鉴权守卫：无 apiKey 一律渲染登录页；登录后启动全局 SSE 事件流。
+ * 鉴权守卫：启动时验证 HttpOnly Cookie Session；登录后启动全局 SSE 事件流。
  * 新建项目走正式 Modal 表单（替换 window.prompt/alert，P1）；全局 Toast 容器挂载于此。
  */
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { LucideIcon } from 'lucide-react';
-import { FileText, Inbox, LayoutDashboard, Monitor, Moon, Network, Scale, Settings, Sun } from 'lucide-react';
+import { FileText, Inbox, LayoutDashboard, Monitor, Moon, Network, Scale, Settings, Sun, Workflow } from 'lucide-react';
 import * as api from './api/client';
 import GlobalSearch from './components/Search/GlobalSearch';
 import ToastContainer from './components/Toast/Toast';
 import { useEventStream } from './hooks/useEventStream';
+import { useFocusContainment } from './hooks/useFocusContainment';
 import { navigate, useHashRoute } from './hooks/useHashRoute';
-import AgentActivityPage from './pages/AgentActivityPage';
-import ApiKeyManagementPage from './pages/ApiKeyManagementPage';
-import CanvasPage from './pages/CanvasPage';
-import DashboardPage from './pages/DashboardPage';
-import GovernancePage from './pages/GovernancePage';
 import LoginPage from './pages/LoginPage';
-import RequirementListPage from './pages/RequirementListPage';
-import WorkPoolPage from './pages/WorkPoolPage';
 import { useSessionStore } from './state/session';
 import { useThemeStore, type ThemeMode } from './state/theme';
 import { toast, useUiStore } from './state/ui';
 
-/** 顶部导航（UI 重设计 §4 信息架构）：驾驶舱 / 图谱 / 任务池 / 需求 / 治理 / 设置 */
+const ApiKeyManagementPage = lazy(() => import('./pages/ApiKeyManagementPage'));
+const CanvasPage = lazy(() => import('./pages/CanvasPage'));
+const DashboardPage = lazy(() => import('./pages/DashboardPage'));
+const GovernancePage = lazy(() => import('./pages/GovernancePage'));
+const PlanningPage = lazy(() => import('./pages/PlanningPage'));
+const RequirementListPage = lazy(() => import('./pages/RequirementListPage'));
+const WorkPoolPage = lazy(() => import('./pages/WorkPoolPage'));
+
+/** 顶部导航（UI 设计系统 §4 信息架构）：驾驶舱 / 图谱 / Agent 工作池 / 需求 / 治理 / 设置 */
 const NAV_ITEMS: Array<{ path: string; label: string; icon: LucideIcon }> = [
   { path: '/', label: '驾驶舱', icon: LayoutDashboard },
   { path: '/graph', label: '图谱', icon: Network },
-  { path: '/work', label: '任务池', icon: Inbox },
+  { path: '/work', label: 'Agent 工作池', icon: Inbox },
   { path: '/requirements', label: '需求', icon: FileText },
+  { path: '/planning', label: '编排', icon: Workflow },
   { path: '/governance', label: '治理', icon: Scale },
   { path: '/keys', label: '设置', icon: Settings },
 ];
@@ -58,15 +61,24 @@ function ProjectCreateModal() {
   const [description, setDescription] = useState('');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const modalRef = useRef<HTMLDivElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
 
-  // 打开时聚焦名称输入框并清空上次表单
+  useFocusContainment({
+    active: open,
+    containerRef: modalRef,
+    initialFocusRef: nameRef,
+    onEscape: () => {
+      if (!busy) setOpen(false);
+    },
+  });
+
+  // 打开时清空上次表单；焦点初始化、约束和归还由统一 hook 负责。
   useEffect(() => {
     if (open) {
       setName('');
       setDescription('');
       setErrorMsg(null);
-      window.setTimeout(() => nameRef.current?.focus(), 0);
     }
   }, [open]);
 
@@ -92,14 +104,15 @@ function ProjectCreateModal() {
   return (
     <div className="modal-mask" onClick={() => !busy && setOpen(false)}>
       <div
+        ref={modalRef}
         className="modal card"
         role="dialog"
         aria-modal="true"
-        aria-label="新建项目"
+        aria-labelledby="project-create-title"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => e.key === 'Escape' && !busy && setOpen(false)}
       >
-        <h3>新建项目</h3>
+        <h3 id="project-create-title">新建项目</h3>
         <label className="form-label" htmlFor="proj-name">项目名称 *</label>
         <input
           id="proj-name"
@@ -137,6 +150,7 @@ function TopBar({ currentPath }: { currentPath: string }) {
   const setProject = useSessionStore((s) => s.setProject);
   const logout = useSessionStore((s) => s.logout);
   const setProjectModalOpen = useUiStore((s) => s.setProjectModalOpen);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   const projects = useQuery({ queryKey: ['projects'], queryFn: api.listProjects });
 
@@ -158,6 +172,25 @@ function TopBar({ currentPath }: { currentPath: string }) {
     setProject(value);
   };
 
+  const onLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await api.revokeBrowserSession();
+      logout();
+      navigate('/login');
+    } catch (err) {
+      // 401 已由 client 清理本地状态；网络失败时保留当前会话，允许用户重试撤销。
+      if (!useSessionStore.getState().authenticated) {
+        navigate('/login');
+      } else {
+        toast(err instanceof Error ? `退出失败：${err.message}` : '退出失败，请重试', 'error');
+      }
+    } finally {
+      setLoggingOut(false);
+    }
+  };
+
   return (
     <header className="topbar">
       <span className="topbar__brand">协作驾驶舱</span>
@@ -175,15 +208,17 @@ function TopBar({ currentPath }: { currentPath: string }) {
       </select>
       {/* 全局搜索（Ctrl+K）：过滤当前项目需求+任务并定位画布节点 */}
       <GlobalSearch />
-      <nav className="topbar__nav">
+      <nav className="topbar__nav" aria-label="主导航">
         {NAV_ITEMS.map((item) => (
           <a
             key={item.path}
             href={`#${item.path}`}
             className={`topbar__link${currentPath === item.path ? ' is-active' : ''}`}
+            aria-current={currentPath === item.path ? 'page' : undefined}
+            title={item.label}
           >
             <item.icon />
-            {item.label}
+            <span className="topbar__link-label">{item.label}</span>
           </a>
         ))}
       </nav>
@@ -192,12 +227,10 @@ function TopBar({ currentPath }: { currentPath: string }) {
         <span className="topbar__user" title={account?.id}>{account?.displayName ?? '…'}</span>
         <button
           className="btn btn--sm"
-          onClick={() => {
-            logout();
-            navigate('/login');
-          }}
+          disabled={loggingOut}
+          onClick={onLogout}
         >
-          退出
+          {loggingOut ? '退出中…' : '退出'}
         </button>
       </div>
     </header>
@@ -206,35 +239,56 @@ function TopBar({ currentPath }: { currentPath: string }) {
 
 export default function App() {
   const route = useHashRoute();
-  const apiKey = useSessionStore((s) => s.apiKey);
-  const account = useSessionStore((s) => s.account);
-  const setAccount = useSessionStore((s) => s.setAccount);
+  const authenticated = useSessionStore((s) => s.authenticated);
+  const authChecked = useSessionStore((s) => s.authChecked);
+  const establishSession = useSessionStore((s) => s.establishSession);
+  const finishAuthCheck = useSessionStore((s) => s.finishAuthCheck);
+  const setAuthNotice = useSessionStore((s) => s.setAuthNotice);
   const projectId = useSessionStore((s) => s.projectId);
   const queryClient = useQueryClient();
 
   // 登录后建立全局 SSE 订阅（画布/时间线实时刷新都依赖它）
-  useEventStream(apiKey ? projectId : null);
+  useEventStream(authenticated ? projectId : null);
 
   // 会话结束（登出/401 踢出）时清空查询缓存：换账号登录不得闪现上一账号数据
   useEffect(() => {
-    if (!apiKey) queryClient.clear();
-  }, [apiKey, queryClient]);
+    if (authChecked && !authenticated) queryClient.clear();
+  }, [authenticated, authChecked, queryClient]);
 
-  // 刷新页面后用持久化的 key 重新拉取账户信息
+  // 刷新页面后只凭 HttpOnly Cookie 恢复会话；前端无法也不应读取 Session Token。
   useEffect(() => {
-    if (apiKey && !account) {
-      api.getMe().then(setAccount).catch(() => {
-        /* 401 已由 client 统一处理跳登录 */
+    if (authChecked) return;
+    let active = true;
+    api.getMe(true)
+      .then((currentAccount) => {
+        if (active) establishSession(currentAccount);
+      })
+      .catch((err) => {
+        if (!active) return;
+        finishAuthCheck();
+        if (!(err instanceof api.ApiError) || err.status !== 401) {
+          setAuthNotice(err instanceof Error ? `无法验证登录会话：${err.message}` : '无法验证登录会话');
+        }
       });
-    }
-  }, [apiKey, account, setAccount]);
+    return () => {
+      active = false;
+    };
+  }, [authChecked, establishSession, finishAuthCheck, setAuthNotice]);
 
   // 已登录访问 /login 时回到主界面
   useEffect(() => {
-    if (apiKey && route.path === '/login') navigate('/');
-  }, [apiKey, route.path]);
+    if (authenticated && route.path === '/login') navigate('/');
+  }, [authenticated, route.path]);
 
-  if (!apiKey) {
+  if (!authChecked) {
+    return (
+      <div className="login-page">
+        <div className="login-card card">正在验证会话…</div>
+      </div>
+    );
+  }
+
+  if (!authenticated) {
     return (
       <>
         <LoginPage />
@@ -254,12 +308,11 @@ export default function App() {
     case '/requirements':
       page = <RequirementListPage />;
       break;
+    case '/planning':
+      page = <PlanningPage />;
+      break;
     case '/governance':
       page = <GovernancePage />;
-      break;
-    case '/activity':
-      // 旧路由保留可达（导航入口已并入驾驶舱）
-      page = <AgentActivityPage />;
       break;
     case '/keys':
       page = <ApiKeyManagementPage />;
@@ -271,7 +324,11 @@ export default function App() {
   return (
     <div className="app-shell">
       <TopBar currentPath={route.path} />
-      <div className="app-body">{page}</div>
+      <div className="app-body">
+        <Suspense fallback={<div className="page-hint" role="status" aria-live="polite">页面加载中…</div>}>
+          {page}
+        </Suspense>
+      </div>
       <ProjectCreateModal />
       <ToastContainer />
     </div>

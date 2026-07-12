@@ -1,22 +1,33 @@
 openapi: 3.0.3
 info:
   title: Multi-Agent Collaboration System API
-  version: 0.2.0
+  version: 0.3.0
   description: |
-    多 Agent 协作开发系统 API（文档版本 v0.2）。
+    多 Agent 协作开发系统 API（文档版本 v0.3）。
     覆盖需求、功能点、设计、契约、任务、变更集、测试、评审、Issue、变更请求、画布、时间线与 Agent 上下文。
-    鉴权：API Key 仅通过 Authorization: Bearer 请求头传递；
+    Agent/SDK 使用 Authorization: Bearer API Key；浏览器使用 HttpOnly 会话 Cookie，
+    会话发起的非安全方法还必须携带 X-CSRF-Token；
     浏览器端 SSE 订阅需先调用 POST /events/stream-token 换取一次性 token；
     服务端记录 actor（account_id + api_key_id + agent_identity_id），响应只返回展示身份，不返回裸 key。
+    除显式 `security: []` 的公开接口和独立鉴权的 SSE 流外，所有已鉴权请求均按 Principal
+    （Runner 优先，其次 Agent，最后 Account）共享分布式限流窗口；GET/HEAD/OPTIONS 使用 read 层，
+    其余方法使用 write 层。超限统一返回 `RATE_LIMITED` 及 `Retry-After`、`RateLimit-*` 响应头。
+    除健康探针与 SSE 流外，JSON 响应统一使用 {success,data,error,requestId} 信封。
 servers:
   - url: http://localhost:3000/api/v1
 security:
   - bearerAuth: []
+  - sessionCookie: []
 tags:
+  - name: Health
   - name: Accounts
+  - name: Sessions
   - name: ApiKeys
+  - name: AgentIdentities
   - name: Projects
   - name: Members
+  - name: ProjectSettings
+  - name: Audit
   - name: Repositories
   - name: Requirements
   - name: Features
@@ -31,18 +42,26 @@ tags:
   - name: Issues
   - name: ChangeRequests
   - name: Agent
+  - name: Search
   - name: Graph
   - name: Canvas
   - name: Timeline
   - name: Events
+  - name: Webhooks
+  - name: CI
+  - name: Runners
+  - name: Decisions
+  - name: WorkQueue
 paths:
   /accounts:
     post:
       tags: [Accounts]
       summary: 创建账户
       operationId: createAccount
+      security: []
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/BootstrapToken'
       requestBody:
         required: true
         content:
@@ -55,12 +74,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/AccountResponse'
+                $ref: '#/components/schemas/CreateAccountResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/RateLimited' }
 
   /accounts/me:
     get:
@@ -408,6 +428,24 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [Requirements]
+      summary: 软删除草稿需求
+      operationId: deleteRequirement
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+      responses:
+        '200':
+          description: 需求已删除
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /requirements/{requirementId}/submit-review:
     post:
@@ -418,39 +456,11 @@ paths:
         - $ref: '#/components/parameters/RequirementId'
       responses:
         '200':
-          description: Submitted
+          description: 已提交当前不可变 Revision，并创建 open Review Round
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/RequirementResponse'
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-
-  /requirements/{requirementId}/approve:
-    post:
-      tags: [Requirements]
-      summary: 审批通过需求（submitted_for_review -> ready_for_design）
-      operationId: approveRequirement
-      parameters:
-        - $ref: '#/components/parameters/RequirementId'
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                note: { type: string }
-      responses:
-        '200':
-          description: 需求已审批通过
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RequirementResponse'
+                $ref: '#/components/schemas/RequirementReviewSubmissionResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -492,10 +502,38 @@ paths:
           required: true
           schema:
             type: string
+            format: uuid
         - in: query
           name: requirementId
           schema:
             type: string
+            format: uuid
+        - in: query
+          name: canvasViewId
+          description: 已有画布视图 ID；与 requirementId 同时提供时必须指向该需求视图。
+          schema:
+            type: string
+            format: uuid
+        - in: query
+          name: nodeLimit
+          description: 返回窗口的节点上限；客户端通过提高该值整批重取稳定前缀。
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 2000
+            default: 300
+        - in: query
+          name: focusEntityType
+          description: 强制把目标及其一跳邻居并入有界窗口；必须与 focusEntityId 同时提供。
+          schema:
+            type: string
+            enum: [requirement, feature, design_doc, contract, task, changeset, commit, test_case, test_run, review, issue, change_request, decision, repository, impact_area]
+        - in: query
+          name: focusEntityId
+          description: 聚焦实体 ID；必须与 focusEntityType 同时提供且属于当前视图。
+          schema:
+            type: string
+            format: uuid
         - in: query
           name: status
           schema:
@@ -554,6 +592,189 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FeatureResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features/{featureId}/stages/{stage}/submit-review:
+    post:
+      tags: [Reviews]
+      summary: 提交功能点工作流阶段的不可变证据快照评审
+      description: >-
+        targetId 始终是真实 Feature id；stage 只是 Feature 子资源，不接受 synthetic canvas node id。
+        服务端从事实源构建并哈希快照，且除 feature 外必须绑定当前前序阶段的有效批准轮次。
+      operationId: submitFeatureStageReview
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+        - in: path
+          name: stage
+          required: true
+          schema:
+            $ref: '#/components/schemas/FeatureReviewStage'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: 不可变阶段 Revision 与 open Review Round 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeatureStageReviewSubmission'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features/{featureId}/stages/{stage}/review-summary:
+    get:
+      tags: [Reviews]
+      summary: 查询功能点阶段的真实评审轮次摘要与进入门禁
+      operationId: getFeatureStageReviewSummary
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+        - in: path
+          name: stage
+          required: true
+          schema:
+            $ref: '#/components/schemas/FeatureReviewStage'
+      responses:
+        '200':
+          description: 阶段评审摘要
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [featureId, stage, review, entryGate]
+                properties:
+                  featureId: { type: string, format: uuid }
+                  stage: { $ref: '#/components/schemas/FeatureReviewStage' }
+                  review: { $ref: '#/components/schemas/FeatureStageReviewSummary' }
+                  entryGate: { $ref: '#/components/schemas/FeatureStageGate' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features/{featureId}/stages/{stage}/gate:
+    get:
+      tags: [Reviews]
+      summary: 查询进入功能点阶段的服务端门禁
+      operationId: getFeatureStageGate
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+        - in: path
+          name: stage
+          required: true
+          schema:
+            $ref: '#/components/schemas/FeatureReviewStage'
+      responses:
+        '200':
+          description: 阶段进入门禁
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeatureStageGate'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /review-rounds/{reviewRoundId}/feature-stage-context:
+    get:
+      tags: [Reviews]
+      summary: 获取功能点阶段评审绑定的不可变事实快照
+      description: >-
+        独立评审人必须先读取此上下文，并只依据 Review Round 绑定的 revision、snapshot、hash 和
+        contributors 作出结论；不得用当前画布投影替代该不可变证据。
+      operationId: getFeatureStageReviewContext
+      parameters:
+        - in: path
+          name: reviewRoundId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Review Round 绑定的功能点阶段证据
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeatureStageReviewContext'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features/{featureId}/stages/{stage}/issues/{issueId}/remediate:
+    post:
+      tags: [Reviews, Issues]
+      summary: 声明功能点阶段评审 Issue 已整改
+      description: >-
+        仅 open/fixing 的、绑定当前 Feature 和 stage 的 Issue 可操作。服务端固化声明时的阶段证据 hash，
+        将 Issue 置为 fixing；文字 note 不是通过结论，仍须由独立主体复核。
+      operationId: remediateFeatureStageIssue
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+        - in: path
+          name: stage
+          required: true
+          schema:
+            $ref: '#/components/schemas/FeatureReviewStage'
+        - $ref: '#/components/parameters/IssueId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FeatureStageIssueRemediationRequest'
+      responses:
+        '201':
+          description: 整改声明已固化，等待独立复核
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeatureStageIssueRemediation'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features/{featureId}/stages/{stage}/issues/{issueId}/verify-remediation:
+    post:
+      tags: [Reviews, Issues]
+      summary: 独立复核功能点阶段评审 Issue 的整改快照
+      description: >-
+        复核人不得与整改声明人属于同一隔离主体。若声明后的事实证据 hash 已变化，服务端拒绝复核并要求
+        重新声明；passed=true 仅把 Issue 置为 verified，原阶段仍须重新提交并通过新的评审轮次。
+      operationId: verifyFeatureStageIssueRemediation
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+        - in: path
+          name: stage
+          required: true
+          schema:
+            $ref: '#/components/schemas/FeatureReviewStage'
+        - $ref: '#/components/parameters/IssueId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FeatureStageIssueVerificationRequest'
+      responses:
+        '201':
+          description: 独立复核结果已记录
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeatureStageIssueVerification'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -712,39 +933,11 @@ paths:
         - $ref: '#/components/parameters/DesignDocId'
       responses:
         '200':
-          description: Submitted
+          description: 已提交当前不可变 Revision，并创建 open Review Round
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/DesignDocResponse'
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-
-  /design-docs/{designDocId}/approve:
-    post:
-      tags: [Designs]
-      summary: 审批通过设计文档（submitted_for_review -> approved）
-      operationId: approveDesignDoc
-      parameters:
-        - $ref: '#/components/parameters/DesignDocId'
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                note: { type: string }
-      responses:
-        '200':
-          description: 设计文档已审批通过
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DesignDocResponse'
+                $ref: '#/components/schemas/DesignDocReviewSubmissionResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -860,21 +1053,66 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+    patch:
+      tags: [Contracts]
+      summary: 使用乐观锁更新可编辑状态的契约
+      operationId: updateContract
+      parameters:
+        - $ref: '#/components/parameters/ContractId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateContractRequest'
+      responses:
+        '200':
+          description: 契约已更新并生成版本快照
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /contracts/{contractId}/freeze:
     post:
       tags: [Contracts]
-      summary: Freeze contract
+      summary: 将已批准 Contract 的当前 Revision 冻结为不可变 Baseline
+      description: 冻结不会增加 Contract version；返回的新 Baseline 绑定当前 contract revision 和 content hash。
       operationId: freezeContract
       parameters:
         - $ref: '#/components/parameters/ContractId'
       responses:
         '200':
-          description: Contract frozen
+          description: Contract 已冻结并返回活动 Baseline
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ContractResponse'
+                $ref: '#/components/schemas/ContractFreezeResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /contract-baselines/{baselineId}:
+    get:
+      tags: [Contracts]
+      summary: 获取不可变 Contract Baseline 详情与内容哈希
+      operationId: getContractBaseline
+      parameters:
+        - $ref: '#/components/parameters/ContractBaselineId'
+      responses:
+        '200':
+          description: Contract Baseline 详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractBaselineResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -988,48 +1226,40 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
-  /tasks/{taskId}/submit-review:
-    post:
+  /tasks/{taskId}/gates:
+    get:
       tags: [Tasks]
-      summary: Submit task for review
-      operationId: submitTaskReview
+      summary: 获取任务评审、领取和完成的可解释服务端 Gate
+      operationId: getTaskGates
       parameters:
         - $ref: '#/components/parameters/TaskId'
       responses:
         '200':
-          description: Submitted
+          description: 三类 Gate 的逐项裁决与未满足条件
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TaskResponse'
+                $ref: '#/components/schemas/TaskGatesResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
-  /tasks/{taskId}/approve:
+  /tasks/{taskId}/submit-review:
     post:
       tags: [Tasks]
-      summary: 审批通过任务契约（submitted_for_review -> ready）
-      operationId: approveTask
+      summary: Submit task for review（要求至少一个非 read 的有效 path ImpactArea）
+      operationId: submitTaskReview
       parameters:
         - $ref: '#/components/parameters/TaskId'
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                note: { type: string }
       responses:
         '200':
-          description: 任务契约已审批通过
+          description: 已通过 Review Gate 并创建 open Review Round
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TaskResponse'
+                $ref: '#/components/schemas/TaskReviewSubmissionResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1202,7 +1432,7 @@ paths:
               $ref: '#/components/schemas/CreateChangeSetRequest'
       responses:
         '201':
-          description: ChangeSet 已提交（旧的未定稿 ChangeSet 置为 superseded）
+          description: ChangeSet 已提交并创建代码评审 Review Round（旧的未定稿 ChangeSet 置为 superseded）
           content:
             application/json:
               schema:
@@ -1224,7 +1454,6 @@ paths:
             $ref: '#/components/schemas/ChangeSetStatus'
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/PageSize'
-        - $ref: '#/components/parameters/Sort'
       responses:
         '200':
           description: ChangeSet 列表
@@ -1241,7 +1470,12 @@ paths:
   /tasks/{taskId}/complete:
     post:
       tags: [Tasks]
-      summary: Complete task after server-side checks
+      summary: 在服务端证据门与独立验收授权通过后完成任务
+      description: >
+        Agent Principal 必须先领取当前活跃 ChangeSet 对应的 acceptance 工作占用，且
+        account/apiKey/agent 三元组精确匹配、项目 AgentRole 为 acceptor 或 reviewer、
+        与实现提交者满足项目 reviewIsolation。账户 Principal maintainer/owner 保留治理兜底。
+        无论调用者身份如何，服务端始终重新执行完整 completion gate。
       operationId: completeTask
       parameters:
         - $ref: '#/components/parameters/TaskId'
@@ -1375,6 +1609,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TestCaseResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Tests]
+      summary: 列出任务的测试用例
+      operationId: listTaskTestCases
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 测试用例列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestCaseListResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1549,20 +1803,19 @@ paths:
       operationId: listTestEnvironments
       parameters:
         - in: query
+          name: projectId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
           name: status
           schema:
             $ref: '#/components/schemas/TestEnvironmentStatus'
-        - in: query
-          name: type
-          schema:
-            $ref: '#/components/schemas/TestEnvironmentType'
         - in: query
           name: tag
           schema:
             type: string
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/PageSize'
-        - $ref: '#/components/parameters/Sort'
       responses:
         '200':
           description: 测试环境列表
@@ -1579,7 +1832,11 @@ paths:
   /test-environments/claim:
     post:
       tags: [TestData]
-      summary: 领取测试环境（available -> in_use；领取者由 Authorization 头识别，请求体不携带 key；响应不含凭证）
+      summary: 领取 Docker/PostgreSQL 测试环境（响应不含凭证）
+      description: >-
+        领取者由 Authorization 头识别，请求体不携带 key。服务端仅在
+        TEST_ENV_PROVIDER=docker-postgres 且配置有效的凭证加密密钥时提供该能力；默认关闭，
+        未配置时返回 501 CAPABILITY_NOT_CONFIGURED。
       operationId: claimTestEnvironment
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1601,6 +1858,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
 
   /test-environments/{environmentId}/apply-snapshot:
     post:
@@ -1627,6 +1885,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
 
   /test-environments/{environmentId}/credentials:
     get:
@@ -1647,11 +1906,15 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
 
   /test-environments/{environmentId}/release:
     post:
       tags: [TestData]
-      summary: 释放测试环境（in_use -> recycling 清理后回到 available；凭证立即轮换失效）
+      summary: 销毁并释放测试环境（凭证立即失效）
+      description: >-
+        动态 Provider 资源销毁成功后回到 available。preserveDataForDebug=true 固定返回 400；
+        需要排障数据时必须在释放前导出新的数据快照，不能保留可访问凭证。
       operationId: releaseTestEnvironment
       parameters:
         - $ref: '#/components/parameters/TestEnvironmentId'
@@ -1673,6 +1936,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
 
   /test-environments/{environmentId}/lease/heartbeat:
     post:
@@ -1693,6 +1957,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
 
   /test-runs/{testRunId}/reproduction-package:
     post:
@@ -1736,33 +2001,24 @@ paths:
   /test-runs/reproduce:
     post:
       tags: [TestData]
-      summary: 使用复现包在指定环境重放测试（生成新的测试执行并对比差异）
+      summary: 测试复现执行器尚未实现
+      description: >-
+        当前端点不执行复现，也不创建 TestRun。测试环境 Provider 未配置时返回
+        501 CAPABILITY_NOT_CONFIGURED(test_environment_operations)；Provider 可用时仍返回
+        501 CAPABILITY_NOT_CONFIGURED(test_reproduction_runner)。
       operationId: reproduceTestRun
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ReproduceTestRunRequest'
       responses:
-        '201':
-          description: 重放测试执行已创建
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ReproduceTestRunResponse'
-        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
 
   /reviews:
     post:
       tags: [Reviews]
-      summary: Submit review（禁止自评，违反返回 SELF_REVIEW_FORBIDDEN）
+      summary: 对 open Review Round 提交评审（禁止自评）
+      description: >-
+        reviewRoundId 是权威目标；commented 不关闭轮次。普通目标按状态机推进；Feature 阶段评审只关闭
+        targetStage 对应轮次，打回在原 Feature 创建 Issue，不直接修改 Feature 状态。
       operationId: createReview
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1779,6 +2035,73 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ReviewResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Reviews]
+      summary: 按目标对象列出评审记录
+      operationId: listReviews
+      parameters:
+        - in: query
+          name: targetType
+          required: true
+          schema:
+            type: string
+            enum: [task, changeset, requirement, feature, design_doc, contract]
+        - in: query
+          name: targetId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: targetStage
+          description: targetType=feature 时必填，其他 targetType 禁止提供。
+          schema:
+            $ref: '#/components/schemas/FeatureReviewStage'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 评审记录列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /review-rounds/current:
+    get:
+      tags: [Reviews]
+      summary: 查询目标当前唯一 open Review Round
+      operationId: getCurrentReviewRound
+      parameters:
+        - in: query
+          name: targetType
+          required: true
+          schema:
+            $ref: '#/components/schemas/ReviewTargetType'
+        - in: query
+          name: targetId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: targetStage
+          description: targetType=feature 时必填，其他 targetType 禁止提供。
+          schema:
+            $ref: '#/components/schemas/FeatureReviewStage'
+      responses:
+        '200':
+          description: 当前 open Review Round
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewRoundResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1868,10 +2191,11 @@ paths:
   /issues/{issueId}/resolve:
     post:
       tags: [Issues]
-      summary: Resolve issue（fixing/open -> resolved）
+      summary: 声明 Issue 已修复（fixing/open -> resolved，必须绑定可信修复证据）
       operationId: resolveIssue
       parameters:
         - $ref: '#/components/parameters/IssueId'
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -1894,10 +2218,14 @@ paths:
   /issues/{issueId}/verify:
     post:
       tags: [Issues]
-      summary: 验证 Issue 修复（passed=true -> verified；passed=false 服务端置回 open）
+      summary: 独立验证 Issue 修复（passed=true -> verified；passed=false -> open）
+      description: >-
+        high/critical Issue 必须包含已验签、未撤销且满足当前 Resolution 时间、ChangeSet 与结果锚点的
+        Runner 执行证据；缺失时返回 409 TRUSTED_EXECUTION_EVIDENCE_REQUIRED 及可执行 nextActions。
       operationId: verifyIssue
       parameters:
         - $ref: '#/components/parameters/IssueId'
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -1915,23 +2243,29 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409':
+          description: Issue 状态冲突，或 high/critical Issue 缺少可信 Runner 复验证据
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ErrorResponse'
+                  - $ref: '#/components/schemas/TrustedExecutionEvidenceRequiredErrorResponse'
 
   /issues/{issueId}/close:
     post:
       tags: [Issues]
-      summary: 关闭 Issue（verified -> closed）
+      summary: 关闭已验证 Issue，或由授权人员作出带理由的风险裁决
       operationId: closeIssue
       parameters:
         - $ref: '#/components/parameters/IssueId'
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: false
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                note: { type: string }
+              $ref: '#/components/schemas/CloseIssueRequest'
       responses:
         '200':
           description: Issue 已关闭
@@ -2282,6 +2616,47 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
+  /search:
+    get:
+      tags: [Search]
+      summary: 在当前项目内搜索协作实体
+      description: |
+        搜索 Requirement、Feature、Task、Issue 与 Change Request。支持标题、摘要、描述、
+        `REQ-12` 等短编号，并使用绑定项目、查询文本和类型过滤的不可篡改游标稳定分页。
+      operationId: searchProjectEntities
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: q
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - in: query
+          name: types
+          description: 逗号分隔的实体类型；省略时搜索全部支持类型。
+          schema:
+            type: string
+            maxLength: 200
+            example: requirement,task,issue
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50, default: 12 }
+        - in: query
+          name: cursor
+          schema: { type: string, minLength: 1, maxLength: 1024 }
+      responses:
+        '200':
+          description: 按相关性稳定排序的项目内搜索结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
   /graph/requirements/{requirementId}:
     get:
       tags: [Graph]
@@ -2349,6 +2724,67 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+
+  /projects/{projectId}/document-edit-sessions:
+    get:
+      tags: [Realtime, Projects]
+      summary: 获取项目当前文档编辑软锁全量快照
+      operationId: getProjectDocumentEditSessions
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: 所有未过期编辑会话；同一文档可包含多个编辑者
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentEditorsSnapshotResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /projects/{projectId}/document-edit-sessions/{editorSessionId}:
+    put:
+      tags: [Realtime, Projects]
+      summary: 获取或续期文档编辑软锁
+      description: >-
+        首次 PUT 创建 editorSessionId，后续相同三元身份和目标的 PUT 作为 heartbeat。
+        TTL 固定为 90 秒；软锁仅提示协作，不排斥同一文档的其他编辑者。
+      operationId: putDocumentEditSession
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/EditorSessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PutDocumentEditSessionRequest'
+      responses:
+        '200':
+          description: 编辑会话已获取或续期，同时返回项目全量快照
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PutDocumentEditSessionResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [Realtime, Projects]
+      summary: 释放当前身份的文档编辑软锁
+      description: 重复释放已不存在或已过期的 editorSessionId 仍返回 204。
+      operationId: deleteDocumentEditSession
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/EditorSessionId'
+      responses:
+        '204': { description: 编辑会话已释放或原本不存在 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /canvas:
     get:
@@ -2537,14 +2973,17 @@ paths:
       tags: [Events]
       summary: 换取一次性 SSE 订阅 token（浏览器端 EventSource 无法携带 Authorization 头）
       operationId: createEventStreamToken
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
               type: object
+              required: [projectId]
               properties:
-                projectId: { type: string }
+                projectId: { type: string, format: uuid }
                 topics:
                   type: array
                   items: { type: string }
@@ -2561,19 +3000,1342 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
+  /livez:
+    get:
+      tags: [Health]
+      summary: 进程存活探针
+      operationId: getLiveness
+      security: []
+      responses:
+        '200':
+          description: 进程可响应
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /readyz:
+    get:
+      tags: [Health]
+      summary: 数据库就绪探针
+      operationId: getReadiness
+      security: []
+      responses:
+        '200':
+          description: 服务及数据库已就绪
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+        '503':
+          description: 数据库不可用或检查超时
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+
+  /health:
+    get:
+      tags: [Health]
+      summary: 兼容性就绪探针
+      operationId: getHealth
+      security: []
+      responses:
+        '200':
+          description: 服务及数据库已就绪
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+        '503':
+          description: 数据库不可用或检查超时
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+
+  /sessions:
+    post:
+      tags: [Sessions]
+      summary: 使用人类账户 API Key 创建浏览器会话
+      operationId: createSession
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSessionRequest'
+      responses:
+        '201':
+          description: 会话已创建；会设置 macs_session 与 macs_csrf Cookie
+          headers:
+            Set-Cookie:
+              description: HttpOnly 会话 Cookie 与可读 CSRF Cookie
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /sessions/current:
+    delete:
+      tags: [Sessions]
+      summary: 撤销当前浏览器会话
+      operationId: deleteCurrentSession
+      security:
+        - sessionCookie: []
+          csrfToken: []
+      responses:
+        '200':
+          description: 会话已撤销并清除 Cookie
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent-identities:
+    post:
+      tags: [AgentIdentities]
+      summary: 创建可信 Agent Identity
+      operationId: createAgentIdentity
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAgentIdentityRequest'
+      responses:
+        '201':
+          description: Agent Identity 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentIdentityResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [AgentIdentities]
+      summary: 列出当前账户的 Agent Identity
+      operationId: listAgentIdentities
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Agent Identity 列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentIdentityListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /agent-identities/{agentId}/api-keys:
+    post:
+      tags: [AgentIdentities, ApiKeys]
+      summary: 为指定 Agent Identity 签发绑定的 API Key
+      operationId: createAgentApiKey
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateApiKeyRequest'
+      responses:
+        '201':
+          description: Agent API Key 已创建，rawKey 仅首次返回
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateApiKeyResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /projects/{projectId}/audit-logs:
+    get:
+      tags: [Audit]
+      summary: 查询项目不可变审计日志
+      operationId: listProjectAuditLogs
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - in: query
+          name: action
+          schema: { type: string }
+        - in: query
+          name: success
+          schema: { type: boolean }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 审计日志列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditLogListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /projects/{projectId}/agent-roles:
+    post:
+      tags: [AgentIdentities, Projects]
+      summary: 为项目成员所属 Agent 分配项目角色
+      operationId: assignProjectAgentRole
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssignProjectAgentRoleRequest'
+      responses:
+        '201':
+          description: 项目 Agent 角色已分配
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectAgentRoleResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [AgentIdentities, Projects]
+      summary: 列出项目 Agent 角色
+      operationId: listProjectAgentRoles
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: 项目 Agent 角色列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectAgentRoleListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /projects/{projectId}/stats:
+    get:
+      tags: [Projects]
+      summary: 获取项目驾驶舱统计和待处理事项
+      operationId: getProjectStats
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: 项目统计
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectStatsResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /projects/{projectId}/settings:
+    get:
+      tags: [ProjectSettings]
+      summary: 获取项目治理设置和工作提示词
+      operationId: getProjectSettings
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: 项目设置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectSettingsResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [ProjectSettings]
+      summary: 更新项目治理设置和工作提示词
+      operationId: updateProjectSettings
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProjectSettingsRequest'
+      responses:
+        '200':
+          description: 项目设置已更新
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectSettingsResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /projects/{projectId}/ci-config:
+    post:
+      tags: [CI, ProjectSettings]
+      summary: 更新项目 CI 与机器验收门配置
+      operationId: updateProjectCiConfig
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProjectCiConfigRequest'
+      responses:
+        '200':
+          description: CI 配置已更新
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectCiConfigResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /projects/{projectId}/trusted-runners:
+    post:
+      tags: [Runners, Projects, ApiKeys]
+      summary: 注册可信 Runner、Ed25519 签名 Key，并签发最小权限 Runner API Key
+      description: |
+        仅项目 owner 的 Human Account Principal 可调用。签发的 API Key 固定仅包含
+        runner_job:claim、runner_job:heartbeat、runner_job:complete。明文 rawKey 在首次响应以及
+        10 分钟内使用相同 Idempotency-Key 的同请求重放时可恢复；之后重放返回 null。同项目
+        active Runner 归一化名称重复或 Ed25519 公钥重复时稳定返回结构化 409，不泄漏数据库约束。
+      operationId: registerTrustedRunner
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterTrustedRunnerRequest'
+      responses:
+        '201':
+          description: Runner、签名 Key 和最小权限 API Key 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisterTrustedRunnerResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: Trusted Runner 名称、公钥或其他注册唯一性冲突
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrustedRunnerRegistrationConflictErrorResponse'
+    get:
+      tags: [Runners, Projects]
+      summary: 列出项目可信 Runner
+      description: 仅项目 owner 的 Human Account Principal 可调用。
+      operationId: listTrustedRunners
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Runner 列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrustedRunnerListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /trusted-runners/{runnerId}:
+    delete:
+      tags: [Runners]
+      summary: 撤销可信 Runner
+      description: |
+        仅所属项目 owner 可调用。服务端同时撤销 Runner Signing Keys、Runner API Keys，
+        并取消该 Runner 当前持有的 Job。
+      operationId: revokeTrustedRunner
+      parameters:
+        - $ref: '#/components/parameters/RunnerId'
+      responses:
+        '200':
+          description: Runner 已撤销
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokeTrustedRunnerResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /runner-attestations/{attestationId}/revoke-trust:
+    post:
+      tags: [Runners]
+      summary: 追加撤销 Runner Attestation 的门控信任
+      description: |
+        仅所属项目 owner 的 Human Account Principal 可调用。撤销事实只追加、不可更新或删除；
+        原始签名 Attestation 继续保留用于审计，但不再满足 CI 或机器验收 Gate。
+      operationId: revokeRunnerAttestationTrust
+      parameters:
+        - $ref: '#/components/parameters/RunnerAttestationId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevokeRunnerAttestationTrustRequest'
+      responses:
+        '201':
+          description: 信任撤销事实已追加
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokeRunnerAttestationTrustResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /runner-jobs/claim:
+    post:
+      tags: [Runners]
+      summary: 原子领取下一个 Runner Job
+      description: |
+        只接受绑定 active Trusted Runner 的专用 API Key。服务端按 Runner 所属项目和 capabilities
+        使用 SKIP LOCKED 原子领取，返回一次性 nonce；没有可领取 Job 时返回 204。
+      operationId: claimRunnerJob
+      security:
+        - runnerBearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimRunnerJobRequest'
+      responses:
+        '200':
+          description: Job 已领取
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunnerJobClaimResponse'
+        '204':
+          description: 当前没有符合 Runner capability 的可领取 Job
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /runner-jobs/{jobId}/heartbeat:
+    post:
+      tags: [Runners]
+      summary: 续期 Runner Job 租约
+      description: 只允许该 Job 当前 Runner 租约持有者调用；已过期租约返回 RUNNER_LEASE_EXPIRED。
+      operationId: heartbeatRunnerJob
+      security:
+        - runnerBearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RunnerJobId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HeartbeatRunnerJobRequest'
+      responses:
+        '200':
+          description: 租约已续期
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunnerJobResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /runner-jobs/{jobId}/environment-credentials:
+    get:
+      tags: [Runners, TestData]
+      summary: 一次性领取 Acceptance Job 绑定环境的受限凭证
+      description: |
+        只允许该 Job 当前 Runner 租约持有者调用。X-Runner-Job-Nonce 必须匹配当前 claim，
+        环境必须仍健康、未过期、代次和快照均与 Job 一致。每个 claimAttempt 只下发一次，
+        响应带 Cache-Control: no-store；完成 Acceptance Job 时服务端强制检查本轮领取事实。
+      operationId: getRunnerJobEnvironmentCredentials
+      security:
+        - runnerBearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RunnerJobId'
+        - $ref: '#/components/parameters/RunnerJobNonce'
+      responses:
+        '200':
+          description: 当前 Runner Job 租约的一次性环境凭证
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunnerJobEnvironmentCredentialsResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /runner-jobs/{jobId}/complete:
+    post:
+      tags: [Runners]
+      summary: 提交并验签 Runner Job Attestation
+      description: |
+        Runner 对 canonical JSON payload 做 Ed25519 签名。服务端校验 jobId、单次 nonce、specDigest、
+        verified commit、environment generation、results 与 artifact hashes；passed/failed 只由
+        exitCode 和 checks 推导。成功后原子写 RunnerAttestation，并投影可信 CiRun 或 TestRun。
+      operationId: completeRunnerJob
+      security:
+        - runnerBearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RunnerJobId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteRunnerJobRequest'
+      responses:
+        '201':
+          description: Attestation 已验签并完成可信投影
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompleteRunnerJobResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /ci/pending:
+    get:
+      tags: [CI]
+      summary: 获取等待 CI Runner 验证的 ChangeSet
+      operationId: listPendingCiRuns
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: CI 待处理队列
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PendingCiListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /acceptance/pending:
+    get:
+      tags: [CI, Tests]
+      summary: 获取等待可信 Runner 执行的机器验收用例
+      operationId: listPendingAcceptanceRuns
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 机器验收待处理队列
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PendingAcceptanceListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /changesets/{changesetId}/ci-runs:
+    post:
+      tags: [CI]
+      summary: 拒绝旧版客户端直接回报 CI 结果
+      description: |
+        此兼容路由固定返回 403。CI 结果只能通过 Trusted Runner 领取 Runner Job，
+        再向 /runner-jobs/{jobId}/complete 提交 Ed25519 Attestation，由服务端投影 CiRun。
+      deprecated: true
+      operationId: createCiRun
+      parameters:
+        - in: path
+          name: changesetId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /projects/{projectId}/webhooks:
+    post:
+      tags: [Webhooks, Events]
+      summary: 创建项目 Webhook 订阅
+      operationId: createProjectWebhook
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWebhookRequest'
+      responses:
+        '201':
+          description: Webhook 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Webhooks, Events]
+      summary: 列出项目 Webhook 订阅
+      operationId: listProjectWebhooks
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: Webhook 列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookListResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /webhooks/{webhookId}:
+    delete:
+      tags: [Webhooks, Events]
+      summary: 禁用 Webhook 订阅
+      operationId: deleteWebhook
+      parameters:
+        - in: path
+          name: webhookId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Webhook 已禁用
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /events/stream:
+    get:
+      tags: [Events]
+      summary: 订阅严格绑定单项目的 SSE 事件流
+      description: |
+        浏览器优先使用一次性 stream token；Bearer/Cookie 调用必须提供 projectId。
+        Last-Event-ID 或 lastEventId 用于从项目单调 sequence 回放未消费事件。
+        此端点直接返回 text/event-stream，不使用 JSON 响应信封。
+      operationId: streamProjectEvents
+      security:
+        - streamToken: []
+        - bearerAuth: []
+        - sessionCookie: []
+      parameters:
+        - in: query
+          name: token
+          schema: { type: string }
+          description: POST /events/stream-token 签发的单次消费 token
+        - in: query
+          name: projectId
+          schema: { type: string, format: uuid }
+          description: 不使用 stream token 时必填
+        - in: query
+          name: lastEventId
+          schema: { type: string }
+        - in: header
+          name: Last-Event-ID
+          schema: { type: string }
+      responses:
+        '200':
+          description: SSE 事件流
+          headers:
+            X-Accel-Buffering:
+              schema: { type: string, enum: ['no'] }
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                example: "id: 42\nevent: task.updated\ndata: {...}\n\n"
+        '400':
+          description: 查询参数无效
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectErrorResponse' }
+        '401':
+          description: stream token 或主认证无效
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectErrorResponse' }
+        '403':
+          description: 无项目读取权限
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectErrorResponse' }
+
+  /contracts/{contractId}/submit-review:
+    post:
+      tags: [Contracts]
+      summary: 提交契约评审
+      operationId: submitContractReview
+      parameters:
+        - $ref: '#/components/parameters/ContractId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: 契约当前不可变 Revision 已进入 Review Round
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContractReviewSubmissionResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /design-docs/{designDocId}/freeze:
+    post:
+      tags: [Designs]
+      summary: 冻结已批准的设计文档
+      description: 沿用已评审 Revision，不生成新 Revision，也不批准或冻结任何关联 Contract。
+      operationId: freezeDesignDoc
+      parameters:
+        - $ref: '#/components/parameters/DesignDocId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: 设计文档已冻结；沿用已评审 Revision，不生成新 Revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DesignDocResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features/{featureId}/deprecate:
+    post:
+      tags: [Features]
+      summary: 废弃功能点
+      operationId: deprecateFeature
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReasonRequest' }
+      responses:
+        '200':
+          description: 功能点已废弃
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FeatureResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /features/{featureId}/reopen:
+    post:
+      tags: [Features]
+      summary: 重新打开已完成的功能点
+      operationId: reopenFeature
+      parameters:
+        - $ref: '#/components/parameters/FeatureId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReasonRequest' }
+      responses:
+        '200':
+          description: 功能点已重新打开
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FeatureResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /requirements/{requirementId}/archive:
+    post:
+      tags: [Requirements]
+      summary: 归档草稿或已完成需求
+      operationId: archiveRequirement
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReasonRequest' }
+      responses:
+        '200':
+          description: 需求已归档
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RequirementResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /requirements/{requirementId}/reopen:
+    post:
+      tags: [Requirements]
+      summary: 重新打开已完成需求
+      operationId: reopenRequirement
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReasonRequest' }
+      responses:
+        '200':
+          description: 需求已重新打开
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RequirementResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /conflicts/{conflictId}/acknowledge:
+    post:
+      tags: [Graph]
+      summary: 确认冲突并进入协调中
+      operationId: acknowledgeConflict
+      parameters:
+        - $ref: '#/components/parameters/ConflictId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NoteRequest' }
+      responses:
+        '200':
+          description: 冲突已确认
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConflictResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /conflicts/{conflictId}/resolve:
+    post:
+      tags: [Graph]
+      summary: 标记冲突已解决
+      operationId: resolveConflict
+      parameters:
+        - $ref: '#/components/parameters/ConflictId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NoteRequest' }
+      responses:
+        '200':
+          description: 冲突已解决
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConflictResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /decisions:
+    post:
+      tags: [Decisions]
+      summary: 将架构或业务决策记录到项目事实源
+      operationId: createDecision
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateDecisionRequest' }
+      responses:
+        '201':
+          description: 决策已记录
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DecisionResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    get:
+      tags: [Decisions]
+      summary: 列出项目决策记录
+      operationId: listDecisions
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 决策记录列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DecisionListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /issues/{issueId}/assign:
+    post:
+      tags: [Issues]
+      summary: 分诊 Issue 并设置责任人与严重级
+      operationId: assignIssue
+      parameters:
+        - $ref: '#/components/parameters/IssueId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssignIssueRequest' }
+      responses:
+        '200':
+          description: Issue 已分诊
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssueResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/issues:
+    get:
+      tags: [Tasks, Issues]
+      summary: 列出任务关联 Issue
+      operationId: listTaskIssues
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: 任务 Issue 列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssueListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /tasks/{taskId}/block:
+    post:
+      tags: [Tasks]
+      summary: 暂停任务并保存前一状态
+      operationId: blockTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReasonRequest' }
+      responses:
+        '200':
+          description: 任务已暂停
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/unblock:
+    post:
+      tags: [Tasks]
+      summary: 解除任务暂停并恢复前一状态
+      operationId: unblockTask
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NoteRequest' }
+      responses:
+        '200':
+          description: 任务已恢复
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/context/refresh:
+    post:
+      tags: [Tasks, Agent]
+      summary: 确认新上下文并生成新的 Context Snapshot
+      operationId: refreshTaskContext
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NoteRequest' }
+      responses:
+        '200':
+          description: 上下文已刷新，任务恢复前一状态
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskContextRefreshResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent/work-queue:
+    get:
+      tags: [WorkQueue, Agent]
+      summary: 获取 Agent 执行工作队列（与产品功能点分层）
+      description: >-
+        test/acceptance 工种同时包含 Task 级执行和 Feature 级阶段收口；客户端必须读取
+        item.extra.assignmentKind 的精确四值，不能只按 workType 推断动作。
+      operationId: getAgentWorkQueue
+      parameters:
+        - in: query
+          name: projectId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: types
+          schema: { type: string }
+          description: 逗号分隔的 analysis,design,dev,review,test,acceptance,split,triage
+        - in: query
+          name: readiness
+          schema: { type: string }
+          description: 逗号分隔的 ready,blocked,held
+      responses:
+        '200':
+          description: 统一工作队列
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkQueueResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /agent/work-queue/claim-next:
+    post:
+      tags: [WorkQueue, Agent]
+      summary: 原子领取下一项匹配工作
+      description: >-
+        使用 workTypes 和队列项 ref.id 精确领取。assignmentKind 由服务端派生并在响应 item.extra 中返回，
+        不是请求筛选参数；客户端领取后必须核对其精确值。
+      operationId: claimNextWorkItem
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClaimNextWorkRequest' }
+      responses:
+        '200':
+          description: 工作已领取
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkClaimResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent/work-queue/assignments/{assignmentId}/release:
+    post:
+      tags: [WorkQueue, Agent]
+      summary: 释放非开发工种工作占用
+      operationId: releaseWorkAssignment
+      parameters:
+        - in: path
+          name: assignmentId
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: 工作占用已释放
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkAssignmentReleaseResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent/work-queue/assignments/{assignmentId}/heartbeat:
+    post:
+      tags: [WorkQueue, Agent]
+      summary: 非开发工作占用心跳续期
+      description: >-
+        仅领取该 assignment 的精确 Account/API Key/Agent Principal 可以续期，且调用者仍须具备对应
+        工种的项目能力。只允许延长 status=active 且尚未过期的占用；过期占用返回
+        WORK_ASSIGNMENT_LEASE_EXPIRED，必须重新领取，不能复活原 assignment。
+      operationId: heartbeatWorkAssignment
+      parameters:
+        - in: path
+          name: assignmentId
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WorkAssignmentHeartbeatRequest' }
+      responses:
+        '200':
+          description: 工作占用已续期，并写入 work.heartbeat Timeline/Audit
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkAssignmentHeartbeatResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /agent/work-queue/assignments/{assignmentId}/complete:
+    post:
+      tags: [WorkQueue, Agent]
+      summary: 确认非开发工作已由对应领域命令完成
+      description: >
+        该接口只把 Work Assignment 标记为 completed；它会验证目标领域对象已经完成预期动作，
+        但绝不修改 Requirement、DesignDoc、Task、Review 或 Issue 的业务状态。task_test 要求当前
+        ChangeSet 的 required 用例全绿且持有人有真实贡献；两个 stage_close 只要求同一持有人已提交
+        对应阶段 Review Round；task_complete 要求 Task 已通过 complete_task 进入 done。
+      operationId: completeWorkAssignment
+      parameters:
+        - in: path
+          name: assignmentId
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: 工作完成事实已确认
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkAssignmentCompletionResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
-      description: API Key 仅通过 Authorization Bearer 头传递；SSE 浏览器端使用 POST /events/stream-token 换取的一次性 token。
+      description: Agent/SDK API Key，仅通过 Authorization Bearer 头传递。
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: macs_session
+      description: 浏览器 HttpOnly 会话 Cookie；非安全方法还必须携带 X-CSRF-Token。
+    csrfToken:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: 浏览器会话写请求的双提交 CSRF token。
+    streamToken:
+      type: apiKey
+      in: query
+      name: token
+      description: POST /events/stream-token 签发的单项目、短时、单次消费 token。
+    runnerBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Runner API Key
+      description: |
+        绑定 active Trusted Runner 的最小权限 API Key。鉴权层只允许其调用
+        POST /runner-jobs/claim、heartbeat、complete 和
+        GET /runner-jobs/{jobId}/environment-credentials，不能访问普通业务 API。
   parameters:
     IdempotencyKey:
       in: header
       name: Idempotency-Key
-      required: false
+      required: true
+      description: 生产环境所有 POST 请求必填；同一主体、作用域和请求体可安全重放。
       schema:
         type: string
+        maxLength: 200
+    BootstrapToken:
+      in: header
+      name: X-Bootstrap-Token
+      required: false
+      description: 空库创建首个账户时必填；公开注册显式开启时可省略。
+      schema:
+        type: string
+    AgentId:
+      in: path
+      name: agentId
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RunnerId:
+      in: path
+      name: runnerId
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RunnerJobId:
+      in: path
+      name: jobId
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RunnerAttestationId:
+      in: path
+      name: attestationId
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RunnerJobNonce:
+      in: header
+      name: X-Runner-Job-Nonce
+      required: true
+      description: 当前 Runner Job claim 返回的一次性 nonce；只通过请求头传递。
+      schema:
+        type: string
+        minLength: 32
+        maxLength: 256
+    ConflictId:
+      in: path
+      name: conflictId
+      required: true
+      schema:
+        type: string
+        format: uuid
     Page:
       in: query
       name: page
@@ -2606,6 +4368,15 @@ components:
       required: true
       schema:
         type: string
+        format: uuid
+    EditorSessionId:
+      in: path
+      name: editorSessionId
+      required: true
+      description: 客户端为一个编辑标签页生成并在 heartbeat/release 中复用的 UUID。
+      schema:
+        type: string
+        format: uuid
     AccountId:
       in: path
       name: accountId
@@ -2642,6 +4413,13 @@ components:
       required: true
       schema:
         type: string
+    ContractBaselineId:
+      in: path
+      name: baselineId
+      required: true
+      schema:
+        type: string
+        format: uuid
     TaskId:
       in: path
       name: taskId
@@ -2721,25 +4499,56 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    NotImplemented:
+      description: 运行能力未配置或尚未实现（CAPABILITY_NOT_CONFIGURED）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    RateLimited:
+      description: 分布式固定窗口配额已用尽（RATE_LIMITED）
+      headers:
+        Retry-After:
+          description: 客户端至少等待的秒数
+          schema: { type: integer, minimum: 1 }
+        RateLimit-Limit:
+          description: 当前策略窗口内的请求上限
+          schema: { type: integer, minimum: 1 }
+        RateLimit-Remaining:
+          description: 当前窗口剩余配额
+          schema: { type: integer, minimum: 0 }
+        RateLimit-Reset:
+          description: 距离当前固定窗口重置的秒数
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
   schemas:
     ApiResponse:
       type: object
+      description: 除健康探针和 SSE 外的统一成功 JSON 信封。
+      required: [success, data, error, requestId]
       properties:
         success:
           type: boolean
+          enum: [true]
         data:
           nullable: true
         error:
+          type: object
           nullable: true
         requestId:
           type: string
+          minLength: 8
     ErrorResponse:
       type: object
-      required: [success, error]
+      description: 除 SSE 外的统一失败 JSON 信封。
+      required: [success, data, error, requestId]
       properties:
         success:
           type: boolean
-          example: false
+          enum: [false]
         data:
           nullable: true
         error:
@@ -2753,8 +4562,287 @@ components:
               type: string
             details:
               type: object
+              additionalProperties: true
         requestId:
           type: string
+          minLength: 8
+    TrustedRunnerRegistrationConflictDetails:
+      type: object
+      required: [projectId, conflictField, nextAction]
+      additionalProperties: false
+      properties:
+        projectId: { type: string, format: uuid }
+        conflictField:
+          type: string
+          enum: [name, signingKey.publicKeyPem, unknown]
+        requestedName:
+          type: string
+          description: 仅名称冲突时返回；已按服务端 trim 规则规范化输入。
+        nextAction:
+          type: string
+          enum:
+            [choose_unique_runner_name_or_revoke_existing_runner, generate_new_ed25519_key_pair,
+             refresh_trusted_runner_list_and_retry_with_unique_identity]
+    TrustedRunnerRegistrationConflictErrorResponse:
+      allOf:
+        - $ref: '#/components/schemas/ErrorResponse'
+        - type: object
+          properties:
+            error:
+              type: object
+              required: [code, message, details]
+              properties:
+                code:
+                  type: string
+                  enum:
+                    [TRUSTED_RUNNER_NAME_CONFLICT, RUNNER_SIGNING_KEY_CONFLICT,
+                     TRUSTED_RUNNER_REGISTRATION_CONFLICT]
+                message: { type: string }
+                details:
+                  $ref: '#/components/schemas/TrustedRunnerRegistrationConflictDetails'
+    TrustedExecutionEvidenceRequiredDetails:
+      type: object
+      required:
+        [issueId, resolutionId, effectiveSeverity, requestedVerdict, providedEvidenceRefs,
+         requiredEvidence, nextActions]
+      additionalProperties: false
+      properties:
+        issueId: { type: string, format: uuid }
+        resolutionId: { type: string, format: uuid }
+        effectiveSeverity:
+          type: string
+          enum: [high, critical]
+        requestedVerdict:
+          type: string
+          enum: [passed, failed]
+        providedEvidenceRefs:
+          type: array
+          items: { $ref: '#/components/schemas/IssueEvidenceRef' }
+        requiredEvidence:
+          type: object
+          required:
+            [acceptedRefTypes, trustStatus, attestationStatus, trustRevoked, resultStatus,
+             completedAfter, changesetId]
+          additionalProperties: false
+          properties:
+            acceptedRefTypes:
+              type: array
+              uniqueItems: true
+              items:
+                type: string
+                enum: [runner_attestation, ci_run, test_run]
+            trustStatus: { type: string, enum: [verified] }
+            attestationStatus: { type: string, enum: [verified] }
+            trustRevoked: { type: boolean, enum: [false] }
+            resultStatus: { type: string, enum: [passed, failed] }
+            completedAfter: { type: string, format: date-time }
+            changesetId: { type: string, format: uuid, nullable: true }
+        nextActions:
+          type: array
+          minItems: 3
+          items:
+            type: object
+            required: [action]
+            additionalProperties: true
+            properties:
+              action:
+                type: string
+                enum: [ensure_ci_job, claim_and_complete_runner_job, retry_issue_verification]
+    TrustedExecutionEvidenceRequiredErrorResponse:
+      allOf:
+        - $ref: '#/components/schemas/ErrorResponse'
+        - type: object
+          properties:
+            error:
+              type: object
+              required: [code, message, details]
+              properties:
+                code:
+                  type: string
+                  enum: [TRUSTED_EXECUTION_EVIDENCE_REQUIRED]
+                message: { type: string }
+                details:
+                  $ref: '#/components/schemas/TrustedExecutionEvidenceRequiredDetails'
+    DirectErrorResponse:
+      type: object
+      description: 不经过 JSON 信封的流式端点错误。
+      required: [code, message, details]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        details:
+          type: object
+          additionalProperties: true
+    HealthResponse:
+      type: object
+      description: 健康探针直出响应，不使用 API 信封。
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok] }
+    ReadinessResponse:
+      type: object
+      description: 就绪探针直出响应，不使用 API 信封。
+      required: [status, checks]
+      properties:
+        status: { type: string, enum: [ok, unavailable] }
+        checks:
+          type: object
+          required: [database]
+          properties:
+            database: { type: string, enum: [ok, unavailable] }
+    StatusResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              additionalProperties: true
+              description: 命令结果，至少包含资源 id、status 或动作确认字段之一。
+    NoteRequest:
+      type: object
+      properties:
+        note: { type: string, maxLength: 2000 }
+    ReasonRequest:
+      type: object
+      properties:
+        reason: { type: string }
+    CreateSessionRequest:
+      type: object
+      required: [apiKey]
+      properties:
+        apiKey:
+          type: string
+          minLength: 1
+          maxLength: 512
+          writeOnly: true
+    Session:
+      type: object
+      required: [account, csrfToken, expiresAt]
+      properties:
+        account: { $ref: '#/components/schemas/Account' }
+        csrfToken:
+          type: string
+          description: 同时写入 macs_csrf Cookie；后续会话写请求通过 X-CSRF-Token 回传。
+        expiresAt: { type: string, format: date-time }
+    SessionResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/Session' }
+    CreateAgentIdentityRequest:
+      type: object
+      required: [name, role]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        role: { $ref: '#/components/schemas/AgentRole' }
+    AgentRole:
+      type: string
+      enum: [analyst, developer, reviewer, tester, acceptor, architect, coordinator]
+    AgentIdentity:
+      type: object
+      required: [id, accountId, name, role, status, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        accountId: { type: string, format: uuid }
+        name: { type: string }
+        role: { $ref: '#/components/schemas/AgentRole' }
+        status: { type: string, enum: [active, disabled] }
+        createdAt: { type: string, format: date-time }
+    AgentIdentityResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/AgentIdentity' }
+    AgentIdentityListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [items, page, pageSize, total]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/AgentIdentity' }
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
+    AssignProjectAgentRoleRequest:
+      type: object
+      required: [agentId, role]
+      properties:
+        agentId: { type: string, format: uuid }
+        role: { $ref: '#/components/schemas/AgentRole' }
+    ProjectAgentRole:
+      type: object
+      required: [projectId, agentId, agentName, role, status]
+      properties:
+        projectId: { type: string, format: uuid }
+        agentId: { type: string, format: uuid }
+        agentName: { type: string }
+        role: { $ref: '#/components/schemas/AgentRole' }
+        status: { type: string, enum: [active, disabled] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    ProjectAgentRoleResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/ProjectAgentRole' }
+    ProjectAgentRoleListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [items, total]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/ProjectAgentRole' }
+                total: { type: integer }
+    AuditLog:
+      type: object
+      required: [id, projectId, action, success, metadata, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        accountId: { type: string, format: uuid, nullable: true }
+        apiKeyId: { type: string, format: uuid, nullable: true }
+        agentId: { type: string, format: uuid, nullable: true }
+        action: { type: string }
+        targetType: { type: string, nullable: true }
+        targetId: { type: string, format: uuid, nullable: true }
+        requestId: { type: string, nullable: true }
+        idempotencyKey: { type: string, nullable: true }
+        requestMethod: { type: string, nullable: true }
+        requestPath: { type: string, nullable: true }
+        success: { type: boolean }
+        errorCode: { type: string, nullable: true }
+        timelineEventId: { type: string, format: uuid, nullable: true }
+        metadata: { type: object, additionalProperties: true }
+        createdAt: { type: string, format: date-time }
+    AuditLogListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [items, page, pageSize, total]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/AuditLog' }
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
     RequirementStatus:
       type: string
       description: 需求状态（canonical 枚举）
@@ -2832,12 +4920,20 @@ components:
               $ref: '#/components/schemas/Account'
     CreateApiKeyRequest:
       type: object
-      required: [name]
+      required: [name, scopes, projectIds, expiresAt]
       properties:
         name: { type: string }
         scopes:
           type: array
+          minItems: 1
           items: { type: string }
+        projectIds:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          description: 该凭证可访问的项目白名单；仍需同时通过 ProjectMember 与 AgentRole 校验。
+          items: { type: string, format: uuid }
         expiresAt:
           type: string
           format: date-time
@@ -2850,6 +4946,9 @@ components:
         scopes:
           type: array
           items: { type: string }
+        projectIds:
+          type: array
+          items: { type: string, format: uuid }
         status: { type: string }
         expiresAt: { type: string, format: date-time }
         lastUsedAt: { type: string, format: date-time }
@@ -3046,6 +5145,19 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/Requirement'
+    RequirementReviewSubmissionResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              allOf:
+                - $ref: '#/components/schemas/Requirement'
+                - type: object
+                  required: [reviewRound]
+                  properties:
+                    reviewRound:
+                      $ref: '#/components/schemas/ReviewRound'
     RequirementListResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -3162,6 +5274,19 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/DesignDoc'
+    DesignDocReviewSubmissionResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              allOf:
+                - $ref: '#/components/schemas/DesignDoc'
+                - type: object
+                  required: [reviewRound]
+                  properties:
+                    reviewRound:
+                      $ref: '#/components/schemas/ReviewRound'
     DesignDocListResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -3202,7 +5327,44 @@ components:
         status:
           $ref: '#/components/schemas/ContractStatus'
         version: { type: integer }
+        markdown: { type: string }
         schemaJson: { type: object }
+        activeBaselineId: { type: string, format: uuid, nullable: true }
+        baseline:
+          allOf:
+            - $ref: '#/components/schemas/ContractBaseline'
+          description: 仅任务显式绑定 Contract 时在 Context Package 中返回
+    ContractBaseline:
+      type: object
+      required: [id, contentHash, status]
+      properties:
+        id: { type: string, format: uuid }
+        contractId: { type: string, format: uuid }
+        contractVersionId:
+          type: string
+          format: uuid
+          description: freeze 响应中的不可变 Contract Revision id
+        revisionId:
+          type: string
+          format: uuid
+          description: Context Package 中的不可变 Contract Revision id
+        revisionNumber: { type: integer }
+        baselineNumber: { type: integer }
+        contentHash:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        status:
+          type: string
+          enum: [active, superseded]
+        frozenAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+    ContractBaselineResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/ContractBaseline'
     ContractResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -3210,6 +5372,32 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/Contract'
+    ContractReviewSubmissionResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              allOf:
+                - $ref: '#/components/schemas/Contract'
+                - type: object
+                  required: [reviewRound]
+                  properties:
+                    reviewRound:
+                      $ref: '#/components/schemas/ReviewRound'
+    ContractFreezeResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              allOf:
+                - $ref: '#/components/schemas/Contract'
+                - type: object
+                  required: [baseline]
+                  properties:
+                    baseline:
+                      $ref: '#/components/schemas/ContractBaseline'
     ContractListResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -3245,16 +5433,19 @@ components:
           items: { type: string }
         contractLinks:
           type: array
+          description: 只能绑定同项目 Contract 当前 active Baseline；不接受裸 contract id/version。
           items:
             type: object
+            required: [contractBaselineId]
             properties:
-              contractId: { type: string }
-              contractVersion: { type: integer }
+              contractBaselineId: { type: string, format: uuid }
               relationType: { type: string }
         goal: { type: string }
         boundary: { type: object }
         impactAreas:
           type: array
+          minItems: 1
+          description: 创建时可只声明语义范围；进入评审前必须至少包含一个非 read 的有效 path 范围。
           items:
             $ref: '#/components/schemas/ImpactAreaInput'
         completionCriteria:
@@ -3295,6 +5486,12 @@ components:
         completionCriteria:
           type: array
           items: { type: string }
+        impactAreas:
+          type: array
+          minItems: 1
+          description: 在 draft/changes_requested 状态整体替换影响范围，用于在评审前补充可写 path 范围。
+          items:
+            $ref: '#/components/schemas/ImpactAreaInput'
     Task:
       type: object
       properties:
@@ -3328,7 +5525,98 @@ components:
         assigneeAccountId: { type: string, nullable: true }
         assigneeApiKeyId: { type: string, nullable: true }
         assigneeAgentId: { type: string, nullable: true }
+        featureIds:
+          type: array
+          description: 详情响应中与任务直接关联的功能点 id，按 id 稳定排序。
+          items: { type: string, format: uuid }
+        requirementIds:
+          type: array
+          description: 详情响应中与任务直接关联的需求 id，按 id 稳定排序。
+          items: { type: string, format: uuid }
+        designDocIds:
+          type: array
+          description: 详情响应中与任务直接关联的设计文档 id，按 id 稳定排序。
+          items: { type: string, format: uuid }
+        contractLinks:
+          type: array
+          description: 详情响应中的不可变 Contract Baseline 绑定；name/contractType 来自冻结 revision 快照。
+          items:
+            $ref: '#/components/schemas/TaskContractLink'
+        impactAreas:
+          type: array
+          description: 详情响应中的任务影响范围。
+          items:
+            $ref: '#/components/schemas/TaskImpactArea'
+        dependencies:
+          type: array
+          description: 详情响应中的任务依赖。
+          items:
+            $ref: '#/components/schemas/TaskDependency'
         version: { type: integer }
+    TaskContractLink:
+      type: object
+      required:
+        - contractId
+        - contractBaselineId
+        - contractVersionId
+        - revisionNumber
+        - baselineNumber
+        - relationType
+        - name
+        - contractType
+        - contractStatus
+        - contentHash
+        - status
+        - frozenAt
+      properties:
+        contractId: { type: string, format: uuid }
+        contractBaselineId: { type: string, format: uuid }
+        contractVersionId:
+          type: string
+          format: uuid
+          description: Baseline 指向的不可变 Contract revision id。
+        revisionNumber: { type: integer, minimum: 1 }
+        baselineNumber: { type: integer, minimum: 1 }
+        relationType: { type: string }
+        name: { type: string }
+        contractType:
+          type: string
+          enum: [api, data, page, job, integration]
+        contractStatus:
+          $ref: '#/components/schemas/ContractStatus'
+        contentHash:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        status:
+          type: string
+          description: 该任务绑定 Baseline 的当前状态；后续新 Baseline 冻结后可变为 superseded。
+          enum: [active, superseded]
+        frozenAt: { type: string, format: date-time }
+    TaskImpactArea:
+      type: object
+      required: [id, areaType, areaKey, changeType]
+      properties:
+        id: { type: string, format: uuid }
+        areaType:
+          type: string
+          enum: [api, class, table, page, job, config, path]
+        areaKey:
+          type: string
+          description: path 类型必须是安全仓库相对路径；通配符只允许末尾 /*、/** 或兼容形式的末尾 *。
+        changeType:
+          type: string
+          enum: [create, modify, delete, read]
+        description: { type: string, nullable: true }
+    TaskDependency:
+      type: object
+      required: [id, dependsOnTaskId, dependencyType]
+      properties:
+        id: { type: string, format: uuid }
+        dependsOnTaskId: { type: string, format: uuid }
+        dependencyType:
+          type: string
+          enum: [blocks, prefers, shares_resource, data_flow]
+        description: { type: string, nullable: true }
     ImpactAreaInput:
       type: object
       required: [areaType, areaKey, changeType]
@@ -3336,7 +5624,9 @@ components:
         areaType:
           type: string
           enum: [api, class, table, page, job, config, path]
-        areaKey: { type: string }
+        areaKey:
+          type: string
+          description: path 类型必须是安全仓库相对路径；通配符只允许末尾 /*、/** 或兼容形式的末尾 *。
         changeType:
           type: string
           enum: [create, modify, delete, read]
@@ -3348,6 +5638,58 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/Task'
+    TaskReviewSubmissionResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              allOf:
+                - $ref: '#/components/schemas/Task'
+                - type: object
+                  required: [reviewRound]
+                  properties:
+                    reviewRound:
+                      $ref: '#/components/schemas/ReviewRound'
+    GateCheck:
+      type: object
+      required: [code, passed]
+      properties:
+        code: { type: string }
+        passed: { type: boolean }
+        details:
+          type: object
+          additionalProperties: true
+    GateResult:
+      type: object
+      required: [passed, checks, missingConditions]
+      properties:
+        passed: { type: boolean }
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/GateCheck'
+        missingConditions:
+          type: array
+          items: { type: string }
+    TaskGatesResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [taskId, taskStatus, review, claim, completion]
+              properties:
+                taskId: { type: string, format: uuid }
+                taskStatus:
+                  $ref: '#/components/schemas/TaskStatus'
+                review:
+                  $ref: '#/components/schemas/GateResult'
+                claim:
+                  $ref: '#/components/schemas/GateResult'
+                completion:
+                  $ref: '#/components/schemas/GateResult'
     TaskListResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -3419,37 +5761,48 @@ components:
                   type: string
     CreateChangeSetRequest:
       type: object
-      required: [contextSnapshotId, repositoryId, branch, commits, diffSummary]
+      additionalProperties: false
+      required: [contextSnapshotId, repositoryId, branch, headCommitSha, diffSummary, changedAreas]
       properties:
-        contextSnapshotId: { type: string }
-        repositoryId: { type: string }
-        branch: { type: string }
-        commits:
-          type: array
-          items:
-            type: object
-            required: [sha]
-            properties:
-              sha: { type: string }
-              message: { type: string }
-              authorName: { type: string }
-              committedAt: { type: string, format: date-time }
-        pullRequest:
-          type: object
-          properties:
-            provider: { type: string }
-            url: { type: string }
-            title: { type: string }
-        diffSummary: { type: string }
-        changedFiles:
-          type: array
-          description: 本次变更涉及的文件路径列表，用于超范围检查
-          items: { type: string }
+        contextSnapshotId: { type: string, format: uuid }
+        repositoryId: { type: string, format: uuid }
+        branch: { type: string, minLength: 1, maxLength: 240 }
+        headCommitSha:
+          type: string
+          pattern: '^[0-9a-fA-F]{40,64}$'
+          description: 待验证分支的目标 HEAD；服务端必须验证 ref 实际指向该 commit。
+        diffSummary: { type: string, minLength: 1 }
         changedAreas:
           type: array
-          description: 本次变更涉及的影响范围（格式 {areaType}:{areaKey}），用于超范围检查
+          minItems: 1
+          description: 提交者声明的语义影响范围（格式 {areaType}:{areaKey}）；不是 Git 文件事实。
           items: { type: string }
-        ciStatus: { type: string }
+        overrideOutOfScope:
+          type: boolean
+          default: false
+          description: 显式接受超出 TaskContract ImpactArea 的变更；服务端仍生成冲突、Issue 与审计事件。
+    GitVerification:
+      type: object
+      required: [id, status, refName, baseCommitSha, targetRefName, targetRefCommitSha, baselinePolicy, headCommitSha, treeSha, diffHash, verifierVersion]
+      properties:
+        id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [pending, verified, failed, legacy_untrusted]
+        refName: { type: string }
+        baseCommitSha: { type: string, nullable: true }
+        targetRefName: { type: string }
+        targetRefCommitSha: { type: string, nullable: true }
+        baselinePolicy:
+          type: string
+          enum: [target_ref_merge_base, legacy_untrusted]
+        headCommitSha: { type: string }
+        treeSha: { type: string }
+        diffHash:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        verifierVersion: { type: string }
+        verifiedAt: { type: string, format: date-time, nullable: true }
     ChangeSet:
       type: object
       properties:
@@ -3457,20 +5810,28 @@ components:
         taskId: { type: string }
         repositoryId: { type: string }
         contextSnapshotId: { type: string }
+        gitVerificationId: { type: string, format: uuid }
         branch: { type: string }
+        gitVerification:
+          $ref: '#/components/schemas/GitVerification'
         commits:
           type: array
+          description: 服务端从已验证 Git 对象派生；不是 CreateChangeSetRequest 输入。
           items: { type: object }
         diffSummary: { type: string }
         changedFiles:
           type: array
+          description: 服务端从已验证 Git diff 派生；不是 CreateChangeSetRequest 输入。
           items: { type: string }
         changedAreas:
           type: array
           items: { type: string }
         status:
           $ref: '#/components/schemas/ChangeSetStatus'
-        ciStatus: { type: string }
+        ciStatus:
+          type: string
+          nullable: true
+          description: 可信 Runner Attestation 投影的 CI 状态；客户端不能在 ChangeSet 请求中自报。
         reviewStatus:
           $ref: '#/components/schemas/ChangeSetReviewStatus'
     ChangeSetResponse:
@@ -3479,7 +5840,19 @@ components:
         - type: object
           properties:
             data:
-              $ref: '#/components/schemas/ChangeSet'
+              allOf:
+                - $ref: '#/components/schemas/ChangeSet'
+                - type: object
+                  required: [reviewRound, taskStatus, warnings]
+                  properties:
+                    reviewRound:
+                      $ref: '#/components/schemas/ReviewRound'
+                    taskStatus:
+                      $ref: '#/components/schemas/TaskStatus'
+                    escalationIssueId: { type: string, format: uuid, nullable: true }
+                    warnings:
+                      type: array
+                      items: { type: object }
     ChangeSetListResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -3606,55 +5979,358 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/TestEvidence'
+    FeatureReviewStage:
+      type: string
+      enum: [feature, design, development, verification, acceptance]
+    FeatureStageGate:
+      type: object
+      required: [featureId, stage, predecessorStage, allowed, approvedReviewRoundId, blockers]
+      properties:
+        featureId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/FeatureReviewStage' }
+        predecessorStage:
+          allOf:
+            - $ref: '#/components/schemas/FeatureReviewStage'
+          nullable: true
+        allowed: { type: boolean }
+        approvedReviewRoundId: { type: string, format: uuid, nullable: true }
+        blockers:
+          type: array
+          items:
+            type: object
+            required: [code, message]
+            properties:
+              code: { type: string }
+              message: { type: string }
+              details: { type: object, additionalProperties: true }
+    FeatureStageReviewSummary:
+      type: object
+      required:
+        [rounds, latestReviewRoundId, latestRound, latestStatus, revisionId, revisionNumber, evidenceHash, contentHash, basisReviewRoundId, submittedAt, closedAt, isCurrent, effectiveStatus, invalidReason]
+      properties:
+        rounds: { type: integer, minimum: 0 }
+        latestReviewRoundId: { type: string, format: uuid, nullable: true }
+        latestRound: { type: integer, minimum: 1, nullable: true }
+        latestStatus:
+          type: string
+          enum: [open, approved, changes_requested, rejected, superseded]
+          nullable: true
+        revisionId: { type: string, format: uuid, nullable: true }
+        revisionNumber: { type: integer, minimum: 1, nullable: true }
+        evidenceHash: { type: string, nullable: true, pattern: '^sha256:[0-9a-f]{64}$' }
+        contentHash: { type: string, nullable: true, pattern: '^sha256:[0-9a-f]{64}$' }
+        basisReviewRoundId: { type: string, format: uuid, nullable: true }
+        submittedAt: { type: string, format: date-time, nullable: true }
+        closedAt: { type: string, format: date-time, nullable: true }
+        isCurrent:
+          type: boolean
+          description: 最新轮次存在，且其 approved 结论的事实 hash 与完整前序批准链仍有效。
+        effectiveStatus:
+          type: string
+          enum: [open, approved, changes_requested, rejected, superseded, stale]
+          nullable: true
+          description: 流程判断使用的当前有效状态；历史 approved 失效时为 stale。
+        invalidReason:
+          type: object
+          nullable: true
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            details: { type: object, additionalProperties: true }
+          description: effectiveStatus=stale 时给出证据变化或前序批准链失效原因。
+    FeatureStageContributor:
+      type: object
+      required: [accountId, apiKeyId, agentId, sourceType, sourceId]
+      properties:
+        accountId: { type: string, format: uuid, nullable: true }
+        apiKeyId: { type: string, format: uuid, nullable: true }
+        agentId: { type: string, format: uuid, nullable: true }
+        sourceType: { type: string }
+        sourceId: { type: string, format: uuid }
+    FeatureStageReviewRevision:
+      type: object
+      required:
+        [id, revisionNumber, basisReviewRoundId, evidenceHash, contentHash, snapshot, contributors, submittedBy, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        revisionNumber: { type: integer, minimum: 1 }
+        basisReviewRoundId: { type: string, format: uuid, nullable: true }
+        evidenceHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        contentHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        snapshot: { type: object, additionalProperties: true }
+        contributors:
+          type: array
+          items: { $ref: '#/components/schemas/FeatureStageContributor' }
+        submittedBy:
+          type: object
+          required: [accountId, apiKeyId, agentId]
+          properties:
+            accountId: { type: string, format: uuid }
+            apiKeyId: { type: string, format: uuid }
+            agentId: { type: string, format: uuid, nullable: true }
+        createdAt: { type: string, format: date-time }
+    FeatureStageReviewSubmission:
+      type: object
+      required: [featureId, stage, revision, reviewRound]
+      properties:
+        featureId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/FeatureReviewStage' }
+        revision: { $ref: '#/components/schemas/FeatureStageReviewRevision' }
+        reviewRound: { $ref: '#/components/schemas/ReviewRound' }
+    FeatureStageReviewContext:
+      type: object
+      required: [reviewRoundId, projectId, featureId, stage, revision]
+      properties:
+        reviewRoundId: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        featureId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/FeatureReviewStage' }
+        revision:
+          type: object
+          required: [id, revisionNumber, basisReviewRoundId, evidenceHash, contentHash, snapshot, contributors]
+          properties:
+            id: { type: string, format: uuid }
+            revisionNumber: { type: integer, minimum: 1 }
+            basisReviewRoundId: { type: string, format: uuid, nullable: true }
+            evidenceHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+            contentHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+            snapshot: { type: object, additionalProperties: true }
+            contributors:
+              type: array
+              items: { $ref: '#/components/schemas/FeatureStageContributor' }
+    FeatureStageIssueRemediationRequest:
+      type: object
+      required: [note]
+      additionalProperties: false
+      properties:
+        note: { type: string, minLength: 1, maxLength: 10000 }
+    FeatureStageIssueRemediation:
+      type: object
+      required: [id, issueId, featureId, stage, remediationNumber, featureRevisionId, evidenceHash, note, status, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        issueId: { type: string, format: uuid }
+        featureId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/FeatureReviewStage' }
+        remediationNumber: { type: integer, minimum: 1 }
+        featureRevisionId: { type: string, format: uuid }
+        evidenceHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        note: { type: string }
+        status: { type: string, enum: [fixing] }
+        createdAt: { type: string, format: date-time }
+    FeatureStageIssueVerificationRequest:
+      type: object
+      required: [remediationId, passed]
+      additionalProperties: false
+      properties:
+        remediationId: { type: string, format: uuid }
+        passed: { type: boolean }
+        note: { type: string, maxLength: 10000 }
+    FeatureStageIssueVerification:
+      type: object
+      required: [id, issueId, featureId, stage, remediationId, passed, evidenceHash, note, status, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        issueId: { type: string, format: uuid }
+        featureId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/FeatureReviewStage' }
+        remediationId: { type: string, format: uuid }
+        passed: { type: boolean }
+        evidenceHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        note: { type: string, nullable: true }
+        status: { type: string, enum: [verified, open] }
+        createdAt: { type: string, format: date-time }
     CreateReviewRequest:
       type: object
-      required: [targetType, targetId, targetVersion, status]
+      required: [reviewRoundId, status]
       properties:
-        targetType: { type: string }
-        targetId: { type: string }
+        reviewRoundId:
+          type: string
+          format: uuid
+          description: submit-review 或 ChangeSet 提交返回的 open Review Round；它是评审目标的权威来源。
+        targetType:
+          allOf:
+            - $ref: '#/components/schemas/ReviewTargetType'
+          deprecated: true
+          description: 兼容字段；如提供，必须与 reviewRoundId 一致。
+        targetId:
+          type: string
+          format: uuid
+          deprecated: true
+          description: 兼容字段；如提供，必须与 reviewRoundId 一致。
+        targetStage:
+          allOf:
+            - $ref: '#/components/schemas/FeatureReviewStage'
+          deprecated: true
+          description: 兼容字段；如提供，必须与 Feature Review Round 的 targetStage 一致。
         targetVersion:
           type: integer
-          description: 评审必须绑定目标版本
+          deprecated: true
+          description: 兼容字段；如提供，必须与 Review Round 的 revisionNumber 一致。
         status:
           $ref: '#/components/schemas/ReviewStatus'
         comments: { type: string }
         commentsJson: { type: object }
+    ReviewTargetType:
+      type: string
+      enum: [task, changeset, requirement, feature, design_doc, contract]
+    ReviewRound:
+      type: object
+      required:
+        [id, projectId, targetType, targetId, revisionId, revisionNumber, roundNumber, status, submittedAt, remediationIssueIds, remediationIssueCount, pendingRemediationCount]
+      properties:
+        id: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        targetType:
+          $ref: '#/components/schemas/ReviewTargetType'
+        targetId: { type: string, format: uuid }
+        targetStage:
+          allOf:
+            - $ref: '#/components/schemas/FeatureReviewStage'
+          nullable: true
+        revisionId: { type: string, format: uuid }
+        revisionNumber: { type: integer, minimum: 1 }
+        roundNumber: { type: integer, minimum: 1 }
+        status:
+          type: string
+          enum: [open, approved, changes_requested, rejected, superseded]
+        submittedAt: { type: string, format: date-time }
+        closedAt: { type: string, format: date-time, nullable: true }
+        remediationIssueIds:
+          type: array
+          description: 本轮固化并由当前 Revision 整改的旧负面 Review Issue。
+          items: { type: string, format: uuid }
+        remediationIssueCount: { type: integer, minimum: 0 }
+        pendingRemediationCount:
+          type: integer
+          minimum: 0
+          description: 上述 Issue 中当前仍为 open/fixing 的数量。
+    ReviewRoundResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/ReviewRound'
     Review:
       type: object
       properties:
         id: { type: string }
+        projectId: { type: string, format: uuid }
+        reviewRoundId: { type: string, format: uuid }
         targetType: { type: string }
         targetId: { type: string }
+        targetStage:
+          allOf:
+            - $ref: '#/components/schemas/FeatureReviewStage'
+          nullable: true
         targetVersion: { type: integer }
         status:
           $ref: '#/components/schemas/ReviewStatus'
         comments: { type: string }
+        commentsJson: { type: object }
+        createdAt: { type: string, format: date-time }
     ReviewResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
         - type: object
           properties:
             data:
-              $ref: '#/components/schemas/Review'
+              allOf:
+                - $ref: '#/components/schemas/Review'
+                - type: object
+                  required: [reviewRound]
+                  properties:
+                    reviewRound:
+                      $ref: '#/components/schemas/ReviewRound'
+    ReviewListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Review'
+                page: { type: integer }
+                pageSize: { type: integer }
+                total: { type: integer }
     Issue:
       type: object
       properties:
-        id: { type: string }
-        projectId: { type: string }
+        id: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
         title: { type: string }
         description: { type: string }
-        severity: { type: string }
+        severity:
+          type: string
+          enum: [low, medium, high, critical]
+          description: 当前展示严重级
+        maxSeverity:
+          type: string
+          enum: [low, medium, high, critical]
+          description: 历史最高严重级；任务 Gate 与高危可信证据规则使用此值
         status:
           $ref: '#/components/schemas/IssueStatus'
         sourceType: { type: string }
-        sourceId: { type: string }
-        ownerAccountId: { type: string, nullable: true }
-        ownerAgentId: { type: string, nullable: true }
+        sourceId: { type: string, format: uuid, nullable: true }
+        ownerAccountId: { type: string, format: uuid, nullable: true }
+        ownerAgentId: { type: string, format: uuid, nullable: true }
+        links:
+          type: array
+          items: { $ref: '#/components/schemas/IssueLink' }
+        severityHistory:
+          type: array
+          description: 按时间正序返回的 append-only 严重级历史（详情接口）
+          items: { $ref: '#/components/schemas/IssueSeverityHistoryEntry' }
+        currentResolutionId: { type: string, format: uuid, nullable: true }
+        currentResolution:
+          allOf:
+            - $ref: '#/components/schemas/IssueResolution'
+          nullable: true
+        verifications:
+          type: array
+          items:
+            $ref: '#/components/schemas/IssueVerification'
+        riskAcceptances:
+          type: array
+          items:
+            $ref: '#/components/schemas/IssueRiskAcceptance'
+    IssueLink:
+      type: object
+      required: [targetType, targetId]
+      additionalProperties: false
+      properties:
+        targetType:
+          type: string
+          enum: [requirement, feature, design_doc, contract, task, changeset, test_case, test_run, review, conflict, ci_run]
+        targetId: { type: string, format: uuid }
+        relationType: { type: string }
+      description: 目标必须存在且与 Issue 属于同一项目
+    IssueSeverityHistoryEntry:
+      type: object
+      required: [id, toSeverity, createdAt]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        fromSeverity:
+          type: string
+          enum: [low, medium, high, critical]
+          nullable: true
+        toSeverity:
+          type: string
+          enum: [low, medium, high, critical]
+        createdAt: { type: string, format: date-time }
     CreateIssueRequest:
       type: object
       required: [projectId, title, severity]
+      additionalProperties: false
       properties:
-        projectId: { type: string }
+        projectId: { type: string, format: uuid }
         title: { type: string }
         description: { type: string }
         severity:
@@ -3663,30 +6339,128 @@ components:
         sourceType:
           type: string
           enum: [test_run, review, conflict, manual]
-        sourceId: { type: string }
+        sourceId: { type: string, format: uuid }
         links:
           type: array
           items:
-            type: object
-            properties:
-              targetType: { type: string }
-              targetId: { type: string }
-              relationType: { type: string }
+            $ref: '#/components/schemas/IssueLink'
     ResolveIssueRequest:
       type: object
       required: [resolution]
+      anyOf:
+        - required: [fixedChangesetId]
+        - required: [evidenceRefs]
       properties:
         resolution:
           type: string
-          description: 修复说明（如何解决、涉及的 ChangeSet 等）
+          minLength: 1
+          description: 修复说明；说明本次修复的边界和结果
+        fixedChangesetId:
+          type: string
+          format: uuid
+          description: 已通过服务端 Git 验证的修复 ChangeSet
+        evidenceRefs:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/IssueEvidenceRef'
     VerifyIssueRequest:
       type: object
-      required: [passed]
+      required: [passed, evidenceRefs]
       properties:
         passed:
           type: boolean
-          description: 验证是否通过；false 时服务端将 Issue 置回 open
+          description: 验证是否通过；true 进入 verified，false 置回 open
         note: { type: string }
+        evidenceRefs:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/IssueEvidenceRef'
+          description: 至少包含一条独立测试、CI 或 Runner 执行证据；高危问题必须包含已验证 Runner 证据
+    CloseIssueRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          enum: [wont_fix, duplicate, invalid]
+        note:
+          type: string
+          minLength: 1
+      anyOf:
+        - not:
+            required: [reason]
+        - required: [reason, note]
+      description: verified -> closed 时 reason 可省略；风险裁决必须同时提交 reason 与非空 note
+    IssueEvidenceRef:
+      type: object
+      required: [type, id]
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          enum: [git_verification, runner_attestation, ci_run, test_run, changeset, review]
+          description: review 由服务端在普通版本化对象的整改评审通过时生成，不接受客户端伪造。
+        id:
+          type: string
+          format: uuid
+    IssueResolution:
+      type: object
+      required: [id, issueId, resolutionNumber, resolution, evidenceRefs, trustStatus, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        issueId: { type: string, format: uuid }
+        resolutionNumber: { type: integer, minimum: 1 }
+        resolution: { type: string }
+        fixedChangesetId: { type: string, format: uuid, nullable: true }
+        evidenceRefs:
+          type: array
+          items: { $ref: '#/components/schemas/IssueEvidenceRef' }
+        trustStatus:
+          type: string
+          enum: [trusted, legacy_untrusted]
+        resolvedByAccountId: { type: string, format: uuid, nullable: true }
+        resolvedByApiKeyId: { type: string, format: uuid, nullable: true }
+        resolvedByAgentId: { type: string, format: uuid, nullable: true }
+        createdAt: { type: string, format: date-time }
+    IssueVerification:
+      type: object
+      required: [id, issueId, resolutionId, verdict, evidenceRefs, trustStatus, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        issueId: { type: string, format: uuid }
+        resolutionId: { type: string, format: uuid }
+        verdict:
+          type: string
+          enum: [passed, failed]
+        note: { type: string, nullable: true }
+        evidenceRefs:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/IssueEvidenceRef' }
+        trustStatus:
+          type: string
+          enum: [trusted, legacy_untrusted]
+        verifiedByAccountId: { type: string, format: uuid, nullable: true }
+        verifiedByApiKeyId: { type: string, format: uuid, nullable: true }
+        verifiedByAgentId: { type: string, format: uuid, nullable: true }
+        createdAt: { type: string, format: date-time }
+    IssueRiskAcceptance:
+      type: object
+      required: [id, issueId, verdict, reason, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        issueId: { type: string, format: uuid }
+        verdict:
+          type: string
+          enum: [wont_fix, duplicate, invalid]
+        reason: { type: string, minLength: 1 }
+        acceptedByAccountId: { type: string, format: uuid, nullable: true }
+        acceptedByApiKeyId: { type: string, format: uuid, nullable: true }
+        acceptedByAgentId: { type: string, format: uuid, nullable: true }
+        createdAt: { type: string, format: date-time }
     IssueResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -3761,6 +6535,59 @@ components:
                 page: { type: integer }
                 pageSize: { type: integer }
                 total: { type: integer }
+    RunnerAttestationContext:
+      type: object
+      additionalProperties: false
+      required:
+        [id, jobId, jobType, status, trustStatus, payloadHash, verifiedAt, runner, signingKey,
+         subject, projections, revocation]
+      properties:
+        id: { type: string, format: uuid }
+        jobId: { type: string, format: uuid }
+        jobType: { type: string, enum: [ci, acceptance] }
+        status: { type: string, enum: [verified] }
+        trustStatus: { type: string, enum: [verified, revoked] }
+        payloadHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        verifiedAt: { type: string, format: date-time }
+        runner:
+          type: object
+          additionalProperties: false
+          required: [id, name, status]
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+            status: { type: string, enum: [active, revoked] }
+        signingKey:
+          type: object
+          additionalProperties: false
+          required: [keyId, fingerprint]
+          properties:
+            keyId: { type: string }
+            fingerprint: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        subject:
+          type: object
+          additionalProperties: false
+          required: [taskId, changesetId, testCaseId, commitSha]
+          properties:
+            taskId: { type: string, format: uuid }
+            changesetId: { type: string, format: uuid }
+            testCaseId: { type: string, format: uuid, nullable: true }
+            commitSha: { type: string }
+        projections:
+          type: object
+          additionalProperties: false
+          required: [ciRunId, testRunId]
+          properties:
+            ciRunId: { type: string, format: uuid, nullable: true }
+            testRunId: { type: string, format: uuid, nullable: true }
+        revocation:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [reason, revokedAt]
+          properties:
+            reason: { type: string }
+            revokedAt: { type: string, format: date-time }
     ContextPackageResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -3809,6 +6636,10 @@ components:
                 testRuns:
                   type: array
                   items: { $ref: '#/components/schemas/TestRun' }
+                runnerAttestations:
+                  type: array
+                  description: 当前任务的可信 Runner 证据链；不返回签名、公钥或任何私钥材料。
+                  items: { $ref: '#/components/schemas/RunnerAttestationContext' }
                 reviews:
                   type: array
                   items: { $ref: '#/components/schemas/Review' }
@@ -3847,6 +6678,16 @@ components:
                           entityType: { type: string }
                           entityId: { type: string }
                           version: { type: integer }
+                          baselineId:
+                            type: string
+                            format: uuid
+                            nullable: true
+                            description: Contract 项绑定的 Baseline id；其他实体为 null。
+                          contentHash:
+                            type: string
+                            nullable: true
+                            pattern: '^sha256:[0-9a-f]{64}$'
+                            description: Contract Baseline 内容哈希；其他实体为 null。
     RequirementContextResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -3923,13 +6764,33 @@ components:
           properties:
             data:
               type: object
+              required: [canvasViewId, layoutType, projectionRevision, pageInfo, nodes, edges]
               properties:
+                canvasViewId: { type: string, format: uuid }
+                layoutType: { type: string }
+                projectionRevision:
+                  type: integer
+                  minimum: 0
+                  description: 当前项目事实图 revision，物化投影已追平此版本。
+                pageInfo:
+                  type: object
+                  required: [total, returned, hasMore, nextLimit]
+                  properties:
+                    total: { type: integer, minimum: 0 }
+                    returned: { type: integer, minimum: 0, maximum: 2000 }
+                    hasMore: { type: boolean }
+                    nextLimit:
+                      type: integer
+                      minimum: 1
+                      maximum: 2000
+                      nullable: true
                 nodes:
                   type: array
-                  items: { type: object }
+                  maxItems: 2000
+                  items: { $ref: '#/components/schemas/CanvasNode' }
                 edges:
                   type: array
-                  items: { type: object }
+                  items: { $ref: '#/components/schemas/CanvasEdge' }
     TimelineResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -4046,18 +6907,40 @@ components:
         zIndex: { type: integer }
     CanvasNode:
       type: object
+      required: [id, projectId, canvasViewId, entityType, entityId, position]
       properties:
-        id: { type: string }
-        canvasViewId: { type: string }
+        id: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        canvasViewId: { type: string, format: uuid }
         entityType: { type: string }
-        entityId: { type: string }
-        x: { type: number }
-        y: { type: number }
+        entityId: { type: string, format: uuid }
+        position:
+          type: object
+          required: [x, y]
+          properties:
+            x: { type: number }
+            y: { type: number }
         width: { type: number }
         height: { type: number }
         collapsed: { type: boolean }
         visualStatus: { type: string }
         zIndex: { type: integer }
+        updatedAt: { type: string, format: date-time }
+        label: { type: string }
+        status: { type: string }
+        aggregatedStatus: { type: string }
+    CanvasEdge:
+      type: object
+      required: [id, canvasViewId, sourceNodeId, targetNodeId, relationType]
+      properties:
+        id: { type: string, format: uuid }
+        canvasViewId: { type: string, format: uuid }
+        sourceNodeId: { type: string, format: uuid }
+        targetNodeId: { type: string, format: uuid }
+        relationType: { type: string }
+        label:
+          type: string
+          nullable: true
     CanvasNodeResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -4424,8 +7307,8 @@ components:
       enum: [available, in_use, recycling, maintenance, error]
     TestEnvironmentType:
       type: string
-      description: 测试环境类型
-      enum: [local, docker, k8s, cloud]
+      description: 当前真实 Provider 仅支持 Docker 容器中的 PostgreSQL 环境
+      enum: [docker]
     SnapshotDataset:
       type: object
       required: [table, format, data]
@@ -4692,6 +7575,7 @@ components:
             data:
               type: object
               description: 不包含明文密码，也不返回掩码密码
+              required: [environmentId, connection, credentialsEndpoint, leaseExpiresAt, snapshotApplied, provider, generation]
               properties:
                 environmentId: { type: string }
                 connection:
@@ -4701,6 +7585,13 @@ components:
                   description: 一次性凭证获取地址（GET /test-environments/{environmentId}/credentials）
                 leaseExpiresAt: { type: string, format: date-time }
                 snapshotApplied: { type: boolean }
+                provider:
+                  type: string
+                  enum: [docker-postgres]
+                generation:
+                  type: integer
+                  minimum: 1
+                  description: 本次动态资源代次；Runner Attestation 必须绑定同一代次
     TestEnvironmentCredentialsResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -4730,7 +7621,9 @@ components:
             passed: { type: boolean }
             preserveDataForDebug:
               type: boolean
-              description: 失败测试可保留数据用于排障
+              enum: [false]
+              default: false
+              description: 当前不支持保留动态环境；传 true 返回 400，请在释放前导出数据快照
     TestEnvironmentLeaseResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -4797,26 +7690,1041 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/ReproductionPackage'
-    ReproduceTestRunRequest:
+    RunnerCapability:
+      type: string
+      enum: [ci, acceptance]
+    TrustedRunner:
       type: object
-      required: [reproductionPackageId, environmentId]
+      required: [id, projectId, name, capabilities, status, createdAt, revokedAt]
       properties:
-        reproductionPackageId: { type: string }
-        environmentId:
+        id: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        name: { type: string }
+        capabilities:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/RunnerCapability' }
+        status:
           type: string
-          description: 用于重放的测试环境（需先领取）
-    ReproduceTestRunResponse:
+          enum: [active, revoked]
+        createdAt: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time, nullable: true }
+    RunnerSigningKeyRegistration:
+      type: object
+      additionalProperties: false
+      required: [keyId, publicKeyPem, expiresAt]
+      properties:
+        keyId: { type: string, minLength: 1, maxLength: 100 }
+        publicKeyPem:
+          type: string
+          minLength: 32
+          maxLength: 10000
+          writeOnly: true
+          description: PEM 编码的 Ed25519 SubjectPublicKeyInfo 公钥；其他算法返回 VALIDATION_ERROR。
+        expiresAt: { type: string, format: date-time }
+    RunnerApiKeyRegistration:
+      type: object
+      additionalProperties: false
+      required: [name, expiresAt]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        expiresAt:
+          type: string
+          format: date-time
+          description: 必须晚于当前服务端时间。
+    RegisterTrustedRunnerRequest:
+      type: object
+      additionalProperties: false
+      required: [name, signingKey, apiKey]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        capabilities:
+          type: array
+          minItems: 1
+          default: [ci, acceptance]
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/RunnerCapability' }
+        signingKey: { $ref: '#/components/schemas/RunnerSigningKeyRegistration' }
+        apiKey: { $ref: '#/components/schemas/RunnerApiKeyRegistration' }
+    RunnerSigningKeySummary:
+      type: object
+      required: [id, keyId, algorithm, fingerprint, status, validFrom, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        keyId: { type: string }
+        algorithm: { type: string, enum: [Ed25519] }
+        fingerprint:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        status: { type: string, enum: [active, revoked] }
+        validFrom: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time, nullable: true }
+    RunnerApiKeySecret:
+      type: object
+      required: [id, name, scopes, status, expiresAt, boundRunnerId, rawKey]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        scopes:
+          type: array
+          description: >-
+            固定为 runner_job:claim、runner_job:heartbeat、runner_job:credentials、
+            runner_job:complete。
+          items:
+            type: string
+            enum: [runner_job:claim, runner_job:heartbeat, runner_job:credentials, runner_job:complete]
+        status: { type: string, enum: [active, revoked] }
+        expiresAt: { type: string, format: date-time }
+        boundRunnerId: { type: string, format: uuid }
+        rawKey:
+          type: string
+          nullable: true
+          writeOnly: true
+          description: 首次成功响应及其后 10 分钟内的同键同请求重放可恢复；恢复窗口过期后为 null。
+    RegisterTrustedRunnerResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
         - type: object
           properties:
             data:
               type: object
+              required: [runner, signingKey, apiKey]
               properties:
-                reproduced:
-                  type: boolean
-                  description: 是否复现出与原失败一致的结果
-                newTestRunId: { type: string }
-                differences:
+                runner: { $ref: '#/components/schemas/TrustedRunner' }
+                signingKey: { $ref: '#/components/schemas/RunnerSigningKeySummary' }
+                apiKey: { $ref: '#/components/schemas/RunnerApiKeySecret' }
+    TrustedRunnerListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [items, page, pageSize, total]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/TrustedRunner' }
+                page: { type: integer, minimum: 1 }
+                pageSize: { type: integer, minimum: 1 }
+                total: { type: integer, minimum: 0 }
+    RevokeTrustedRunnerResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [id, status]
+              properties:
+                id: { type: string, format: uuid }
+                status: { type: string, enum: [revoked] }
+    RevokeRunnerAttestationTrustRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 2000 }
+    RevokeRunnerAttestationTrustResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [id, attestationId, trustStatus, reason, revokedAt]
+              properties:
+                id: { type: string, format: uuid }
+                attestationId: { type: string, format: uuid }
+                trustStatus: { type: string, enum: [revoked] }
+                reason: { type: string }
+                revokedAt: { type: string, format: date-time }
+    RunnerJobType:
+      type: string
+      enum: [ci, acceptance]
+    RunnerJobStatus:
+      type: string
+      enum: [queued, claimed, completed, expired, cancelled]
+    RunnerResultStatus:
+      type: string
+      enum: [passed, failed]
+    RunnerJob:
+      type: object
+      required:
+        [id, projectId, jobType, changesetId, taskId, testCaseId, commitSha, spec, specDigest,
+         status, claimAttempt, leaseExpiresAt, resultStatus, createdAt, completedAt]
+      properties:
+        id: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        jobType: { $ref: '#/components/schemas/RunnerJobType' }
+        changesetId: { type: string, format: uuid }
+        taskId: { type: string, format: uuid }
+        testCaseId: { type: string, format: uuid, nullable: true }
+        commitSha:
+          type: string
+          minLength: 7
+          description: 来自服务端 Git Verification 的不可变 head commit。
+        spec:
+          type: object
+          additionalProperties: true
+          description: 固定执行规格，包含 verified commit、policy 与可选 environment generation。
+        specDigest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        status: { $ref: '#/components/schemas/RunnerJobStatus' }
+        claimAttempt: { type: integer, minimum: 0 }
+        leaseExpiresAt: { type: string, format: date-time, nullable: true }
+        resultStatus:
+          allOf:
+            - $ref: '#/components/schemas/RunnerResultStatus'
+          nullable: true
+        createdAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time, nullable: true }
+    ClaimRunnerJobRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        leaseSeconds: { type: integer, minimum: 30, maximum: 900, default: 300 }
+    HeartbeatRunnerJobRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        leaseSeconds: { type: integer, minimum: 30, maximum: 900, default: 300 }
+    RunnerJobClaim:
+      allOf:
+        - $ref: '#/components/schemas/RunnerJob'
+        - type: object
+          required: [nonce]
+          properties:
+            nonce:
+              type: string
+              minLength: 32
+              maxLength: 256
+              readOnly: true
+              description: 本次租约的一次性随机数，必须进入签名 payload；服务端仅保存其哈希。
+    RunnerJobResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/RunnerJob' }
+    RunnerJobClaimResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/RunnerJobClaim' }
+    RunnerJobEnvironmentCredentialsResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [jobId, environment, credentials, expiresAt, issuedAt]
+              properties:
+                jobId: { type: string, format: uuid }
+                environment:
                   type: object
-                  description: 与原失败信息的差异对比
+                  required: [id, generation, snapshotId, connection]
+                  properties:
+                    id: { type: string, format: uuid }
+                    generation: { type: integer, minimum: 1 }
+                    snapshotId: { type: string, format: uuid }
+                    connection:
+                      type: object
+                      required: [database]
+                      properties:
+                        database:
+                          type: object
+                          required: [host, port, database]
+                          properties:
+                            host: { type: string }
+                            port: { type: integer, minimum: 1, maximum: 65535 }
+                            database: { type: string }
+                credentials:
+                  type: object
+                  required: [database]
+                  properties:
+                    database:
+                      type: object
+                      required: [username, password]
+                      properties:
+                        username: { type: string, writeOnly: true }
+                        password: { type: string, writeOnly: true }
+                expiresAt: { type: string, format: date-time }
+                issuedAt: { type: string, format: date-time }
+    RunnerEnvironmentAttestation:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [id, generation]
+      properties:
+        id: { type: string, format: uuid, nullable: true }
+        generation: { type: integer, minimum: 0, nullable: true }
+      description: 必须与 Job 固定的 environment id/provider generation 完全一致；无环境时整体为 null。
+    RunnerCheckResult:
+      type: object
+      additionalProperties: false
+      required: [name, status]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        status: { type: string, enum: [passed, failed, skipped] }
+        durationMs: { type: integer, minimum: 0 }
+        details:
+          type: object
+          additionalProperties: true
+    RunnerExecutionResults:
+      type: object
+      additionalProperties: false
+      required: [exitCode, checks]
+      properties:
+        exitCode: { type: integer }
+        checks:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/RunnerCheckResult' }
+        summary: { type: string, maxLength: 10000 }
+        logs: { type: string, maxLength: 1000000 }
+        runUrl: { type: string, format: uri }
+        actualResult: { type: string, maxLength: 100000 }
+        failureReason: { type: string, maxLength: 100000 }
+    RunnerAttestationPayload:
+      type: object
+      additionalProperties: false
+      required: [version, jobId, nonce, specDigest, commitSha, environment, results, artifactHashes]
+      properties:
+        version: { type: integer, enum: [1] }
+        jobId: { type: string, format: uuid }
+        nonce: { type: string, minLength: 32, maxLength: 256 }
+        specDigest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        commitSha: { type: string, minLength: 7, maxLength: 256 }
+        environment: { $ref: '#/components/schemas/RunnerEnvironmentAttestation' }
+        results: { $ref: '#/components/schemas/RunnerExecutionResults' }
+        artifactHashes:
+          type: object
+          additionalProperties:
+            type: string
+            pattern: '^(sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})$'
+    CompleteRunnerJobRequest:
+      type: object
+      additionalProperties: false
+      required: [keyId, payload, signature]
+      properties:
+        keyId: { type: string, minLength: 1, maxLength: 100 }
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/RunnerAttestationPayload'
+          description: |
+            签名输入为该对象的 canonical JSON UTF-8 bytes：对象键递归按字典序排序、数组保序、
+            无额外空白，不允许 undefined 或非有限数值。
+        signature:
+          type: string
+          minLength: 80
+          maxLength: 200
+          pattern: '^[A-Za-z0-9+/]+={0,2}$'
+          description: Ed25519 signature 的标准 base64 编码，解码后必须为 64 bytes。
+    RunnerAttestationSummary:
+      type: object
+      required: [id, jobId, status, payloadHash, verifiedAt]
+      properties:
+        id: { type: string, format: uuid }
+        jobId: { type: string, format: uuid }
+        status: { type: string, enum: [verified] }
+        payloadHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        verifiedAt: { type: string, format: date-time }
+    CompleteRunnerJobResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required:
+                [job, attestation, resultStatus, ciRunId, testRunId, issueId, taskStatus, superseded]
+              properties:
+                job: { $ref: '#/components/schemas/RunnerJob' }
+                attestation: { $ref: '#/components/schemas/RunnerAttestationSummary' }
+                resultStatus: { $ref: '#/components/schemas/RunnerResultStatus' }
+                ciRunId: { type: string, format: uuid, nullable: true }
+                testRunId: { type: string, format: uuid, nullable: true }
+                issueId: { type: string, format: uuid, nullable: true }
+                taskStatus: { $ref: '#/components/schemas/TaskStatus' }
+                superseded: { type: boolean }
+    BootstrapApiKey:
+      allOf:
+        - $ref: '#/components/schemas/ApiKey'
+        - type: object
+          required: [rawKey]
+          properties:
+            rawKey:
+              type: string
+              nullable: true
+              writeOnly: true
+              description: 仅首次成功响应或短时可恢复重放返回；之后为 null。
+    CreateAccountResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [account, apiKey]
+              properties:
+                account: { $ref: '#/components/schemas/Account' }
+                apiKey: { $ref: '#/components/schemas/BootstrapApiKey' }
+    UpdateContractRequest:
+      type: object
+      anyOf:
+        - required: [expectedVersion]
+        - required: [version]
+      properties:
+        expectedVersion: { type: integer, minimum: 1 }
+        version:
+          type: integer
+          minimum: 1
+          deprecated: true
+          description: expectedVersion 的兼容别名。
+        name: { type: string, minLength: 1, maxLength: 300 }
+        markdown: { type: string }
+        schemaJson: { type: object, additionalProperties: true }
+        changeSummary: { type: string }
+    TestCaseListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [items, page, pageSize, total]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/TestCase' }
+                page: { type: integer, minimum: 1 }
+                pageSize: { type: integer, minimum: 1 }
+                total: { type: integer, minimum: 0 }
+    UpdateProjectCiConfigRequest:
+      type: object
+      anyOf:
+        - required: [ciRequired]
+        - required: [machineAcceptanceRequired]
+      properties:
+        ciRequired: { type: boolean }
+        machineAcceptanceRequired: { type: boolean }
+    ProjectCiConfig:
+      type: object
+      required: [id, ciRequired, machineAcceptanceRequired]
+      properties:
+        id: { type: string, format: uuid }
+        ciRequired: { type: boolean }
+        machineAcceptanceRequired: { type: boolean }
+    ProjectCiConfigResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/ProjectCiConfig' }
+    PendingCiItem:
+      type: object
+      required:
+        [changesetId, taskId, taskTitle, repositoryId, branch, commitShas, diffSummary,
+         changedFiles, submittedAt, latestCiStatus]
+      properties:
+        changesetId: { type: string, format: uuid }
+        taskId: { type: string, format: uuid }
+        taskTitle: { type: string }
+        repositoryId: { type: string, format: uuid, nullable: true }
+        branch: { type: string }
+        commitShas:
+          type: array
+          items: { type: string }
+        diffSummary: { type: string, nullable: true }
+        changedFiles:
+          type: array
+          items: { type: string }
+        submittedAt: { type: string, format: date-time }
+        latestCiStatus: { type: string, nullable: true }
+    PendingCiListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [items, page, pageSize, total]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/PendingCiItem' }
+                page: { type: integer, minimum: 1 }
+                pageSize: { type: integer, minimum: 1 }
+                total: { type: integer, minimum: 0 }
+    PendingAcceptanceCase:
+      type: object
+      required: [testCaseId, title]
+      properties:
+        testCaseId: { type: string, format: uuid }
+        title: { type: string }
+    PendingAcceptanceItem:
+      type: object
+      required: [taskId, taskTitle, taskStatus, changesetId, commitShas, machineCases]
+      properties:
+        taskId: { type: string, format: uuid }
+        taskTitle: { type: string }
+        taskStatus: { $ref: '#/components/schemas/TaskStatus' }
+        changesetId: { type: string, format: uuid }
+        commitShas:
+          type: array
+          items: { type: string }
+        machineCases:
+          type: array
+          items: { $ref: '#/components/schemas/PendingAcceptanceCase' }
+    PendingAcceptanceListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [items, page, pageSize, total]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/PendingAcceptanceItem' }
+                page: { type: integer, minimum: 1 }
+                pageSize: { type: integer, minimum: 1 }
+                total: { type: integer, minimum: 0 }
+    ProjectAttentionItem:
+      type: object
+      required: [kind, severity, since, weight]
+      properties:
+        kind:
+          type: string
+          enum: [review_pending, issue, conflict, task]
+        severity: { type: string, nullable: true }
+        since: { type: string, format: date-time }
+        weight: { type: integer }
+        changesetId: { type: string, format: uuid }
+        changesetSeq: { type: integer }
+        taskId: { type: string, format: uuid, nullable: true }
+        taskSeq: { type: integer }
+        issueId: { type: string, format: uuid }
+        conflictId: { type: string, format: uuid }
+        seq: { type: integer }
+        title: { type: string }
+        status: { type: string }
+        conflictType: { type: string }
+        areaType: { type: string, nullable: true }
+        areaIdentifier: { type: string, nullable: true }
+        tasks:
+          type: array
+          items:
+            type: object
+            properties:
+              taskId: { type: string, format: uuid }
+              seq: { type: integer, nullable: true }
+              title: { type: string, nullable: true }
+    ProjectStatsResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [projectId, counts, attention]
+              properties:
+                projectId: { type: string, format: uuid }
+                counts:
+                  type: object
+                  required: [inProgress, claimable, pendingReview, failedOrBlocked, done7d]
+                  properties:
+                    inProgress: { type: integer, minimum: 0 }
+                    claimable: { type: integer, minimum: 0 }
+                    pendingReview: { type: integer, minimum: 0 }
+                    failedOrBlocked: { type: integer, minimum: 0 }
+                    done7d: { type: integer, minimum: 0 }
+                attention:
+                  type: array
+                  items: { $ref: '#/components/schemas/ProjectAttentionItem' }
+    WorkPromptSetting:
+      type: object
+      required: [prompt, isDefault]
+      properties:
+        prompt: { type: string }
+        isDefault: { type: boolean }
+    ProjectWorkPrompts:
+      type: object
+      required: [analysis, design, dev, review, test, acceptance, split, triage]
+      properties:
+        analysis: { $ref: '#/components/schemas/WorkPromptSetting' }
+        design: { $ref: '#/components/schemas/WorkPromptSetting' }
+        dev: { $ref: '#/components/schemas/WorkPromptSetting' }
+        review: { $ref: '#/components/schemas/WorkPromptSetting' }
+        test: { $ref: '#/components/schemas/WorkPromptSetting' }
+        acceptance: { $ref: '#/components/schemas/WorkPromptSetting' }
+        split: { $ref: '#/components/schemas/WorkPromptSetting' }
+        triage: { $ref: '#/components/schemas/WorkPromptSetting' }
+    ProjectSettings:
+      type: object
+      required: [projectId, reviewIsolation, ciRequired, workPrompts]
+      properties:
+        projectId: { type: string, format: uuid }
+        reviewIsolation:
+          type: string
+          enum: [agent, api_key, account]
+        ciRequired: { type: boolean }
+        workPrompts: { $ref: '#/components/schemas/ProjectWorkPrompts' }
+    UpdateProjectSettingsRequest:
+      type: object
+      properties:
+        reviewIsolation:
+          type: string
+          enum: [agent, api_key, account]
+        ciRequired: { type: boolean }
+        workPrompts:
+          type: object
+          properties:
+            analysis: { type: string, minLength: 1, nullable: true }
+            design: { type: string, minLength: 1, nullable: true }
+            dev: { type: string, minLength: 1, nullable: true }
+            review: { type: string, minLength: 1, nullable: true }
+            test: { type: string, minLength: 1, nullable: true }
+            acceptance: { type: string, minLength: 1, nullable: true }
+            split: { type: string, minLength: 1, nullable: true }
+            triage: { type: string, minLength: 1, nullable: true }
+          additionalProperties: false
+    ProjectSettingsResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/ProjectSettings' }
+    CreateWebhookRequest:
+      type: object
+      required: [url]
+      properties:
+        url: { type: string, format: uri }
+        secret:
+          type: string
+          minLength: 8
+          writeOnly: true
+        eventPrefixes:
+          type: array
+          maxItems: 64
+          default: []
+          items: { type: string, minLength: 1 }
+    Webhook:
+      type: object
+      required: [id, projectId, url, eventPrefixes, status, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        url: { type: string, format: uri }
+        eventPrefixes:
+          type: array
+          items: { type: string }
+        status: { type: string, enum: [active, disabled] }
+        createdAt: { type: string, format: date-time }
+    WebhookResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/Webhook' }
+    WebhookListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [items, total]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/Webhook' }
+                total: { type: integer, minimum: 0 }
+    DecisionOption:
+      type: object
+      required: [option]
+      properties:
+        option: { type: string, minLength: 1 }
+        pros: { type: string }
+        cons: { type: string }
+    CreateDecisionRequest:
+      type: object
+      required: [projectId, title, decision]
+      properties:
+        projectId: { type: string, format: uuid }
+        title: { type: string, minLength: 1, maxLength: 300 }
+        context: { type: string }
+        options:
+          type: array
+          default: []
+          items: { $ref: '#/components/schemas/DecisionOption' }
+        decision: { type: string, minLength: 1 }
+        consequences: { type: string }
+        status:
+          type: string
+          enum: [proposed, accepted, superseded]
+          default: accepted
+    Decision:
+      type: object
+      required: [id, projectId, title, context, options, decision, consequences, status, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        title: { type: string }
+        context: { type: string, nullable: true }
+        options:
+          type: array
+          items: { $ref: '#/components/schemas/DecisionOption' }
+        decision: { type: string }
+        consequences: { type: string, nullable: true }
+        status: { type: string, enum: [proposed, accepted, superseded] }
+        createdAt: { type: string, format: date-time }
+    DecisionResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/Decision' }
+    DecisionListResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [items, page, pageSize, total]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/Decision' }
+                page: { type: integer, minimum: 1 }
+                pageSize: { type: integer, minimum: 1 }
+                total: { type: integer, minimum: 0 }
+    AssignIssueRequest:
+      type: object
+      anyOf:
+        - required: [ownerAccountId]
+        - required: [ownerAgentId]
+        - required: [severity]
+      properties:
+        ownerAccountId: { type: string, format: uuid }
+        ownerAgentId: { type: string, format: uuid }
+        severity:
+          type: string
+          enum: [low, medium, high, critical]
+          description: 历史曾达到 high/critical 时，降级仅允许 human maintainer/owner 通过会话执行
+        note:
+          type: string
+          description: high/critical 降级时必填理由
+    ConflictResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/Conflict' }
+    SearchEntityType:
+      type: string
+      enum: [requirement, feature, task, issue, change_request]
+    SearchResultItem:
+      type: object
+      additionalProperties: false
+      required: [entityType, entityId, projectId, seq, title, summary, status]
+      properties:
+        entityType: { $ref: '#/components/schemas/SearchEntityType' }
+        entityId: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        seq: { type: integer, minimum: 1 }
+        title: { type: string }
+        summary: { type: string, nullable: true }
+        status: { type: string }
+    SearchResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              additionalProperties: false
+              required: [items, nextCursor]
+              properties:
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/SearchResultItem' }
+                nextCursor: { type: string, nullable: true }
+    TaskContextRefreshResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              allOf:
+                - $ref: '#/components/schemas/Task'
+                - type: object
+                  required: [contextSnapshotId]
+                  properties:
+                    contextSnapshotId: { type: string, format: uuid }
+    WorkType:
+      type: string
+      description: Agent 执行工作类型；不是需求拆分出的产品功能点。
+      enum: [analysis, design, dev, review, test, acceptance, split, triage]
+    WorkReadiness:
+      type: string
+      enum: [ready, blocked, held]
+    WorkAssignmentKind:
+      type: string
+      description: >-
+        test/acceptance 工作的精确领域职责。task_test 与 task_complete 以 Task 为目标；两个
+        stage_close 以 Feature 为目标。该字段由服务端派生，只在 WorkItem.extra 中返回。
+      enum: [task_test, verification_stage_close, acceptance_stage_close, task_complete]
+    WorkItem:
+      type: object
+      required: [workType, ref, title, priority, status, readiness, claimableByMe, since]
+      properties:
+        workType: { $ref: '#/components/schemas/WorkType' }
+        ref:
+          type: object
+          required: [type, id, seq]
+          properties:
+            type: { type: string, enum: [requirement, feature, design_doc, contract, task, changeset, issue] }
+            id: { type: string, format: uuid }
+            seq: { type: integer, minimum: 1 }
+        title: { type: string }
+        priority: { type: string, nullable: true }
+        status: { type: string }
+        readiness: { $ref: '#/components/schemas/WorkReadiness' }
+        claimableByMe: { type: boolean }
+        notClaimableReason: { type: string, enum: [self, blocked, held, forbidden] }
+        blockedBy:
+          type: array
+          items: { type: object, additionalProperties: true }
+        holder:
+          type: object
+          nullable: true
+          properties:
+            displayName: { type: string }
+            agentName: { type: string, nullable: true }
+            isMe: { type: boolean }
+        holdExpiresAt: { type: string, format: date-time, nullable: true }
+        since: { type: string, format: date-time }
+        task:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string, format: uuid }
+            seq: { type: integer, minimum: 1 }
+            title: { type: string }
+        extra:
+          type: object
+          additionalProperties: true
+          properties:
+            assignmentKind: { $ref: '#/components/schemas/WorkAssignmentKind' }
+            targetStage:
+              allOf:
+                - $ref: '#/components/schemas/FeatureReviewStage'
+              nullable: true
+            changesetId: { type: string, format: uuid }
+            featureIds:
+              type: array
+              items: { type: string, format: uuid }
+            requiredCaseCount: { type: integer, minimum: 0 }
+            pendingCases:
+              type: array
+              items:
+                type: object
+                required: [id, title]
+                properties:
+                  id: { type: string, format: uuid }
+                  title: { type: string }
+            effectiveStatus: { type: string, nullable: true }
+            isCurrent: { type: boolean }
+            invalidReason: { type: object, nullable: true, additionalProperties: true }
+    WorkTypeCounts:
+      type: object
+      required: [ready, blocked, held]
+      properties:
+        ready: { type: integer, minimum: 0 }
+        blocked: { type: integer, minimum: 0 }
+        held: { type: integer, minimum: 0 }
+    WorkQueueResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [projectId, reviewIsolation, counts, items]
+              properties:
+                projectId: { type: string, format: uuid }
+                reviewIsolation: { type: string, enum: [agent, api_key, account] }
+                counts:
+                  type: object
+                  required: [analysis, design, dev, review, test, acceptance, split, triage]
+                  properties:
+                    analysis: { $ref: '#/components/schemas/WorkTypeCounts' }
+                    design: { $ref: '#/components/schemas/WorkTypeCounts' }
+                    dev: { $ref: '#/components/schemas/WorkTypeCounts' }
+                    review: { $ref: '#/components/schemas/WorkTypeCounts' }
+                    test: { $ref: '#/components/schemas/WorkTypeCounts' }
+                    acceptance: { $ref: '#/components/schemas/WorkTypeCounts' }
+                    split: { $ref: '#/components/schemas/WorkTypeCounts' }
+                    triage: { $ref: '#/components/schemas/WorkTypeCounts' }
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/WorkItem' }
+    ClaimNextWorkRequest:
+      type: object
+      required: [projectId]
+      properties:
+        projectId: { type: string, format: uuid }
+        workTypes:
+          type: array
+          minItems: 1
+          default: [analysis, design, dev, review, test, acceptance, split, triage]
+          items: { $ref: '#/components/schemas/WorkType' }
+        targetId: { type: string, format: uuid }
+        leaseMinutes: { type: integer, minimum: 1, maximum: 1440 }
+        note: { type: string }
+    WorkClaim:
+      oneOf:
+        - type: object
+          required: [kind, leaseId, contextSnapshotId, expiresAt]
+          properties:
+            kind: { type: string, enum: [lease] }
+            leaseId: { type: string, format: uuid }
+            contextSnapshotId: { type: string, format: uuid }
+            expiresAt: { type: string, format: date-time }
+        - type: object
+          required: [kind, assignmentId, expiresAt]
+          properties:
+            kind: { type: string, enum: [assignment] }
+            assignmentId: { type: string, format: uuid }
+            expiresAt: { type: string, format: date-time }
+    WorkClaimResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [workType, item, claim, contextRef, prompt]
+              properties:
+                workType: { $ref: '#/components/schemas/WorkType' }
+                item: { $ref: '#/components/schemas/WorkItem' }
+                claim: { $ref: '#/components/schemas/WorkClaim' }
+                task: { $ref: '#/components/schemas/Task' }
+                contextRef: { type: string }
+                prompt: { type: string }
+    WorkAssignmentReleaseResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [id, status, workType, targetId]
+              properties:
+                id: { type: string, format: uuid }
+                status: { type: string, enum: [released] }
+                workType: { $ref: '#/components/schemas/WorkType' }
+                targetId: { type: string, format: uuid }
+    WorkAssignmentHeartbeatRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        leaseMinutes: { type: integer, minimum: 1, maximum: 1440, default: 60 }
+    WorkAssignmentHeartbeatResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [id, status, workType, targetId, heartbeatAt, expiresAt]
+              properties:
+                id: { type: string, format: uuid }
+                status: { type: string, enum: [active] }
+                workType: { $ref: '#/components/schemas/WorkType' }
+                targetId: { type: string, format: uuid }
+                heartbeatAt: { type: string, format: date-time }
+                expiresAt: { type: string, format: date-time }
+    WorkAssignmentCompletionResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [id, status, workType, targetId, outcome]
+              properties:
+                id: { type: string, format: uuid }
+                status: { type: string, enum: [completed] }
+                workType: { $ref: '#/components/schemas/WorkType' }
+                targetId: { type: string, format: uuid }
+                outcome: { type: object, additionalProperties: true }
+    EditableDocumentType:
+      type: string
+      enum: [requirement, feature, design_doc, contract, task]
+    DocumentEditorIdentity:
+      type: object
+      required: [accountId, accountName, apiKeyId, agentId, agentName, agentRole]
+      properties:
+        accountId: { type: string, format: uuid }
+        accountName: { type: string }
+        apiKeyId: { type: string, format: uuid }
+        agentId: { type: string, format: uuid, nullable: true }
+        agentName: { type: string, nullable: true }
+        agentRole: { type: string, nullable: true }
+    DocumentEditor:
+      type: object
+      required:
+        [editorSessionId, documentType, documentId, editor, acquiredAt, heartbeatAt, expiresAt]
+      properties:
+        editorSessionId: { type: string, format: uuid }
+        documentType: { $ref: '#/components/schemas/EditableDocumentType' }
+        documentId: { type: string, format: uuid }
+        editor: { $ref: '#/components/schemas/DocumentEditorIdentity' }
+        acquiredAt: { type: string, format: date-time }
+        heartbeatAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+    DocumentEditorsSnapshot:
+      type: object
+      required: [projectId, ttlSeconds, editors]
+      properties:
+        projectId: { type: string, format: uuid }
+        ttlSeconds: { type: integer, enum: [90] }
+        editors:
+          type: array
+          items: { $ref: '#/components/schemas/DocumentEditor' }
+    DocumentEditorsSnapshotResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/DocumentEditorsSnapshot' }
+    PutDocumentEditSessionRequest:
+      type: object
+      additionalProperties: false
+      required: [documentType, documentId]
+      properties:
+        documentType: { $ref: '#/components/schemas/EditableDocumentType' }
+        documentId: { type: string, format: uuid }
+    PutDocumentEditSessionResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiResponse'
+        - type: object
+          properties:
+            data:
+              type: object
+              required: [acquired, session, snapshot]
+              properties:
+                acquired:
+                  type: boolean
+                  description: true 表示首次获取；false 表示相同 session 的 heartbeat。
+                session: { $ref: '#/components/schemas/DocumentEditor' }
+                snapshot: { $ref: '#/components/schemas/DocumentEditorsSnapshot' }

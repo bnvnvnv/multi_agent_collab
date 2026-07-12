@@ -1,23 +1,28 @@
 {
   "name": "multi_agent_collab_system_docs",
-  "version": "v0.1",
-  "generated_at": "2026-07-06",
+  "version": "v0.3",
+  "generated_at": "2026-07-12",
   "description": "多 Agent 协作开发系统完整工程文档包",
-  "maintenance_note": "manifest.json 与 DOCS_CHECKSUMS.sha256 不应手工维护，应通过脚本从目录扫描自动生成，并在 CI 中校验目录文件、manifest、checksums 三方一致，任一不一致即失败。",
+  "maintenance_note": "由 scripts/check-docs-metadata.mjs 从仓库根 AGENTS.md 与 docs/spec 目录确定性生成；CI 使用 npm run check:docs 校验，更新时运行 npm run check:docs -- --write。",
   "start_files": [
-    "AGENTS.md",
+    "../../AGENTS.md",
     "00_START_HERE.md",
     "00_DOCUMENT_INDEX.md"
   ],
   "files": [
     {
+      "path": "../../AGENTS.md",
+      "size_bytes": 5753,
+      "type": "md"
+    },
+    {
       "path": "00_DOCUMENT_INDEX.md",
-      "size_bytes": 5000,
+      "size_bytes": 5495,
       "type": "md"
     },
     {
       "path": "00_START_HERE.md",
-      "size_bytes": 4433,
+      "size_bytes": 5920,
       "type": "md"
     },
     {
@@ -27,177 +32,192 @@
     },
     {
       "path": "01_product/02_PRODUCT_REQUIREMENTS.md",
-      "size_bytes": 4618,
+      "size_bytes": 5439,
       "type": "md"
     },
     {
       "path": "01_product/03_SCOPE_AND_MVP_PLAN.md",
-      "size_bytes": 3579,
+      "size_bytes": 6324,
       "type": "md"
     },
     {
       "path": "01_product/04_USER_STORIES.md",
-      "size_bytes": 4019,
+      "size_bytes": 4691,
       "type": "md"
     },
     {
       "path": "02_architecture/01_SYSTEM_ARCHITECTURE.md",
-      "size_bytes": 3705,
+      "size_bytes": 4240,
       "type": "md"
     },
     {
       "path": "02_architecture/02_DOMAIN_MODEL.md",
-      "size_bytes": 4265,
+      "size_bytes": 7210,
       "type": "md"
     },
     {
       "path": "02_architecture/03_COLLABORATION_GRAPH.md",
-      "size_bytes": 3669,
+      "size_bytes": 8920,
       "type": "md"
     },
     {
       "path": "02_architecture/04_STATUS_MACHINES.md",
-      "size_bytes": 3198,
+      "size_bytes": 15881,
       "type": "md"
     },
     {
       "path": "02_architecture/05_EVENT_AND_TIMELINE_MODEL.md",
-      "size_bytes": 2954,
+      "size_bytes": 5794,
       "type": "md"
     },
     {
       "path": "02_architecture/06_SECURITY_AND_PERMISSION_MODEL.md",
-      "size_bytes": 2822,
+      "size_bytes": 5919,
       "type": "md"
     },
     {
       "path": "02_architecture/07_NON_FUNCTIONAL_REQUIREMENTS.md",
-      "size_bytes": 1879,
+      "size_bytes": 1904,
       "type": "md"
     },
     {
       "path": "02_architecture/08_REALTIME_COLLABORATION_DESIGN.md",
-      "size_bytes": 10467,
+      "size_bytes": 15590,
       "type": "md"
     },
     {
       "path": "02_architecture/09_TASK_SPLITTING_DESIGN.md",
-      "size_bytes": 15305,
+      "size_bytes": 19950,
       "type": "md"
     },
     {
       "path": "02_architecture/10_TEST_DATA_ENVIRONMENT_DESIGN.md",
-      "size_bytes": 16948,
+      "size_bytes": 19625,
       "type": "md"
     },
     {
       "path": "02_architecture/11_AGENT_IDENTITY_PERMISSION_DESIGN.md",
-      "size_bytes": 19317,
+      "size_bytes": 19774,
       "type": "md"
     },
     {
       "path": "03_backend/01_BACKEND_MODULE_DESIGN.md",
-      "size_bytes": 4502,
+      "size_bytes": 6503,
       "type": "md"
     },
     {
       "path": "03_backend/02_DATABASE_DESIGN.md",
-      "size_bytes": 2599,
+      "size_bytes": 3741,
       "type": "md"
     },
     {
       "path": "03_backend/03_DATABASE_SCHEMA.sql",
-      "size_bytes": 25387,
+      "size_bytes": 32315,
       "type": "sql"
     },
     {
       "path": "03_backend/04_API_DESIGN.md",
-      "size_bytes": 3944,
+      "size_bytes": 20219,
       "type": "md"
     },
     {
       "path": "03_backend/05_OPENAPI.yaml",
-      "size_bytes": 35798,
+      "size_bytes": 317983,
       "type": "yaml"
     },
     {
       "path": "03_backend/06_AGENT_CONTEXT_API.md",
-      "size_bytes": 3900,
+      "size_bytes": 7334,
       "type": "md"
     },
     {
       "path": "03_backend/07_STATE_TRANSITION_RULES.md",
-      "size_bytes": 4579,
+      "size_bytes": 21355,
       "type": "md"
     },
     {
       "path": "03_backend/08_CONFLICT_DETECTION.md",
-      "size_bytes": 3464,
+      "size_bytes": 5146,
+      "type": "md"
+    },
+    {
+      "path": "03_backend/09_CI_INTEGRATION.md",
+      "size_bytes": 12338,
+      "type": "md"
+    },
+    {
+      "path": "03_backend/10_MACHINE_ACCEPTANCE.md",
+      "size_bytes": 9778,
       "type": "md"
     },
     {
       "path": "04_frontend/01_FRONTEND_UX_SPEC.md",
-      "size_bytes": 3999,
+      "size_bytes": 11766,
       "type": "md"
     },
     {
       "path": "04_frontend/02_CANVAS_INTERACTION_SPEC.md",
-      "size_bytes": 3558,
+      "size_bytes": 10948,
       "type": "md"
     },
     {
       "path": "04_frontend/03_NODE_VISUAL_SPEC.md",
-      "size_bytes": 2903,
+      "size_bytes": 10543,
       "type": "md"
     },
     {
       "path": "04_frontend/04_FRONTEND_COMPONENTS.md",
-      "size_bytes": 2341,
+      "size_bytes": 6813,
+      "type": "md"
+    },
+    {
+      "path": "04_frontend/05_UI_DESIGN_SYSTEM.md",
+      "size_bytes": 13725,
       "type": "md"
     },
     {
       "path": "05_agent_skill/01_AGENT_WORKFLOW_PROTOCOL.md",
-      "size_bytes": 2835,
+      "size_bytes": 12316,
       "type": "md"
     },
     {
       "path": "05_agent_skill/02_AGENT_API_CLIENT_SPEC.md",
-      "size_bytes": 3205,
+      "size_bytes": 13024,
       "type": "md"
     },
     {
       "path": "05_agent_skill/03_AGENT_CONTEXT_PACKAGE_SPEC.md",
-      "size_bytes": 2738,
+      "size_bytes": 5697,
       "type": "md"
     },
     {
       "path": "05_agent_skill/04_AGENT_ROLE_PROMPTS.md",
-      "size_bytes": 2598,
+      "size_bytes": 6911,
       "type": "md"
     },
     {
       "path": "05_agent_skill/05_AGENT_GUARDRAILS.md",
-      "size_bytes": 1269,
+      "size_bytes": 4338,
       "type": "md"
     },
     {
       "path": "05_agent_skill/SKILL.md",
-      "size_bytes": 5711,
+      "size_bytes": 29342,
       "type": "md"
     },
     {
       "path": "05_agent_skill/config.example.json",
-      "size_bytes": 364,
+      "size_bytes": 544,
       "type": "json"
     },
     {
       "path": "06_engineering/01_IMPLEMENTATION_ROADMAP.md",
-      "size_bytes": 2649,
+      "size_bytes": 4542,
       "type": "md"
     },
     {
       "path": "06_engineering/02_ENGINEERING_TASK_BREAKDOWN.md",
-      "size_bytes": 4339,
+      "size_bytes": 9013,
       "type": "md"
     },
     {
@@ -212,42 +232,42 @@
     },
     {
       "path": "06_engineering/05_CI_CD_AND_QUALITY_GATES.md",
-      "size_bytes": 1668,
+      "size_bytes": 9626,
       "type": "md"
     },
     {
       "path": "06_engineering/06_OBSERVABILITY.md",
-      "size_bytes": 1295,
+      "size_bytes": 1297,
       "type": "md"
     },
     {
       "path": "06_engineering/implementation_backlog.yaml",
-      "size_bytes": 6200,
+      "size_bytes": 10578,
       "type": "yaml"
     },
     {
       "path": "07_testing_acceptance/01_TEST_STRATEGY.md",
-      "size_bytes": 2687,
+      "size_bytes": 3473,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/02_ACCEPTANCE_CRITERIA.md",
-      "size_bytes": 4082,
+      "size_bytes": 6384,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/03_E2E_SCENARIOS.md",
-      "size_bytes": 3719,
+      "size_bytes": 4876,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/04_API_TEST_CASES.md",
-      "size_bytes": 3357,
+      "size_bytes": 4478,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/05_ENGINEERING_ACCEPTANCE_CHECKLIST.md",
-      "size_bytes": 2599,
+      "size_bytes": 3844,
       "type": "md"
     },
     {
@@ -257,17 +277,17 @@
     },
     {
       "path": "07_testing_acceptance/07_ACCEPTANCE_REPORT_TEMPLATE.md",
-      "size_bytes": 1491,
+      "size_bytes": 2030,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/acceptance_test_matrix.csv",
-      "size_bytes": 2567,
+      "size_bytes": 3554,
       "type": "csv"
     },
     {
       "path": "08_operations/01_DEPLOYMENT_GUIDE.md",
-      "size_bytes": 1274,
+      "size_bytes": 8117,
       "type": "md"
     },
     {
@@ -277,12 +297,22 @@
     },
     {
       "path": "08_operations/03_BACKUP_AND_RECOVERY.md",
-      "size_bytes": 951,
+      "size_bytes": 3748,
       "type": "md"
     },
     {
       "path": "08_operations/04_RUNBOOK.md",
       "size_bytes": 1443,
+      "type": "md"
+    },
+    {
+      "path": "08_operations/05_OBSERVABILITY.md",
+      "size_bytes": 6284,
+      "type": "md"
+    },
+    {
+      "path": "08_operations/06_FRONTEND_RELEASE.md",
+      "size_bytes": 4715,
       "type": "md"
     },
     {
@@ -371,13 +401,8 @@
       "type": "md"
     },
     {
-      "path": "AGENTS.md",
-      "size_bytes": 5209,
-      "type": "md"
-    },
-    {
       "path": "README.md",
-      "size_bytes": 1382,
+      "size_bytes": 1622,
       "type": "md"
     }
   ]

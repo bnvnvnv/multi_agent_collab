@@ -2,15 +2,45 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type pg from 'pg';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, type AuthContext } from '../../common/auth.js';
+import {
+  requireScope, assertProjectRole, assertProjectCapability, assertNotSameActor, acceptanceAssignmentRole,
+  type AuthContext,
+} from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
-import { withIdempotency, writeTimeline } from '../../common/infra.js';
+import {
+  checkpointExternalIdempotency,
+  completeExternalIdempotency,
+  releaseExternalIdempotency,
+  reserveExternalIdempotency,
+  writeTimeline,
+  type ExternalIdempotencyReservation,
+} from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
-import { checkOutOfScopeAreas, computeUndeclaredAreas, resolveConflictsForTask } from '../conflict/conflict.controller.js';
+import {
+  checkOutOfScopeAreas,
+  computeUndeclaredAreas,
+  parseAreaString,
+  resolveConflictsForTask,
+} from '../conflict/conflict.controller.js';
 import { escalateAndBlockTask, ESCALATION_LIMIT } from '../issue/escalation.js';
-import { getActiveChangeset, requiredCaseLatestRuns, recomputeDeliveryStatus } from './delivery-status.js';
+import {
+  assertFeaturesStageEntryAllowed,
+  latestApprovedFeatureStage,
+  type FeatureReviewStage,
+} from '../review/feature-stage-review.js';
+import { openReviewRound, toReviewRound } from '../review/review-rounds.js';
+import { enqueueRunnerJobsForVerifiedChangeset } from '../runner/runner-jobs.js';
+import { evaluateTaskCompletionGate } from '../task/task-gates.js';
+import { getActiveChangeset, recomputeDeliveryStatus } from './delivery-status.js';
+import {
+  GIT_VERIFIER_VERSION,
+  GitVerificationError,
+  evaluateChangedFileScopeEvidence,
+  verifyGitReference,
+  type VerifiedGitCommit,
+} from './git-verifier.js';
 
 export const changesetRouter = Router();
 
@@ -20,6 +50,41 @@ async function loadTask(db: pg.Pool | pg.PoolClient, id: string, forUpdate = fal
   ).rows[0];
   if (!row) throw Errors.notFound('任务', id);
   return row;
+}
+
+async function taskFeatureIds(db: pg.Pool | pg.PoolClient, taskId: string): Promise<string[]> {
+  return (
+    await db.query(
+      `SELECT feature_id FROM feature_tasks
+        WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
+      [taskId],
+    )
+  ).rows.map((row) => row.feature_id as string);
+}
+
+async function assertTaskFeatureStageApproved(
+  db: pg.Pool | pg.PoolClient,
+  taskId: string,
+  stage: FeatureReviewStage,
+): Promise<void> {
+  const featureIds = await taskFeatureIds(db, taskId);
+  if (featureIds.length === 0) {
+    throw Errors.validation('交付工作项必须关联至少一个功能点', { taskId, stage });
+  }
+  const approvals = await Promise.all(
+    featureIds.map(async (featureId) => ({
+      featureId,
+      approval: await latestApprovedFeatureStage(db, featureId, stage),
+    })),
+  );
+  const blocked = approvals.filter((item) => !item.approval).map((item) => item.featureId);
+  if (blocked.length > 0) {
+    throw Errors.conflict('FEATURE_STAGE_GATE_BLOCKED', '关联功能点尚未通过当前有效的阶段评审', {
+      taskId,
+      stage,
+      featureIds: blocked,
+    });
+  }
 }
 
 /** 取任务当前活跃租约（过期租约先置 expired，与 task 模块一致）。 */
@@ -34,19 +99,106 @@ async function getActiveLease(client: pg.PoolClient, taskId: string) {
 }
 
 function assertLeaseHolder(lease: Record<string, unknown>, auth: AuthContext) {
-  if (lease.account_id !== auth.accountId || (lease.agent_id ?? null) !== (auth.agentId ?? null)) {
+  if (
+    lease.account_id !== auth.accountId
+    || lease.api_key_id !== auth.apiKeyId
+    || (lease.agent_id ?? null) !== (auth.agentId ?? null)
+  ) {
     throw Errors.forbidden('只有租约持有者可以执行该操作', { leaseId: lease.id as string });
   }
 }
 
-function toChangeSet(r: Record<string, unknown>, commits?: Array<Record<string, unknown>>) {
+async function assertCanCompleteTask(
+  client: pg.PoolClient,
+  task: Record<string, unknown>,
+  auth: AuthContext,
+): Promise<Record<string, unknown> | null> {
+  const member = (
+    await client.query(`SELECT role FROM project_members WHERE project_id = $1 AND account_id = $2`, [
+      task.project_id,
+      auth.accountId,
+    ])
+  ).rows[0];
+  const governanceOverride = !auth.agentId && !auth.runnerId
+    && Boolean(member && ['maintainer', 'owner'].includes(member.role));
+  if (governanceOverride) return null;
+
+  const role = await acceptanceAssignmentRole(client, auth, task.project_id as string);
+  if (!role) {
+    throw Errors.forbidden('只有未绑定 Account reviewer 或绑定的 acceptor/reviewer Agent 可以执行完整验收', {
+      taskId: task.id as string,
+      agentId: auth.agentId,
+    });
+  }
+  const changeset = await getActiveChangeset(client, task.id as string);
+  if (!changeset) {
+    throw Errors.invalidState('任务没有可供独立验收的活跃 ChangeSet', { taskId: task.id as string });
+  }
+  const assignment = (
+    await client.query(
+      `SELECT * FROM work_assignments
+       WHERE project_id = $1 AND work_type = 'acceptance' AND target_type = 'task' AND target_id = $2
+         AND work_key = $3 AND status = 'active' AND expires_at > now()
+         AND account_id = $4 AND api_key_id IS NOT DISTINCT FROM $5::uuid
+         AND agent_id IS NOT DISTINCT FROM $6::uuid
+       FOR UPDATE`,
+      [
+        task.project_id,
+        task.id,
+        `acceptance:${task.id}:${changeset.id}`,
+        auth.accountId,
+        auth.apiKeyId,
+        auth.agentId,
+      ],
+    )
+  ).rows[0];
+  if (!assignment) {
+    throw Errors.forbidden('必须先领取当前 ChangeSet 的完整验收工作，且占用 Principal 必须精确匹配', {
+      taskId: task.id as string,
+      changesetId: changeset.id as string,
+      role,
+    });
+  }
+  await assertNotSameActor(client, task.project_id as string, {
+    accountId: changeset.submitted_by_account_id as string | null,
+    apiKeyId: changeset.submitted_by_api_key_id as string | null,
+    agentId: changeset.submitted_by_agent_id as string | null,
+  }, auth);
+  return assignment;
+}
+
+function toGitVerification(r: Record<string, unknown>) {
+  return {
+    id: r.git_verification_id ?? r.id,
+    status: r.git_verification_status ?? r.status,
+    refName: r.ref_name,
+    baseCommitSha: r.base_commit_sha ?? null,
+    targetRefName: r.target_ref_name,
+    targetRefCommitSha: r.target_ref_commit_sha,
+    baselinePolicy: r.baseline_policy,
+    headCommitSha: r.head_commit_sha,
+    treeSha: r.tree_sha,
+    diffHash: r.diff_hash,
+    verifierVersion: r.verifier_version,
+    verifiedAt: r.completed_at ?? null,
+  };
+}
+
+function toChangeSet(
+  r: Record<string, unknown>,
+  commits?: Array<Record<string, unknown>>,
+  verification?: Record<string, unknown>,
+) {
   return {
     id: r.id, seq: r.seq, projectId: r.project_id, taskId: r.task_id,
-    repositoryId: r.repository_id ?? null, contextSnapshotId: r.context_snapshot_id,
+    repositoryId: r.repository_id, contextSnapshotId: r.context_snapshot_id,
+    gitVerificationId: r.git_verification_id,
     branch: r.branch, diffSummary: r.diff_summary,
     changedFiles: r.changed_files ?? [], changedAreas: r.changed_areas ?? [],
+    changedAreasSource: 'submitter_semantic_description',
     status: r.status, ciStatus: r.ci_status ?? null, reviewStatus: r.review_status,
     submittedAt: r.submitted_at,
+    ...(verification ? { gitVerification: toGitVerification(verification) } : {}),
     ...(commits
       ? {
           commits: commits.map((c) => ({
@@ -58,40 +210,251 @@ function toChangeSet(r: Record<string, unknown>, commits?: Array<Record<string, 
   };
 }
 
+async function preflightGitSubmission(
+  auth: AuthContext,
+  taskId: string,
+  contextSnapshotId: string,
+  repositoryId: string,
+) {
+  const pool = getPool();
+  const task = await loadTask(pool, taskId);
+  await assertProjectRole(pool, auth, task.project_id, 'write');
+  await assertProjectCapability(pool, auth, task.project_id, 'changeset:create');
+  await assertFeaturesStageEntryAllowed(pool, await taskFeatureIds(pool, task.id as string), 'development');
+  const lease = (
+    await pool.query(
+      `SELECT * FROM task_leases
+        WHERE task_id = $1 AND status = 'active' AND expires_at > now()`,
+      [task.id],
+    )
+  ).rows[0];
+  if (!lease) throw Errors.leaseExpired(task.id);
+  assertLeaseHolder(lease, auth);
+  if (task.status === 'context_stale') throw Errors.contextStale(task.id);
+  let current = task.status as string;
+  if (current === 'test_failed' || current === 'review_failed') current = assertTransition('task', current, 'resume');
+  assertTransition('task', current, 'submit_changeset');
+  const snapshot = (
+    await pool.query(
+      `SELECT snapshot.id, snapshot.is_stale,
+              snapshot.id = latest.id AS is_latest
+         FROM context_snapshots snapshot
+         JOIN LATERAL (
+           SELECT id FROM context_snapshots WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1
+         ) latest ON true
+        WHERE snapshot.id = $2 AND snapshot.task_id = $1`,
+      [task.id, contextSnapshotId],
+    )
+  ).rows[0];
+  if (!snapshot || snapshot.is_stale || !snapshot.is_latest) throw Errors.contextStale(task.id);
+  const repository = (
+    await pool.query(
+      `SELECT * FROM repositories
+        WHERE id = $1 AND project_id = $2 AND status = 'active'`,
+      [repositoryId, task.project_id],
+    )
+  ).rows[0];
+  if (!repository) throw Errors.notFound('仓库', repositoryId);
+  return { task, repository };
+}
+
+async function persistGitVerification(
+  auth: AuthContext,
+  repository: Record<string, unknown>,
+  input: { branch: string; targetBranch: string; headCommitSha: string },
+  reservation: ExternalIdempotencyReservation<{ gitVerificationId?: string }>,
+): Promise<{ row: Record<string, unknown> }> {
+  const pool = getPool();
+  const checkpointId = reservation.externalSnapshot?.gitVerificationId;
+  if (checkpointId) {
+    const checkpoint = (
+      await pool.query(
+        `SELECT * FROM git_verifications
+          WHERE id = $1 AND idempotency_record_id = $2 AND repository_id = $3
+            AND ref_name = $4 AND target_ref_name = $5
+            AND requested_head_commit_sha = $6 AND status = 'verified'`,
+        [
+          checkpointId,
+          reservation.recordId,
+          repository.id,
+          `refs/heads/${input.branch}`,
+          `refs/heads/${input.targetBranch}`,
+          input.headCommitSha.toLowerCase(),
+        ],
+      )
+    ).rows[0];
+    if (!checkpoint) {
+      throw Errors.conflict('IDEMPOTENCY_EXTERNAL_RESULT_INVALID', '幂等请求保存的 Git 验证结果不可复用');
+    }
+    return { row: checkpoint };
+  }
+
+  let pending = reservation.recordId
+    ? (
+        await pool.query('SELECT * FROM git_verifications WHERE idempotency_record_id = $1', [reservation.recordId])
+      ).rows[0]
+    : null;
+  if (!pending) {
+    pending = (
+      await pool.query(
+        `INSERT INTO git_verifications
+           (repository_id, ref_name, target_ref_name, baseline_policy,
+            requested_head_commit_sha, verifier_version, idempotency_record_id,
+            verified_by_account_id, verified_by_api_key_id, verified_by_agent_id)
+         VALUES ($1,$2,$3,'target_ref_merge_base',$4,$5,$6,$7,$8,$9) RETURNING *`,
+        [
+          repository.id,
+          `refs/heads/${input.branch}`,
+          `refs/heads/${input.targetBranch}`,
+          input.headCommitSha.toLowerCase(),
+          GIT_VERIFIER_VERSION,
+          reservation.recordId,
+          auth.accountId,
+          auth.apiKeyId,
+          auth.agentId,
+        ],
+      )
+    ).rows[0];
+  }
+  if (
+    pending.repository_id !== repository.id
+    || pending.ref_name !== `refs/heads/${input.branch}`
+    || pending.target_ref_name !== `refs/heads/${input.targetBranch}`
+    || pending.requested_head_commit_sha !== input.headCommitSha.toLowerCase()
+  ) {
+    throw Errors.conflict('IDEMPOTENCY_EXTERNAL_RESULT_INVALID', '幂等工作与 Git 验证请求不匹配');
+  }
+  if (pending.status === 'verified') return { row: pending };
+  if (pending.status !== 'pending') {
+    throw new GitVerificationError(
+      (pending.error_code as string | null) ?? 'GIT_VERIFICATION_FAILED',
+      (pending.error_message as string | null) ?? 'Git 验证失败',
+    );
+  }
+  try {
+    const result = await verifyGitReference({
+      gitUrl: repository.git_url as string,
+      branch: input.branch,
+      targetBranch: input.targetBranch,
+      headCommitSha: input.headCommitSha,
+    });
+    const row = await withTransaction(async (client) => {
+      const verified = (
+        await client.query(
+          `UPDATE git_verifications
+              SET base_commit_sha = $2, head_commit_sha = $3, tree_sha = $4, diff_hash = $5,
+                  changed_files = $6, commits_json = $7, target_ref_commit_sha = $8,
+                  status = 'verified', completed_at = now()
+            WHERE id = $1 AND status = 'pending' RETURNING *`,
+          [
+            pending.id,
+            result.baseCommitSha,
+            result.headCommitSha,
+            result.treeSha,
+            result.diffHash,
+            JSON.stringify(result.changedFiles),
+            JSON.stringify(result.commits),
+            result.targetRefCommitSha,
+          ],
+        )
+      ).rows[0];
+      if (!verified) throw new Error('Git verification terminal update lost');
+      await checkpointExternalIdempotency(client, reservation, { gitVerificationId: verified.id });
+      await client.query(
+        `UPDATE repositories
+            SET git_verification_status = 'verified', git_verified_at = now(),
+                git_verification_error = NULL, updated_at = now()
+          WHERE id = $1`,
+        [repository.id],
+      );
+      return verified;
+    });
+    return { row };
+  } catch (cause) {
+    const failure = cause instanceof GitVerificationError
+      ? cause
+      : new GitVerificationError('GIT_VERIFICATION_FAILED', 'Git 验证失败');
+    await withTransaction(async (client) => {
+      await client.query(
+        `UPDATE git_verifications
+            SET status = 'failed', error_code = $2, error_message = $3, completed_at = now()
+          WHERE id = $1 AND status = 'pending'`,
+        [pending.id, failure.code, failure.message.slice(0, 2_000)],
+      );
+      await client.query(
+        `UPDATE repositories
+            SET git_verification_status = 'failed', git_verification_error = $2, updated_at = now()
+          WHERE id = $1`,
+        [repository.id, `${failure.code}: ${failure.message}`.slice(0, 2_000)],
+      );
+    });
+    throw Errors.conflict(failure.code, failure.message, {
+      gitVerificationId: pending.id,
+      ...failure.details,
+    });
+  }
+}
+
 changesetRouter.post(
   '/tasks/:taskId/changesets',
   h(async (req, res) => {
     requireScope(req.auth, 'changeset', 'create');
     const body = parseBody(
-      z.object({
-        contextSnapshotId: z.string().uuid(),
-        repositoryId: z.string().uuid().optional(),
-        branch: z.string().min(1),
-        commits: z
-          .array(
-            z.object({
-              sha: z.string().min(1),
-              message: z.string().optional(),
-              authorName: z.string().optional(),
-              committedAt: z.string().optional(),
-            }),
-          )
-          .min(1),
-        pullRequest: z
-          .object({ provider: z.string().optional(), url: z.string().min(1), title: z.string().optional() })
-          .optional(),
-        diffSummary: z.string().min(1),
-        changedFiles: z.array(z.string()).default([]),
-        changedAreas: z.array(z.string()).default([]),
-        ciStatus: z.string().optional(),
-        // 超范围默认阻断（对抗审核 P1）：显式声明才放行，放行时仍写 warning + conflict
-        overrideOutOfScope: z.boolean().default(false),
-      }),
+      z
+        .object({
+          contextSnapshotId: z.string().uuid(),
+          repositoryId: z.string().uuid(),
+          branch: z.string().min(1).max(240),
+          headCommitSha: z.string().regex(/^[0-9a-fA-F]{40,64}$/),
+          diffSummary: z.string().min(1),
+          // changedAreas is submitter-authored semantic intent. Files and commits always come from Git.
+          changedAreas: z.array(z.string()).min(1),
+          overrideOutOfScope: z.boolean().default(false),
+        })
+        .strict(),
       req.body,
     );
-    const { result } = await withIdempotency(req, 'changeset:create', async (client) => {
-        const task = await loadTask(client, pathParam(req, 'taskId'), true);
+    const idempotency = await reserveExternalIdempotency<
+      Record<string, unknown>,
+      { gitVerificationId?: string }
+    >(req, 'changeset:create');
+    if (idempotency.replayed) {
+      res.status(201).json(idempotency.result);
+      return;
+    }
+    const { reservation } = idempotency;
+    const taskId = pathParam(req, 'taskId');
+    let externalVerified = Boolean(reservation.externalSnapshot?.gitVerificationId);
+    try {
+      const preflight = await preflightGitSubmission(req.auth, taskId, body.contextSnapshotId, body.repositoryId);
+      const targetBranch = String(preflight.repository.default_branch ?? '').trim();
+      if (!targetBranch) throw Errors.conflict('GIT_TARGET_REF_REQUIRED', '仓库缺少受信 defaultBranch 配置');
+      const verification = await persistGitVerification(req.auth, preflight.repository, {
+        branch: body.branch,
+        targetBranch,
+        headCommitSha: body.headCommitSha,
+      }, reservation);
+      externalVerified = true;
+      const { result } = await completeExternalIdempotency(reservation, async (client) => {
+        // Lock policy before Task to serialize CI enable/disable with ChangeSet finalization.
+        // Both configuration routes use project FOR UPDATE then lock delivery Tasks.
+        const projectPolicy = (
+          await client.query(
+            `SELECT id, ci_required, ci_policy_revision, machine_acceptance_required
+               FROM projects WHERE id = $1 FOR SHARE`,
+            [preflight.task.project_id],
+          )
+        ).rows[0];
+        if (!projectPolicy) throw Errors.notFound('项目', preflight.task.project_id as string);
+        const task = await loadTask(client, taskId, true);
+        if (task.project_id !== projectPolicy.id) {
+          throw Errors.conflict('TASK_PROJECT_CHANGED', '任务所属项目在 Git 验证期间发生变化', { taskId });
+        }
         await assertProjectRole(client, req.auth, task.project_id, 'write');
+        await assertProjectCapability(client, req.auth, task.project_id, 'changeset:create');
+        await assertFeaturesStageEntryAllowed(
+          client, await taskFeatureIds(client, task.id as string), 'development',
+        );
         // 仅租约持有者可提交
         const lease = await getActiveLease(client, task.id);
         if (!lease) throw Errors.leaseExpired(task.id);
@@ -120,30 +483,74 @@ changesetRouter.post(
         if (!snapshot || snapshot.is_stale || !latest || latest.id !== snapshot.id) {
           throw Errors.contextStale(task.id);
         }
-        // 快照中的上游版本必须与当前一致（对抗审核 P1：基于旧版上游的产出不得提交）
-        const snapJson = (snapshot.snapshot_json ?? {}) as Record<string, Record<string, number>>;
+        // 快照中的上游版本必须与当前一致，基于旧版上游的产出不得提交。
+        const snapJson = (snapshot.snapshot_json ?? {}) as Record<string, unknown>;
         for (const [table, key] of [
           ['requirements', 'requirementVersions'],
+          ['features', 'featureVersions'],
           ['design_docs', 'designVersions'],
-          ['contracts', 'contractVersions'],
         ] as const) {
-          for (const [id, version] of Object.entries(snapJson[key] ?? {})) {
+          const versions = (snapJson[key] ?? {}) as Record<string, number>;
+          for (const [id, version] of Object.entries(versions)) {
             const current = (
               await client.query(`SELECT version FROM ${table} WHERE id = $1 AND deleted_at IS NULL`, [id])
             ).rows[0];
             if (!current || current.version !== version) throw Errors.contextStale(task.id);
           }
         }
-        if (body.repositoryId) {
-          const repo = (
-            await client.query(`SELECT id FROM repositories WHERE id = $1 AND project_id = $2`, [
-              body.repositoryId,
-              task.project_id,
-            ])
+        if (snapJson.taskVersion !== task.version) throw Errors.contextStale(task.id);
+        const baselineSnapshots = (snapJson.contractBaselines ?? {}) as Record<
+          string,
+          { baselineId?: string; revisionId?: string; revisionNumber?: number; contentHash?: string }
+        >;
+        for (const [contractId, baseline] of Object.entries(baselineSnapshots)) {
+          const current = (
+            await client.query(
+              `SELECT cb.id, cb.contract_version_id, cb.content_hash, cb.status,
+                      cv.version, c.active_baseline_id, c.status AS contract_status
+                 FROM task_contract_links tcl
+                 JOIN contract_baselines cb ON cb.id = tcl.baseline_id
+                 JOIN contract_versions cv ON cv.id = cb.contract_version_id
+                 JOIN contracts c ON c.id = cb.contract_id AND c.deleted_at IS NULL
+                WHERE tcl.task_id = $1 AND tcl.contract_id = $2 AND tcl.deleted_at IS NULL`,
+              [task.id, contractId],
+            )
           ).rows[0];
-          if (!repo) throw Errors.notFound('仓库', body.repositoryId);
+          if (
+            !current || current.id !== baseline.baselineId || current.contract_version_id !== baseline.revisionId
+            || current.version !== baseline.revisionNumber || current.content_hash !== baseline.contentHash
+            || current.status !== 'active' || current.contract_status !== 'frozen'
+            || current.active_baseline_id !== current.id
+          ) throw Errors.contextStale(task.id);
         }
-        // 超范围默认阻断（对抗审核 P1）：changedAreas 超出任务声明的影响范围 → 409 OUT_OF_SCOPE，
+        const repo = (
+          await client.query(
+            `SELECT id, default_branch FROM repositories WHERE id = $1 AND project_id = $2 AND status = 'active'`,
+            [body.repositoryId, task.project_id],
+          )
+        ).rows[0];
+        if (!repo) throw Errors.notFound('仓库', body.repositoryId);
+        const trustedGit = (
+          await client.query(
+            `SELECT * FROM git_verifications
+              WHERE id = $1 AND repository_id = $2 AND status = 'verified'
+                AND ref_name = $3 AND requested_head_commit_sha = $4
+                AND target_ref_name = $5 AND target_ref_commit_sha IS NOT NULL
+                AND baseline_policy = 'target_ref_merge_base'
+              FOR SHARE`,
+            [
+              verification.row.id,
+              body.repositoryId,
+              `refs/heads/${body.branch}`,
+              body.headCommitSha.toLowerCase(),
+              `refs/heads/${repo.default_branch}`,
+            ],
+          )
+        ).rows[0];
+        if (!trustedGit) {
+          throw Errors.conflict('GIT_VERIFICATION_REQUIRED', 'ChangeSet 必须绑定本次请求的可信 Git 验证结果');
+        }
+        // 超范围默认阻断：changedAreas 超出任务声明的影响范围 -> 409 OUT_OF_SCOPE，
         // 显式 overrideOutOfScope=true 放行（放行时保留原告警行为：timeline warning + out_of_scope 冲突）
         const undeclaredPreview = await computeUndeclaredAreas(client, task.id, body.changedAreas);
         if (undeclaredPreview.length && !body.overrideOutOfScope) {
@@ -152,48 +559,95 @@ changesetRouter.post(
             undeclaredAreas: undeclaredPreview,
           });
         }
+        const taskPathScopes = (
+          await client.query(
+            `SELECT area_key FROM impact_areas
+              WHERE task_id = $1 AND area_type = 'path' AND change_type <> 'read'
+              ORDER BY area_key`,
+            [task.id],
+          )
+        ).rows.map((row) => row.area_key as string);
+        const submittedPathScopes = body.changedAreas
+          .map((raw) => parseAreaString(raw))
+          .filter((area) => area.areaType === 'path')
+          .map((area) => area.areaKey);
+        const changedFiles = Array.isArray(trustedGit.changed_files)
+          ? trustedGit.changed_files.filter((file: unknown): file is string => typeof file === 'string')
+          : [];
+        const scopeEvidence = evaluateChangedFileScopeEvidence({
+          changedFiles,
+          taskPathScopes,
+          submittedPathScopes,
+        });
+        if (!scopeEvidence.valid) {
+          throw Errors.conflict(
+            'OUT_OF_SCOPE',
+            'Git 验证得到的 changedFiles 无法由任务与 ChangeSet 的 path scope 共同证明',
+            { taskId: task.id, ...scopeEvidence },
+          );
+        }
         // 同任务旧的活跃 ChangeSet 置 superseded（04 §6：失败/打回不回流，新提交替代）
         await client.query(
           `UPDATE changesets SET status = 'superseded', updated_at = now()
            WHERE task_id = $1 AND status <> 'superseded'`,
           [task.id],
         );
-        // CI 门（09_CI_INTEGRATION）：开启 CI 的项目，ci_status 是受控枚举——提交即 pending，
-        // 由独立 CI Runner 回调改写，忽略提交者自报值（自报 CI 正是要堵的口子）
-        const ciRequired = (
-          await client.query(`SELECT ci_required FROM projects WHERE id = $1`, [task.project_id])
-        ).rows[0]?.ci_required as boolean;
+        // CI 门（09_CI_INTEGRATION）：开启 CI 的项目提交即 pending，只接受可信 Runner 回写。
+        const ciRequired = projectPolicy.ci_required as boolean;
         const cs = (
           await client.query(
-            `INSERT INTO changesets (project_id, task_id, repository_id, context_snapshot_id, branch,
+            `INSERT INTO changesets
+               (project_id, task_id, repository_id, git_verification_id, context_snapshot_id, branch,
                diff_summary, changed_files, changed_areas, status, ci_status,
                submitted_by_account_id, submitted_by_api_key_id, submitted_by_agent_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'submitted',$9,$10,$11,$12) RETURNING *`,
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'submitted',$10,$11,$12,$13) RETURNING *`,
             [
-              task.project_id, task.id, body.repositoryId ?? null, body.contextSnapshotId, body.branch,
-              body.diffSummary, JSON.stringify(body.changedFiles), JSON.stringify(body.changedAreas),
-              ciRequired ? 'pending' : (body.ciStatus ?? null), req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
+              task.project_id,
+              task.id,
+              body.repositoryId,
+              trustedGit.id,
+              body.contextSnapshotId,
+              body.branch,
+              body.diffSummary,
+              JSON.stringify(trustedGit.changed_files ?? []),
+              JSON.stringify(body.changedAreas),
+              ciRequired ? 'pending' : null,
+              req.auth.accountId,
+              req.auth.apiKeyId,
+              req.auth.agentId,
             ],
           )
         ).rows[0];
         const commits: Array<Record<string, unknown>> = [];
-        for (const c of body.commits) {
+        const verifiedCommits = (trustedGit.commits_json ?? []) as VerifiedGitCommit[];
+        for (const [index, commit] of verifiedCommits.entries()) {
           commits.push(
             (
               await client.query(
-                `INSERT INTO commit_records (changeset_id, repository_id, commit_sha, commit_message, author_name, committed_at)
-                 VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-                [cs.id, body.repositoryId ?? null, c.sha, c.message ?? null, c.authorName ?? null, c.committedAt ?? null],
+                `INSERT INTO commit_records
+                   (changeset_id, repository_id, commit_order, commit_sha,
+                    commit_message, author_name, committed_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+                [
+                  cs.id,
+                  body.repositoryId,
+                  index + 1,
+                  commit.sha,
+                  commit.message ?? null,
+                  commit.authorName ?? null,
+                  commit.committedAt ?? null,
+                ],
               )
             ).rows[0],
           );
         }
-        if (body.pullRequest) {
-          await client.query(
-            `INSERT INTO pull_request_records (changeset_id, provider, url, title) VALUES ($1,$2,$3,$4)`,
-            [cs.id, body.pullRequest.provider ?? null, body.pullRequest.url, body.pullRequest.title ?? null],
-          );
-        }
+        const reviewRound = await openReviewRound(client, req.auth, {
+          projectId: task.project_id,
+          targetType: 'changeset',
+          targetId: cs.id,
+          revisionNumber: 1,
+        });
+        await enqueueRunnerJobsForVerifiedChangeset(client, req.auth, cs.id);
         // 超范围 override 放行：写 warning + out_of_scope 冲突 + timeline（08 §10 原告警行为）
         const undeclaredAreas = await checkOutOfScopeAreas(client, req.auth, task, cs.id, body.changedAreas);
         await client.query(`UPDATE tasks SET status = $2, updated_at = now() WHERE id = $1`, [task.id, target]);
@@ -202,8 +656,16 @@ changesetRouter.post(
           eventType: 'changeset.submitted',
           targetType: 'changeset',
           targetId: cs.id,
-          summary: `任务「${task.title}」提交 ChangeSet（${body.branch}，${body.commits.length} commits）`,
-          payload: { taskId: task.id, branch: body.branch, undeclaredAreas },
+          summary: `任务「${task.title}」提交可信 ChangeSet（${body.branch}，${commits.length} commits）`,
+          payload: {
+            taskId: task.id,
+            branch: body.branch,
+            gitVerificationId: trustedGit.id,
+            headCommitSha: trustedGit.head_commit_sha,
+            diffHash: trustedGit.diff_hash,
+            undeclaredAreas,
+            reviewRoundId: reviewRound.id,
+          },
         });
         await writeTimeline(client, req.auth, {
           projectId: task.project_id,
@@ -215,7 +677,7 @@ changesetRouter.post(
         });
         // 按 07 §8 推导展示状态（初始无测试无评审 → code_reviewing）并联动上游
         let updatedTask = await recomputeDeliveryStatus(client, req.auth, task.id);
-        // 打回循环上限（对抗审核 P1）：同一任务 supersede 次数达上限 → 自动 blocked + critical 升级 Issue
+        // 同一任务 supersede 次数达上限时自动 blocked，并把关联 Issue 升级为 critical。
         const supersededCount = (
           await client.query(
             `SELECT count(*)::int AS n FROM changesets WHERE task_id = $1 AND status = 'superseded'`,
@@ -234,16 +696,20 @@ changesetRouter.post(
           updatedTask = (await client.query(`SELECT * FROM tasks WHERE id = $1`, [task.id])).rows[0];
         }
         return {
-          ...toChangeSet(cs, commits),
+          ...toChangeSet(cs, commits, trustedGit),
+          reviewRound: toReviewRound(reviewRound),
           taskStatus: updatedTask.status,
           escalationIssueId,
           warnings: undeclaredAreas.length
             ? [{ code: 'OUT_OF_SCOPE', message: 'ChangeSet 修改了任务边界外的影响范围', undeclaredAreas }]
             : [],
         };
-      },
-    );
-    res.status(201).json(result);
+      });
+      res.status(201).json(result);
+    } catch (error) {
+      await releaseExternalIdempotency(reservation, !externalVerified).catch(() => undefined);
+      throw error;
+    }
   }),
 );
 
@@ -269,18 +735,29 @@ changesetRouter.get(
     ).rows;
     const commitRows = rows.length
       ? (
-          await getPool().query(`SELECT * FROM commit_records WHERE changeset_id = ANY($1::uuid[]) ORDER BY created_at`, [
-            rows.map((r) => r.id),
-          ])
+          await getPool().query(
+            `SELECT * FROM commit_records
+              WHERE changeset_id = ANY($1::uuid[]) ORDER BY changeset_id, commit_order`,
+            [rows.map((r) => r.id)],
+          )
         ).rows
       : [];
-    const items = rows.map((r) => toChangeSet(r, commitRows.filter((c) => c.changeset_id === r.id)));
+    const verificationRows = rows.length
+      ? (
+          await getPool().query(
+            `SELECT * FROM git_verifications WHERE id = ANY($1::uuid[])`,
+            [rows.map((r) => r.git_verification_id)],
+          )
+        ).rows
+      : [];
+    const items = rows.map((r) => toChangeSet(
+      r,
+      commitRows.filter((commit) => commit.changeset_id === r.id),
+      verificationRows.find((item) => item.id === r.git_verification_id),
+    ));
     res.json(listResponse(items, total, p));
   }),
 );
-
-/** Issue 已了结的状态（07 §11：critical/high 未关闭时任务不能 done）。 */
-const ISSUE_SETTLED_STATUSES = ['closed', 'wont_fix', 'duplicate', 'invalid'];
 
 changesetRouter.post(
   '/tasks/:taskId/complete',
@@ -289,83 +766,22 @@ changesetRouter.post(
     const result = await withTransaction(async (client) => {
       let task = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, task.project_id, 'write');
-      // complete 仅限当前 assignee（租约持有者）或项目 maintainer/owner（对抗审核 T6）
-      if (task.assignee_account_id !== req.auth.accountId) {
-        const member = (
-          await client.query(`SELECT role FROM project_members WHERE project_id = $1 AND account_id = $2`, [
-            task.project_id,
-            req.auth.accountId,
-          ])
-        ).rows[0];
-        if (!member || !['maintainer', 'owner'].includes(member.role)) {
-          throw Errors.forbidden('只有任务当前负责人或项目 maintainer/owner 可以完成任务', { taskId: task.id });
-        }
-      }
+      await assertProjectCapability(client, req.auth, task.project_id, 'task:complete');
+      const acceptanceAssignment = await assertCanCompleteTask(client, task, req.auth);
       // 先按最新证据重算展示状态，再做 complete 裁决（07 §10 / §11）
       task = await recomputeDeliveryStatus(client, req.auth, task.id);
-      const missingConditions: string[] = [];
+      const gate = await evaluateTaskCompletionGate(client, task.id);
+      if (!gate.passed) {
+        throw Errors.invalidState('任务未满足完成条件', {
+          missingConditions: gate.missingConditions,
+          checks: gate.checks,
+          currentStatus: task.status,
+        });
+      }
+      // 交付证据完整后，最终完成仍必须绑定当前有效的 Feature acceptance 批准。
+      await assertTaskFeatureStageApproved(client, task.id as string, 'acceptance');
       const cs = await getActiveChangeset(client, task.id);
-      if (!cs) {
-        missingConditions.push('has_valid_changeset');
-      } else {
-        if (cs.review_status !== 'approved') missingConditions.push('code_review_approved');
-        const cases = await requiredCaseLatestRuns(client, task.id, cs.id);
-        if (!cases.every((c) => c.latest_status === 'passed')) missingConditions.push('required_tests_passed');
-        // 空集不放行（对抗审核 T4）：最新活跃 ChangeSet 上必须至少存在一条 passed TestRun
-        const passedRuns = (
-          await client.query(
-            `SELECT count(*)::int AS n FROM test_runs WHERE changeset_id = $1 AND status = 'passed'`,
-            [cs.id],
-          )
-        ).rows[0].n;
-        if (passedRuns === 0 && !missingConditions.includes('required_tests_passed')) {
-          missingConditions.push('required_tests_passed');
-        }
-        // CI 门（09_CI_INTEGRATION）：开启 CI 的项目，活跃 ChangeSet 最新 CI 结果必须 passed
-        const gates = (
-          await client.query(`SELECT ci_required, machine_acceptance_required FROM projects WHERE id = $1`, [
-            task.project_id,
-          ])
-        ).rows[0];
-        // 机器验收门（10_MACHINE_ACCEPTANCE A3：防人工声明旁路）：required×机器可验用例只认带机器证据的 passed
-        if (gates?.machine_acceptance_required) {
-          const pendingMachine = cases.some(
-            (c) => c.machine_verifiable && !(c.latest_status === 'passed' && c.latest_machine === true),
-          );
-          if (pendingMachine) missingConditions.push('machine_acceptance_passed');
-        }
-        const ciRequired = gates?.ci_required;
-        if (ciRequired) {
-          const latestCi = (
-            await client.query(
-              `SELECT status FROM ci_runs WHERE changeset_id = $1 ORDER BY created_at DESC LIMIT 1`,
-              [cs.id],
-            )
-          ).rows[0];
-          if (latestCi?.status !== 'passed') missingConditions.push('ci_passed');
-        }
-      }
-      // depends_on/blocks 硬依赖任务必须全部 done（对抗审核 T6）
-      const blockingDeps = await client.query(
-        `SELECT d.target_task_id, t.status FROM task_dependencies d
-         JOIN tasks t ON t.id = d.target_task_id AND t.deleted_at IS NULL
-         WHERE d.source_task_id = $1 AND d.relation_type = ANY($2) AND t.status <> 'done'`,
-        [task.id, ['blocks', 'depends_on']],
-      );
-      if (blockingDeps.rows.length) missingConditions.push('hard_dependencies_done');
-      const openIssues = (
-        await client.query(
-          `SELECT count(*)::int AS n FROM issues i
-           JOIN issue_links l ON l.issue_id = i.id AND l.deleted_at IS NULL
-           WHERE l.target_type = 'task' AND l.target_id = $1
-             AND i.severity IN ('critical','high') AND i.status <> ALL($2)`,
-          [task.id, ISSUE_SETTLED_STATUSES],
-        )
-      ).rows[0].n;
-      if (openIssues > 0) missingConditions.push('critical_high_issues_closed');
-      if (missingConditions.length) {
-        throw Errors.invalidState('任务未满足完成条件', { missingConditions, currentStatus: task.status });
-      }
+      if (!cs) throw Errors.invalidState('任务没有活跃 ChangeSet');
       const target = assertTransition('task', task.status as string, 'complete');
       const updated = (
         await client.query(`UPDATE tasks SET status = $2, updated_at = now() WHERE id = $1 RETURNING *`, [
@@ -389,7 +805,12 @@ changesetRouter.post(
         targetType: 'task',
         targetId: task.id as string,
         summary: `任务「${task.title}」完成`,
-        payload: { fromStatus: task.status, toStatus: target, changesetId: cs.id },
+        payload: {
+          fromStatus: task.status,
+          toStatus: target,
+          changesetId: cs.id,
+          acceptanceAssignmentId: acceptanceAssignment?.id ?? null,
+        },
       });
       // 上游推导：feature/requirement 全任务 done → verifying/done
       await recomputeUpstreamStatus(client, req.auth, { taskId: task.id as string });

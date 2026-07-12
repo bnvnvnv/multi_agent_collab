@@ -1,6 +1,6 @@
 /**
  * 轻量 hash 路由（不引 react-router）：解析 location.hash 为 {path, query}。
- * 路由表：#/ 画布主界面、#/login、#/requirements、#/activity、#/keys。
+ * 路由表：#/、#/login、#/graph、#/work、#/requirements、#/planning、#/governance、#/keys。
  */
 import { useEffect, useState } from 'react';
 

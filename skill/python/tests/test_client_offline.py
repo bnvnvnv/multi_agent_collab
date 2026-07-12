@@ -41,6 +41,7 @@ from collab_skill import (  # noqa: E402
     UnauthorizedError,
     ValidationError,
     VersionConflictError,
+    WORK_ASSIGNMENT_KINDS,
     load_config,
 )
 from collab_skill.polling import PollingTimeout, wait_for_action, watch_reviews  # noqa: E402
@@ -120,6 +121,7 @@ class TestErrorMapping(unittest.TestCase):
         (409, "INVALID_STATE_TRANSITION", InvalidStateError),
         (409, "TASK_ALREADY_CLAIMED", TaskAlreadyClaimedError),
         (409, "LEASE_EXPIRED", LeaseExpiredError),
+        (409, "WORK_ASSIGNMENT_LEASE_EXPIRED", LeaseExpiredError),
         (409, "ENVIRONMENT_LEASE_EXPIRED", LeaseExpiredError),
         (409, "CONTEXT_STALE", ContextStaleError),
         (409, "ENVIRONMENT_NOT_AVAILABLE", EnvironmentNotAvailableError),
@@ -191,6 +193,7 @@ class TestHeaders(unittest.TestCase):
         self.assertEqual(headers["x-agent-role"], "developer")
         self.assertIn("x-request-id", headers)
         self.assertEqual(headers["content-type"], "application/json")
+        self.assertEqual(headers["user-agent"], "multi-agent-collab-skill/0.3")
 
     def test_write_gets_auto_idempotency_key(self):
         client, opener = make_client()
@@ -242,6 +245,61 @@ class TestUrlBuilding(unittest.TestCase):
     def test_get_task(self):
         self.check(lambda c: c.get_task("t1"), "GET", "/tasks/t1")
 
+    def test_get_task_gates(self):
+        self.check(lambda c: c.get_task_gates("t1"), "GET", "/tasks/t1/gates")
+
+    def test_create_agent_identity(self):
+        self.check(
+            lambda c: c.create_agent_identity("worker-1", "developer"),
+            "POST", "/agent-identities",
+            {"name": "worker-1", "role": "developer"},
+        )
+
+    def test_create_api_key_uses_explicit_project_allowlist(self):
+        self.check(
+            lambda c: c.create_api_key(
+                "human-key", ["project:read"], ["p1"], "2027-01-01T00:00:00Z",
+            ),
+            "POST", "/api-keys",
+            {
+                "name": "human-key",
+                "scopes": ["project:read"],
+                "projectIds": ["p1"],
+                "expiresAt": "2027-01-01T00:00:00Z",
+            },
+        )
+
+    def test_list_agent_identities(self):
+        self.check(
+            lambda c: c.list_agent_identities(page=2, page_size=10),
+            "GET", "/agent-identities",
+        )
+
+    def test_create_agent_api_key(self):
+        self.check(
+            lambda c: c.create_agent_api_key(
+                "agent1", "worker-key", ["task:*"], ["p1"], "2027-01-01T00:00:00Z",
+            ),
+            "POST", "/agent-identities/agent1/api-keys",
+            {
+                "name": "worker-key",
+                "scopes": ["task:*"],
+                "projectIds": ["p1"],
+                "expiresAt": "2027-01-01T00:00:00Z",
+            },
+        )
+
+    def test_assign_and_list_project_agent_roles(self):
+        self.check(
+            lambda c: c.assign_project_agent_role("p1", "agent1", "developer"),
+            "POST", "/projects/p1/agent-roles",
+            {"agentId": "agent1", "role": "developer"},
+        )
+        self.check(
+            lambda c: c.list_project_agent_roles("p1"),
+            "GET", "/projects/p1/agent-roles",
+        )
+
     def test_claim_task(self):
         self.check(lambda c: c.claim_task("t1"), "POST", "/tasks/t1/claim",
                    {"leaseMinutes": 120})
@@ -255,50 +313,223 @@ class TestUrlBuilding(unittest.TestCase):
     def test_submit_changeset(self):
         opener = self.check(
             lambda c: c.submit_changeset(
-                "t1", "snap1", "repo1", "feat/x", ["abc123"], "did stuff",
-                changed_files=["a.py"], changed_areas=["api:GET /x"], ci_status="passed",
+                "t1", "snap1", "repo1", "feat/x",
+                "0123456789abcdef0123456789abcdef01234567", "did stuff",
+                changed_areas=["api:GET /x"],
+                override_out_of_scope=True,
             ),
             "POST", "/tasks/t1/changesets",
             {
                 "contextSnapshotId": "snap1",
                 "repositoryId": "repo1",
                 "branch": "feat/x",
-                "commits": [{"sha": "abc123"}],
+                "headCommitSha": "0123456789abcdef0123456789abcdef01234567",
                 "diffSummary": "did stuff",
-                "changedFiles": ["a.py"],
                 "changedAreas": ["api:GET /x"],
-                "ciStatus": "passed",
+                "overrideOutOfScope": True,
             },
+        )
+        body = opener.last_body()
+        for removed in ("commits", "changedFiles", "ciStatus", "pullRequest"):
+            self.assertNotIn(removed, body)
+        self.assertIn("idempotency-key", opener.last_headers())
+
+    def test_submit_requirement_for_review(self):
+        self.check(
+            lambda c: c.submit_requirement_for_review("r1"),
+            "POST", "/requirements/r1/submit-review",
+        )
+
+    def test_submit_contract_for_review(self):
+        self.check(
+            lambda c: c.submit_contract_for_review("c1"),
+            "POST", "/contracts/c1/submit-review",
+        )
+
+    def test_submit_feature_stage_review(self):
+        opener = self.check(
+            lambda c: c.submit_feature_stage_review("f1", "design"),
+            "POST", "/features/f1/stages/design/submit-review",
         )
         self.assertIn("idempotency-key", opener.last_headers())
 
-    def test_approve_requirement(self):
-        self.check(lambda c: c.approve_requirement("r1"), "POST", "/requirements/r1/approve")
+    def test_get_feature_stage_review_summary(self):
+        self.check(
+            lambda c: c.get_feature_stage_review_summary("f1", "verification"),
+            "GET", "/features/f1/stages/verification/review-summary",
+        )
+
+    def test_get_feature_stage_gate(self):
+        self.check(
+            lambda c: c.get_feature_stage_gate("f1", "acceptance"),
+            "GET", "/features/f1/stages/acceptance/gate",
+        )
+
+    def test_get_feature_stage_review_context(self):
+        self.check(
+            lambda c: c.get_feature_stage_review_context("round1"),
+            "GET", "/review-rounds/round1/feature-stage-context",
+        )
+
+    def test_remediate_feature_stage_issue(self):
+        self.check(
+            lambda c: c.remediate_feature_stage_issue(
+                "f1", "development", "issue1", "已提交当前实现和代码评审证据",
+            ),
+            "POST", "/features/f1/stages/development/issues/issue1/remediate",
+            {"note": "已提交当前实现和代码评审证据"},
+        )
+
+    def test_verify_feature_stage_issue_remediation(self):
+        self.check(
+            lambda c: c.verify_feature_stage_issue_remediation(
+                "f1", "development", "issue1", "remediation1", True,
+                note="独立复核通过",
+            ),
+            "POST", "/features/f1/stages/development/issues/issue1/verify-remediation",
+            {
+                "remediationId": "remediation1",
+                "passed": True,
+                "note": "独立复核通过",
+            },
+        )
+
+    def test_freeze_design(self):
+        self.check(lambda c: c.freeze_design("d1"), "POST", "/design-docs/d1/freeze")
+
+    def test_create_task_uses_contract_baseline_ids(self):
+        self.check(
+            lambda c: c.create_task(
+                "p1", ["r1"], ["f1"], ["d1"], "task", "goal",
+                {"inScope": ["src"], "outOfScope": []},
+                [{"areaType": "api", "areaKey": "GET:/x", "changeType": "create"}],
+                ["done"], contract_baseline_ids=["baseline-1"],
+            ),
+            "POST", "/tasks",
+            {"contractLinks": [{"contractBaselineId": "baseline-1"}]},
+        )
+
+    def test_direct_approve_methods_removed(self):
+        for name in ("approve_requirement", "approve_design", "approve_task"):
+            self.assertFalse(hasattr(CollabClient, name), name)
 
     def test_freeze_contract(self):
         self.check(lambda c: c.freeze_contract("c1"), "POST", "/contracts/c1/freeze")
 
+    def test_get_contract_baseline(self):
+        self.check(
+            lambda c: c.get_contract_baseline("baseline1"),
+            "GET", "/contract-baselines/baseline1",
+        )
+
+    def test_list_claimable_tasks_uses_claim_gate_endpoint(self):
+        client, opener = make_client()
+        client.list_claimable_tasks("p1", page=2, page_size=50)
+        self.assertEqual(
+            opener.last.full_url,
+            BASE + "/agent/tasks/claimable?projectId=p1&page=2&pageSize=50",
+        )
+
+    def test_work_queue_claim_complete_and_release(self):
+        client, opener = make_client()
+        client.get_work_queue("p1", work_types=["analysis", "design"], readiness=["ready"])
+        self.assertEqual(
+            opener.last.full_url,
+            BASE + "/agent/work-queue?projectId=p1&types=analysis%2Cdesign&readiness=ready",
+        )
+        claim_opener = self.check(
+            lambda c: c.claim_next_work("p1", target_id="target1"),
+            "POST", "/agent/work-queue/claim-next",
+            {"projectId": "p1", "targetId": "target1"},
+        )
+        self.assertNotIn("assignmentKind", claim_opener.last_body())
+        self.check(
+            lambda c: c.complete_work_assignment("assignment1"),
+            "POST", "/agent/work-queue/assignments/assignment1/complete",
+        )
+        self.check(
+            lambda c: c.heartbeat_work_assignment("assignment1", lease_minutes=45),
+            "POST", "/agent/work-queue/assignments/assignment1/heartbeat",
+            {"leaseMinutes": 45},
+        )
+        self.check(
+            lambda c: c.release_work_assignment("assignment1"),
+            "POST", "/agent/work-queue/assignments/assignment1/release",
+        )
+
+    def test_work_assignment_kinds_are_exact_and_locally_validated(self):
+        self.assertEqual(
+            WORK_ASSIGNMENT_KINDS,
+            (
+                "task_test",
+                "verification_stage_close",
+                "acceptance_stage_close",
+                "task_complete",
+            ),
+        )
+        claim = {
+            "item": {"extra": {"assignmentKind": "verification_stage_close"}},
+            "claim": {"kind": "assignment", "assignmentId": "assignment1"},
+        }
+        self.assertIs(
+            CollabClient.require_work_assignment_kind(claim, "verification_stage_close"),
+            claim,
+        )
+        item = {"extra": {"assignmentKind": "task_test"}}
+        self.assertIs(CollabClient.require_work_assignment_kind(item, "task_test"), item)
+        with self.assertRaisesRegex(ValueError, "kind mismatch"):
+            CollabClient.require_work_assignment_kind(claim, "acceptance_stage_close")
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            CollabClient.require_work_assignment_kind(claim, "other")
+
     def test_get_context_package(self):
         self.check(lambda c: c.get_context_package("t1"), "GET", "/agent/tasks/t1/context-package")
 
-    def test_get_next_actions_query(self):
-        # 带 task_id：按 OpenAPI/后端实现走 per-task 路径
+    def test_get_next_actions_accepts_positional_task_id(self):
         client, opener = make_client()
-        client.get_next_actions(project_id="p1", task_id="t1")
+        client.get_next_actions("t1")
         self.assertEqual(opener.last.full_url, BASE + "/agent/tasks/t1/next-actions")
-        # 只带 project_id：按 SKILL.md 形态走查询参数
-        client2, opener2 = make_client()
-        client2.get_next_actions(project_id="p1")
-        full = opener2.last.full_url
-        self.assertTrue(full.startswith(BASE + "/agent/tasks/next-actions?"))
-        self.assertIn("projectId=p1", full)
+
+    def test_get_current_review_round(self):
+        client, opener = make_client()
+        client.get_current_review_round("contract", "c1")
+        self.assertEqual(
+            opener.last.full_url,
+            BASE + "/review-rounds/current?targetType=contract&targetId=c1",
+        )
+
+    def test_get_current_feature_review_round_includes_target_stage(self):
+        client, opener = make_client()
+        client.get_current_review_round("feature", "f1", target_stage="design")
+        self.assertEqual(
+            opener.last.full_url,
+            BASE + "/review-rounds/current?targetType=feature&targetId=f1&targetStage=design",
+        )
+
+    def test_list_reviews_omits_unset_target_stage(self):
+        client, opener = make_client()
+        client.list_reviews("changeset", "cs1", 2, 10)
+        self.assertEqual(
+            opener.last.full_url,
+            BASE + "/reviews?targetType=changeset&targetId=cs1&page=2&pageSize=10",
+        )
+
+    def test_list_feature_reviews_includes_target_stage(self):
+        client, opener = make_client()
+        client.list_reviews(
+            "feature", "f1", target_stage="verification", page=3, page_size=50,
+        )
+        self.assertEqual(
+            opener.last.full_url,
+            BASE
+            + "/reviews?targetType=feature&targetId=f1&targetStage=verification&page=3&pageSize=50",
+        )
 
     def test_submit_review(self):
         self.check(
-            lambda c: c.submit_review("changeset", "cs1", 1, "approved", comments="LGTM"),
+            lambda c: c.submit_review("round1", "approved", comments="LGTM"),
             "POST", "/reviews",
-            {"targetType": "changeset", "targetId": "cs1", "targetVersion": 1,
-             "status": "approved", "comments": "LGTM"},
+            {"reviewRoundId": "round1", "status": "approved", "comments": "LGTM"},
         )
 
     def test_submit_review_result_alias(self):
@@ -340,12 +571,82 @@ class TestUrlBuilding(unittest.TestCase):
              "links": [{"targetType": "task", "targetId": "t1"}]},
         )
 
-    def test_verify_issue_body(self):
+    def test_resolve_issue_binds_verified_changeset(self):
         self.check(
-            lambda c: c.verify_issue("i1", False, note="还是坏的"),
-            "POST", "/issues/i1/verify",
-            {"passed": False, "note": "还是坏的"},
+            lambda c: c.resolve_issue("i1", "修复竞态", fixed_changeset_id="cs1"),
+            "POST", "/issues/i1/resolve",
+            {"resolution": "修复竞态", "fixedChangesetId": "cs1"},
         )
+
+    def test_resolve_issue_accepts_evidence_refs(self):
+        opener = self.check(
+            lambda c: c.resolve_issue(
+                "i1", "配置已校正",
+                evidence_refs=[{"type": "git_verification", "id": "gv1"}],
+            ),
+            "POST", "/issues/i1/resolve",
+            {"evidenceRefs": [{"type": "git_verification", "id": "gv1"}]},
+        )
+        self.assertNotIn("fixedChangesetId", opener.last_body())
+
+    def test_verify_issue_body_includes_evidence(self):
+        self.check(
+            lambda c: c.verify_issue(
+                "i1", False, [{"type": "test_run", "id": "tr1"}], note="还是坏的",
+            ),
+            "POST", "/issues/i1/verify",
+            {"passed": False, "note": "还是坏的",
+             "evidenceRefs": [{"type": "test_run", "id": "tr1"}]},
+        )
+
+    def test_trusted_runner_workflow_methods(self):
+        self.check(
+            lambda c: c.create_trusted_runner(
+                "p1", "runner-1", ["ci"], "key-1", "PUBLIC PEM",
+                "2027-01-01T00:00:00Z", "runner-key", "2027-01-01T00:00:00Z",
+            ),
+            "POST", "/projects/p1/trusted-runners",
+            {"name": "runner-1", "capabilities": ["ci"]},
+        )
+        self.check(lambda c: c.list_trusted_runners("p1"), "GET", "/projects/p1/trusted-runners")
+        self.check(lambda c: c.revoke_trusted_runner("runner1"), "DELETE", "/trusted-runners/runner1")
+        self.check(
+            lambda c: c.claim_runner_job(lease_seconds=600),
+            "POST", "/runner-jobs/claim", {"leaseSeconds": 600},
+        )
+        self.check(
+            lambda c: c.heartbeat_runner_job("job1", lease_seconds=600),
+            "POST", "/runner-jobs/job1/heartbeat", {"leaseSeconds": 600},
+        )
+        self.check(
+            lambda c: c.complete_runner_job("job1", "key-1", {"version": 1}, "signature"),
+            "POST", "/runner-jobs/job1/complete",
+            {"keyId": "key-1", "payload": {"version": 1}, "signature": "signature"},
+        )
+
+    def test_issue_workflow_rejects_missing_or_invalid_evidence(self):
+        client, opener = make_client()
+        with self.assertRaises(ValueError):
+            client.resolve_issue("i1", "修好了")
+        with self.assertRaises(ValueError):
+            client.verify_issue("i1", True, [])
+        with self.assertRaises(ValueError):
+            client.verify_issue("i1", True, [{"type": "log", "id": "e1"}])
+        self.assertEqual(opener.requests, [])
+
+    def test_close_issue_risk_adjudication_requires_note(self):
+        client, opener = make_client()
+        with self.assertRaises(ValueError):
+            client.close_issue("i1", reason="wont_fix")
+        self.assertEqual(opener.requests, [])
+        self.check(
+            lambda c: c.close_issue("i1", reason="duplicate", note="与 ISS-2 根因相同"),
+            "POST", "/issues/i1/close",
+            {"reason": "duplicate", "note": "与 ISS-2 根因相同"},
+        )
+
+    def test_close_verified_issue_needs_no_risk_reason(self):
+        self.check(lambda c: c.close_issue("i1"), "POST", "/issues/i1/close")
 
     def test_none_fields_removed_from_body(self):
         client, opener = make_client()
@@ -476,6 +777,7 @@ class TestRedaction(unittest.TestCase):
         with self.assertRaises(ValidationError) as ctx:
             client.get_me()
         text = str(ctx.exception)
+        self.assertEqual(ctx.exception.http_status, 400)
         self.assertNotIn(KEY, text)
         self.assertIn("mac_***", text)
         self.assertNotIn(KEY, json.dumps(ctx.exception.details))

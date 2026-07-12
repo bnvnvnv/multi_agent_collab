@@ -450,13 +450,17 @@ open
 | 当前状态 | 触发动作/条件 | 目标状态 |
 |---|---|---|
 | open | 负责人开始修复 | fixing |
-| fixing | 修复完成，等待验证 | resolved |
-| resolved | 验证通过 | verified |
-| resolved | 验证不通过 | open |
-| verified | 关闭并记录验证证据 | closed |
-| open / fixing | 判定不修复 | wont_fix |
-| open / fixing | 判定重复 | duplicate |
-| open / fixing | 判定无效 | invalid |
+| open / fixing | 修复声明绑定已验证 ChangeSet 或可信证据 | resolved |
+| resolved | 独立复验通过，且绑定当前修复后的可信执行证据 | verified |
+| resolved | 独立复验不通过，且绑定当前修复后的可信执行证据 | open |
+| verified | 当前修复存在 trusted passed verification | closed |
+| open / fixing | 治理角色以非空理由接受不修复风险 | wont_fix |
+| open / fixing | 治理角色以非空理由确认重复并接受风险 | duplicate |
+| open / fixing | 治理角色以非空理由确认无效并接受风险 | invalid |
+
+普通 Requirement、DesignDoc、Contract、Task 的 Review Issue 使用同一主链路，但由后续更高版本的
+不可变 Revision 和独立 approved Review 在一个事务内生成 Resolution、Verification 与三个状态事件，
+最终关闭旧 Issue。新一轮仍被打回时不得关闭旧 Issue；Feature 阶段聚合评审仍使用阶段快照整改协议。
 
 ## 10. ChangeRequest 状态机
 

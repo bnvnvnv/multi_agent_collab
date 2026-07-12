@@ -6,6 +6,7 @@ import { assertProjectRole, requireScope, type AuthContext } from '../../common/
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { writeTimeline } from '../../common/infra.js';
+import { repositoryPathScopeCoversScope, repositoryPathScopesOverlap } from '../../common/path-scope.js';
 
 export const conflictRouter = Router();
 
@@ -22,12 +23,12 @@ const CONFLICT_ACTIVE_TASK_STATUSES = [
  * 影响范围重叠判断（08 §7）：非 path 精确匹配；path 支持目录通配（src/a/* 覆盖 src/a/b/*）。
  */
 export function areaOverlaps(areaType: string, a: string, b: string): boolean {
-  if (a === b) return true;
-  if (areaType !== 'path') return false;
-  const toPrefix = (s: string) => (s.endsWith('*') ? s.slice(0, -1) : `${s}/`);
-  const pa = toPrefix(a);
-  const pb = toPrefix(b);
-  return pa.startsWith(pb) || pb.startsWith(pa);
+  return areaType === 'path' ? repositoryPathScopesOverlap(a, b) : a === b;
+}
+
+/** Directional ChangeSet scope check: the task declaration must contain the submitted area. */
+export function areaCovers(areaType: string, declared: string, submitted: string): boolean {
+  return areaType === 'path' ? repositoryPathScopeCoversScope(declared, submitted) : declared === submitted;
 }
 
 /**
@@ -153,12 +154,16 @@ export async function computeUndeclaredAreas(
 ): Promise<string[]> {
   if (!changedAreas.length) return [];
   const declared = (
-    await client.query(`SELECT area_type, area_key FROM impact_areas WHERE task_id = $1`, [taskId])
+    await client.query(`SELECT area_type, area_key, change_type FROM impact_areas WHERE task_id = $1`, [taskId])
   ).rows;
   const undeclared: string[] = [];
   for (const raw of changedAreas) {
     const { areaType, areaKey } = parseAreaString(raw);
-    const matched = declared.some((d) => d.area_type === areaType && areaOverlaps(areaType, areaKey, d.area_key));
+    const matched = declared.some(
+      (d) => d.change_type !== 'read'
+        && d.area_type === areaType
+        && areaCovers(areaType, d.area_key, areaKey),
+    );
     if (!matched) undeclared.push(raw);
   }
   return undeclared;

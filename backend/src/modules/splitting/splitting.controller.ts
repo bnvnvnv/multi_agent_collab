@@ -1,13 +1,15 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { getPool, withTransaction } from '../../database/db.js';
-import { requireScope, assertProjectRole, type AuthContext } from '../../common/auth.js';
+import { requireScope, assertProjectCapability, assertProjectRole } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
+import { parseRepositoryPathScope } from '../../common/path-scope.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { detectConflicts } from '../conflict/conflict.controller.js';
-import type pg from 'pg';
+import { assertFeatureStageEntryAllowed } from '../review/feature-stage-review.js';
+import { writeTaskVersionSnapshot } from '../task/task.controller.js';
 
 export const splittingRouter = Router();
 
@@ -16,12 +18,22 @@ export const splittingRouter = Router();
  * 拆分建议 / 复杂度评估 / 优先级公式（v0.2 归一化版）/ 依赖图 / 拆分质量检查 / 任务模板。
  */
 
-const impactAreaSchema = z.object({
-  areaType: z.enum(['api', 'class', 'table', 'page', 'job', 'config', 'path']),
-  areaKey: z.string().min(1),
-  changeType: z.enum(['create', 'modify', 'delete', 'read']).default('modify'),
-  description: z.string().optional(),
-});
+const impactAreaSchema = z
+  .object({
+    areaType: z.enum(['api', 'class', 'table', 'page', 'job', 'config', 'path']),
+    areaKey: z.string().min(1),
+    changeType: z.enum(['create', 'modify', 'delete', 'read']).default('modify'),
+    description: z.string().optional(),
+  })
+  .superRefine((area, context) => {
+    if (area.areaType === 'path' && !parseRepositoryPathScope(area.areaKey)) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['areaKey'],
+        message: 'path ImpactArea 必须是安全的仓库相对路径，且只能使用末尾 /*、/** 或 * 通配',
+      });
+    }
+  });
 type ImpactAreaInput = z.infer<typeof impactAreaSchema>;
 
 // ---------- 1. 拆分建议（09 §2） ----------
@@ -63,7 +75,116 @@ function makeDraft(input: {
   };
 }
 
-/** 契约类型 → 任务草案（09 §2.1 通用拆分规则）。 */
+type DataContractCategory = 'database' | 'document';
+type IntegrationContractCategory = 'external' | 'cli' | 'local' | 'generic';
+
+function normalizedLabel(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  return value
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function labelsFrom(schema: Record<string, unknown>, keys: string[]): string[] {
+  return keys.map((key) => normalizedLabel(schema[key])).filter((value): value is string => !!value);
+}
+
+function nestedLabels(schema: Record<string, unknown>, keys: string[]): string[] {
+  const labels = labelsFrom(schema, keys);
+  for (const containerKey of ['storage', 'persistence', 'transport', 'integration']) {
+    const container = schema[containerKey];
+    if (container && typeof container === 'object' && !Array.isArray(container)) {
+      labels.push(...labelsFrom(container as Record<string, unknown>, keys));
+    }
+  }
+  return labels;
+}
+
+function hasOwn(schema: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(schema, key);
+}
+
+const DOCUMENT_LABELS = new Set([
+  'json', 'json_document', 'json_schema', 'document', 'manifest', 'payload', 'message', 'event', 'file',
+]);
+const DATABASE_LABELS = new Set([
+  'database', 'db', 'relational', 'sql', 'table', 'postgres', 'postgresql', 'mysql', 'mariadb', 'sqlite',
+  'oracle', 'sql_server',
+]);
+const CLI_LABELS = new Set(['cli', 'command_line', 'commandline', 'terminal', 'shell']);
+const LOCAL_LABELS = new Set(['local', 'in_process', 'inprocess', 'library', 'module', 'filesystem', 'process']);
+const EXTERNAL_LABELS = new Set([
+  'external', 'remote', 'third_party', 'thirdparty', 'http', 'https', 'rest', 'soap', 'grpc', 'webhook',
+  'sftp', 'mqtt', 'amqp', 'kafka',
+]);
+
+function hasLabel(labels: string[], candidates: Set<string>): boolean {
+  return labels.some((label) => candidates.has(label));
+}
+
+function classifyDataContract(schema: Record<string, unknown>): DataContractCategory {
+  const primaryLabels = labelsFrom(schema, ['category', 'kind', 'subtype', 'dataType', 'data_type']);
+  if (hasLabel(primaryLabels, DOCUMENT_LABELS)) return 'document';
+  if (hasLabel(primaryLabels, DATABASE_LABELS)) return 'database';
+
+  const storageLabels = nestedLabels(schema, [
+    'storage', 'storageType', 'storage_type', 'persistenceType', 'persistence_type', 'engine', 'dialect', 'type',
+  ]);
+  if (hasLabel(storageLabels, DATABASE_LABELS)) return 'database';
+
+  const explicitTable = ['table', 'tableName', 'table_name', 'ddl', 'migration', 'migrations', 'database']
+    .some((key) => hasOwn(schema, key));
+  const explicitTables = Array.isArray(schema.tables) && schema.tables.length > 0;
+  const relationalShape = hasOwn(schema, 'columns')
+    && ['primaryKey', 'primary_key', 'foreignKeys', 'foreign_keys', 'indexes'].some((key) => hasOwn(schema, key));
+  if (explicitTable || explicitTables || relationalShape) return 'database';
+
+  // JSON Schema / document contracts and ambiguous data contracts stay local. A database migration
+  // is too destructive to infer from contract_type=data alone.
+  return 'document';
+}
+
+function classifyIntegrationContract(schema: Record<string, unknown>): IntegrationContractCategory {
+  const primaryLabels = labelsFrom(schema, [
+    'category', 'kind', 'subtype', 'integrationType', 'integration_type', 'scope', 'mode',
+  ]);
+  if (hasLabel(primaryLabels, CLI_LABELS)) return 'cli';
+  if (hasLabel(primaryLabels, LOCAL_LABELS)) return 'local';
+  if (hasLabel(primaryLabels, EXTERNAL_LABELS)) return 'external';
+
+  const cliShape = ['entrypoint', 'argv', 'stdin', 'stdout', 'stderr', 'exitCodes', 'exit_codes', 'invocation', 'executable']
+    .some((key) => hasOwn(schema, key));
+  if (cliShape) return 'cli';
+  if (schema.local === true || schema.network === false) return 'local';
+
+  const transportLabels = nestedLabels(schema, ['protocol', 'transport', 'transportType', 'transport_type', 'type']);
+  const remoteUrl = ['baseUrl', 'base_url', 'endpointUrl', 'endpoint_url', 'webhookUrl', 'webhook_url', 'remoteSystem']
+    .some((key) => hasOwn(schema, key));
+  const absoluteEndpoint = ['endpoint', 'url'].some((key) =>
+    typeof schema[key] === 'string' && /^[a-z][a-z0-9+.-]*:\/\//i.test(schema[key] as string),
+  );
+  if (schema.external === true || remoteUrl || absoluteEndpoint || hasLabel(transportLabels, EXTERNAL_LABELS)) {
+    return 'external';
+  }
+  return 'generic';
+}
+
+function databaseResource(schema: Record<string, unknown>, fallback: string): string {
+  for (const key of ['table', 'tableName', 'table_name']) {
+    if (typeof schema[key] === 'string' && (schema[key] as string).trim()) return (schema[key] as string).trim();
+  }
+  const first = Array.isArray(schema.tables) ? schema.tables[0] : null;
+  if (typeof first === 'string' && first.trim()) return first.trim();
+  if (first && typeof first === 'object' && typeof (first as Record<string, unknown>).name === 'string') {
+    return ((first as Record<string, unknown>).name as string).trim() || fallback;
+  }
+  return fallback;
+}
+
+/** 契约类型 + schema/category 语义 → 任务草案（09 §2.1 通用拆分规则）。 */
 function draftFromContract(c: Record<string, unknown>): TaskDraft {
   const name = c.name as string;
   const schema = (c.schema_json ?? {}) as Record<string, unknown>;
@@ -79,15 +200,27 @@ function draftFromContract(c: Record<string, unknown>): TaskDraft {
         reasoning: 'api 契约 → 独立接口任务',
       });
     }
-    case 'data':
+    case 'data': {
+      if (classifyDataContract(schema) === 'database') {
+        const resource = databaseResource(schema, name);
+        return makeDraft({
+          taskName: `实现表结构「${resource}」`,
+          description: `按数据契约「${name}」创建/变更表结构与迁移脚本`,
+          inScope: [`${resource} 表结构与迁移脚本`], outOfScope: ['业务逻辑改造'],
+          complexity: 'simple', hours: 3,
+          impactAreas: [{ areaType: 'table', areaKey: resource, changeType: 'create' }],
+          reasoning: 'data 契约包含明确数据库/表结构信号 → 表结构/迁移任务',
+        });
+      }
       return makeDraft({
-        taskName: `实现表结构「${name}」`,
-        description: `按数据契约「${name}」创建/变更表结构与迁移脚本`,
-        inScope: [`${name} 表结构与迁移脚本`], outOfScope: ['业务逻辑改造'],
-        complexity: 'simple', hours: 3,
-        impactAreas: [{ areaType: 'table', areaKey: name, changeType: 'create' }],
-        reasoning: 'data 契约 → 表结构/迁移任务',
+        taskName: `实现数据模型「${name}」`,
+        description: `按数据契约「${name}」实现本地数据结构、解析、校验与序列化`,
+        inScope: [`${name} 数据模型与校验`], outOfScope: ['数据库表结构与迁移', '外部系统集成'],
+        complexity: 'simple', hours: 4,
+        impactAreas: [{ areaType: 'class', areaKey: `${name}Schema`, changeType: 'create' }],
+        reasoning: 'data 契约无关系数据库信号 → 本地文档/消息数据模型任务',
       });
+    }
     case 'page':
       return makeDraft({
         taskName: `实现页面「${name}」`,
@@ -106,18 +239,50 @@ function draftFromContract(c: Record<string, unknown>): TaskDraft {
         impactAreas: [{ areaType: 'job', areaKey: name, changeType: 'create' }],
         reasoning: 'job 契约 → 定时任务',
       });
-    default: // integration
+    default: { // integration
+      const category = classifyIntegrationContract(schema);
+      if (category === 'external') {
+        return makeDraft({
+          taskName: `实现联调「${name}」`,
+          description: `按集成契约「${name}」实现外部系统对接与联调验证`,
+          inScope: [`${name} 集成客户端与配置`], outOfScope: ['对方系统内部实现'],
+          complexity: 'medium', hours: 6,
+          impactAreas: [
+            { areaType: 'class', areaKey: `${name}Client`, changeType: 'create' },
+            { areaType: 'config', areaKey: 'application.yml', changeType: 'modify' },
+          ],
+          reasoning: 'integration 契约包含明确远程系统/网络传输信号 → 外部联调任务',
+        });
+      }
+      if (category === 'cli') {
+        return makeDraft({
+          taskName: `实现命令行边界「${name}」`,
+          description: `按集成契约「${name}」实现本地 CLI 入口、参数、输入输出与退出码语义`,
+          inScope: [`${name} CLI 边界实现`], outOfScope: ['外部系统客户端', '网络与应用配置'],
+          complexity: 'medium', hours: 5,
+          impactAreas: [{ areaType: 'class', areaKey: `${name}Command`, changeType: 'create' }],
+          reasoning: 'integration 契约包含 entrypoint/argv/stdio 等 CLI 信号 → 本地命令行边界任务',
+        });
+      }
+      if (category === 'local') {
+        return makeDraft({
+          taskName: `实现本地集成「${name}」`,
+          description: `按集成契约「${name}」实现进程内或本地系统边界与验证`,
+          inScope: [`${name} 本地集成边界`], outOfScope: ['外部系统客户端', '网络与应用配置'],
+          complexity: 'medium', hours: 5,
+          impactAreas: [{ areaType: 'class', areaKey: `${name}Adapter`, changeType: 'create' }],
+          reasoning: 'integration 契约明确标记 local/in-process → 本地集成任务',
+        });
+      }
       return makeDraft({
-        taskName: `实现联调「${name}」`,
-        description: `按集成契约「${name}」实现外部系统对接与联调验证`,
-        inScope: [`${name} 集成客户端与配置`], outOfScope: ['对方系统内部实现'],
-        complexity: 'medium', hours: 6,
-        impactAreas: [
-          { areaType: 'class', areaKey: `${name}Client`, changeType: 'create' },
-          { areaType: 'config', areaKey: 'application.yml', changeType: 'modify' },
-        ],
-        reasoning: 'integration 契约 → 联调任务',
+        taskName: `实现集成边界「${name}」`,
+        description: `按集成契约「${name}」实现已声明的系统边界与契约验证`,
+        inScope: [`${name} 集成边界实现`], outOfScope: ['未声明的外部客户端与运行配置'],
+        complexity: 'medium', hours: 5,
+        impactAreas: [{ areaType: 'class', areaKey: `${name}Adapter`, changeType: 'create' }],
+        reasoning: 'integration 契约缺少远程系统信号 → 保守生成中性集成边界任务',
       });
+    }
   }
 }
 
@@ -200,7 +365,7 @@ splittingRouter.post(
     if (!design) throw Errors.notFound('设计文档', pathParam(req, 'designDocId'));
     await assertProjectRole(getPool(), req.auth, design.project_id, 'read');
 
-    // 优先读 structured_json 的 impact 信息；无结构化数据则按契约类型生成通用拆分
+    // 优先读 structured_json 的 impact 信息；无结构化数据则按契约类型和 schema/category 语义拆分
     let strategy: string;
     let drafts: TaskDraft[];
     const fromStructured = draftsFromStructured((design.structured_json ?? {}) as Record<string, unknown>);
@@ -216,7 +381,7 @@ splittingRouter.post(
         )
       ).rows;
       drafts = contracts.map(draftFromContract);
-      // data 契约是其他任务的前置（迁移先行）
+      // 只有真实 table 草案是其他实现任务的前置（迁移先行）
       const dataNames = drafts.filter((d) => d.impactAreas.some((a) => a.areaType === 'table')).map((d) => d.taskName);
       for (const d of drafts) {
         if (!d.impactAreas.some((a) => a.areaType === 'table') && dataNames.length) {
@@ -224,8 +389,9 @@ splittingRouter.post(
           d.suggestedDependencies = dataNames;
         }
       }
-      strategy = contracts.some((c) => c.contract_type === 'api') ? 'by_api'
-        : contracts.some((c) => c.contract_type === 'data') ? 'by_data'
+      strategy = drafts.some((d) => d.impactAreas.some((a) => a.areaType === 'api')) ? 'by_api'
+        : drafts.some((d) => d.impactAreas.some((a) => a.areaType === 'table')) ? 'by_data'
+        : drafts.some((d) => d.impactAreas.some((a) => a.areaType === 'page')) ? 'by_page'
         : 'by_feature';
       if (!drafts.length) {
         drafts = [
@@ -700,31 +866,6 @@ function applyVars(template: string, variables: Record<string, string>): string 
   return template.replace(/\{(\w+)\}/g, (_, key: string) => variables[key] ?? `{${key}}`);
 }
 
-async function writeTaskVersionSnapshot(
-  client: pg.PoolClient,
-  row: Record<string, unknown>,
-  auth: AuthContext,
-  changeSummary: string,
-): Promise<void> {
-  await client.query(
-    `INSERT INTO task_versions (task_id, version, markdown_snapshot, structured_json_snapshot,
-       change_summary, created_by_account_id, created_by_api_key_id, created_by_agent_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-    [
-      row.id, row.version, row.markdown,
-      JSON.stringify({
-        structuredJson: row.structured_json ?? {},
-        goal: row.goal,
-        boundary: row.boundary_json ?? {},
-        completionCriteria: row.completion_criteria ?? [],
-        testRequirements: row.test_requirements_json ?? [],
-        deliverables: row.deliverables_json ?? [],
-      }),
-      changeSummary, auth.accountId, auth.apiKeyId, auth.agentId,
-    ],
-  );
-}
-
 splittingRouter.post(
   '/tasks/from-template',
   h(async (req, res) => {
@@ -754,6 +895,8 @@ splittingRouter.post(
         ).rows[0];
         if (!feature) throw Errors.notFound('功能点', body.featureId);
         await assertProjectRole(client, req.auth, feature.project_id, 'write');
+        await assertProjectCapability(client, req.auth, feature.project_id, 'task:create');
+        await assertFeatureStageEntryAllowed(client, feature.id as string, 'development');
 
         const goal = applyVars(template.goal_template as string, body.variables);
         const boundaryTemplate = (template.boundary_template ?? {}) as { inScope?: string[]; outOfScope?: string[] };
@@ -764,11 +907,17 @@ splittingRouter.post(
         const completionCriteria = ((template.completion_criteria_template ?? []) as string[]).map((s) =>
           applyVars(s, body.variables),
         );
-        const impactAreas = ((template.impact_area_hints ?? []) as Array<Record<string, string>>).map((a) => ({
-          areaType: a.areaType,
-          areaKey: applyVars(a.areaKey ?? '', body.variables),
-          changeType: a.changeType ?? 'modify',
-        }));
+        const impactAreas = ((template.impact_area_hints ?? []) as Array<Record<string, string>>).map((area) => {
+          const parsed = impactAreaSchema.safeParse({
+            areaType: area.areaType,
+            areaKey: applyVars(area.areaKey ?? '', body.variables),
+            changeType: area.changeType ?? 'modify',
+          });
+          if (!parsed.success) {
+            throw Errors.validation('任务模板包含无效的 ImpactArea', { issues: parsed.error.issues });
+          }
+          return parsed.data;
+        });
         const title = applyVars(`${template.name}: ${goal}`, body.variables);
 
         const row = (
@@ -785,7 +934,6 @@ splittingRouter.post(
             ],
           )
         ).rows[0];
-        await writeTaskVersionSnapshot(client, row, req.auth, `基于模板 ${template.key} 创建任务契约`);
         await client.query(`INSERT INTO feature_tasks (feature_id, task_id) VALUES ($1,$2)`, [feature.id, row.id]);
         for (const area of impactAreas) {
           if (!area.areaKey) continue;
@@ -794,6 +942,7 @@ splittingRouter.post(
             [feature.project_id, row.id, area.areaType, area.areaKey, area.changeType],
           );
         }
+        await writeTaskVersionSnapshot(client, row, req.auth, `基于模板 ${template.key} 创建任务契约`);
         await writeTimeline(client, req.auth, {
           projectId: feature.project_id,
           eventType: 'task.created',

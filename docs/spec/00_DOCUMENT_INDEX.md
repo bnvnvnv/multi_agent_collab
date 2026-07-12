@@ -1,12 +1,12 @@
 # 00_DOCUMENT_INDEX — 文档列表
 
-版本：v0.1
+版本：v0.3
 
 ## 根目录
 
 | 文件 | 用途 |
 |---|---|
-| `AGENTS.md` | 本地 Agents 的最高优先级执行规则 |
+| `../../AGENTS.md` | 仓库根目录中的本地 Agents 最高优先级执行规则（唯一真源） |
 | `00_START_HERE.md` | 文档包使用说明和推荐阅读顺序 |
 | `00_DOCUMENT_INDEX.md` | 本文件，完整文档列表 |
 | `manifest.json` | 机器可读文档清单 |
@@ -49,6 +49,8 @@
 | `06_AGENT_CONTEXT_API.md` | Agent 上下文包接口规范 |
 | `07_STATE_TRANSITION_RULES.md` | 服务端状态流转规则 |
 | `08_CONFLICT_DETECTION.md` | 影响范围和冲突检测设计 |
+| `09_CI_INTEGRATION.md` | 可信 Runner、Runner Job 与签名 Attestation 规范 |
+| `10_MACHINE_ACCEPTANCE.md` | 契约驱动的可信机器验收规范 |
 
 ## 04_frontend
 
@@ -58,6 +60,7 @@
 | `02_CANVAS_INTERACTION_SPEC.md` | 无限画布交互规范 |
 | `03_NODE_VISUAL_SPEC.md` | 节点颜色、Q 版小人和状态表现 |
 | `04_FRONTEND_COMPONENTS.md` | 前端组件拆分 |
+| `05_UI_DESIGN_SYSTEM.md` | UI token、信息架构、响应式、可访问性和发布门禁 |
 
 ## 05_agent_skill
 
@@ -104,6 +107,8 @@
 | `02_LOCAL_DEVELOPMENT_GUIDE.md` | 本地开发说明 |
 | `03_BACKUP_AND_RECOVERY.md` | 备份恢复 |
 | `04_RUNBOOK.md` | 运维 Runbook |
+| `05_OBSERVABILITY.md` | 探针、指标、日志、告警和排障规范 |
+| `06_FRONTEND_RELEASE.md` | 前端构建、浏览器、响应式和无障碍发布门禁 |
 
 ## 09_templates
 

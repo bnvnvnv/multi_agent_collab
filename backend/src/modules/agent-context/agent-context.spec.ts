@@ -5,15 +5,12 @@ import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/set
 import { getPool } from '../../database/db.js';
 import {
   registerMember,
-  createRequirement,
-  approveRequirement,
-  createFeature,
-  createDesignDoc,
-  approveDesignDoc,
-  createContract,
+  prepareFeatureDesignApproved,
   createTask,
   approveTask,
+  approveFeatureStage,
   submitChangeset,
+  submitReviewDecision,
   createTestCase,
   type Actor,
 } from '../../test/helpers.js';
@@ -31,16 +28,14 @@ beforeAll(async () => {
 });
 afterAll(destroyTestApp);
 
-async function preparedFeatureId(title: string) {
-  const requirement = await createRequirement(app, projectId, `${title}-需求`);
-  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
-  await approveRequirement(app, reviewer, requirement.id);
-  return { requirementId: requirement.id as string, featureId: feature.id as string };
+async function preparedFeature(title: string) {
+  return prepareFeatureDesignApproved(app, projectId, reviewer, title);
 }
 
 describe('GET /agent/tasks/claimable', () => {
-  it('只返回 ready 且硬依赖全 done 的任务；已领取/有未闭环高危 Issue 的任务被过滤', async () => {
-    const { featureId } = await preparedFeatureId('claimable');
+  it('只返回 ready 且 Claim Gate 通过的任务；已领取/有未闭环 critical Issue 的任务被过滤', async () => {
+    const { feature } = await preparedFeature('claimable');
+    const featureId = feature.id as string;
     const taskA = await createTask(app, projectId, [featureId], {
       title: 'claimable-前置任务A',
       impactAreas: [{ areaType: 'api', areaKey: 'POST:/api/claimable/a', changeType: 'create' }],
@@ -72,16 +67,16 @@ describe('GET /agent/tasks/claimable', () => {
     const list3 = await request(app).get('/api/v1/agent/tasks/claimable').query({ projectId, pageSize: 100 }).set(DEV_AUTH);
     expect(list3.body.items.map((t: { id: string }) => t.id)).not.toContain(taskB.id);
 
-    // ready 但挂着未闭环 high Issue → 不可领取（06 §8）
+    // ready 但挂着未闭环 critical Issue → 不可领取（与直连 claim 共用同一 Gate）
     const taskC = await createTask(app, projectId, [featureId], {
-      title: 'claimable-高危Issue任务C',
+      title: 'claimable-critical-Issue任务C',
       impactAreas: [{ areaType: 'api', areaKey: 'POST:/api/claimable/c', changeType: 'create' }],
     });
     await approveTask(app, reviewer, taskC.id);
     const issue = await request(app).post('/api/v1/issues').set(DEV_AUTH).send({
       projectId,
-      title: 'claimable-阻断Issue',
-      severity: 'high',
+      title: 'claimable-critical-阻断Issue',
+      severity: 'critical',
       links: [{ targetType: 'task', targetId: taskC.id }],
     });
     expect(issue.status).toBe(201);
@@ -92,16 +87,15 @@ describe('GET /agent/tasks/claimable', () => {
 
 describe('GET /agent/tasks/{taskId}/context-package', () => {
   it('组装完整上下文包并写/更新 context_snapshots（同 actor 原位刷新，不产生新快照）', async () => {
-    const { requirementId, featureId } = await preparedFeatureId('ctx');
-    const design = await createDesignDoc(app, projectId, [featureId], 'ctx-设计');
-    const contract = await createContract(app, projectId, design.id, 'ctx-契约');
-    await approveDesignDoc(app, reviewer, design.id);
-    await request(app).post(`/api/v1/contracts/${contract.id}/freeze`).set(DEV_AUTH);
+    const prepared = await preparedFeature('ctx');
+    const requirementId = prepared.requirement.id as string;
+    const featureId = prepared.feature.id as string;
+    const { design, contract, frozenContract: frozen } = prepared;
     const task = await createTask(app, projectId, [featureId], {
       title: 'ctx-任务',
       requirementIds: [requirementId],
       designDocIds: [design.id],
-      contractLinks: [{ contractId: contract.id }],
+      contractLinks: [{ contractBaselineId: frozen.baseline.id }],
       impactAreas: [{ areaType: 'api', areaKey: 'POST:/api/ctx/pay', changeType: 'create' }],
     });
     const related = await createTask(app, projectId, [featureId], {
@@ -133,7 +127,7 @@ describe('GET /agent/tasks/{taskId}/context-package', () => {
     expect(pkg.requirements[0].markdown).toBeTruthy();
     expect(pkg.features.map((f: { id: string }) => f.id)).toContain(featureId);
     expect(pkg.designDocs[0].id).toBe(design.id);
-    expect(pkg.designDocs[0].frozen).toBe(false); // approved 未冻结
+    expect(pkg.designDocs[0].frozen).toBe(true);
     const contractPkg = pkg.contracts.find((c: { id: string }) => c.id === contract.id);
     expect(contractPkg.version).toBeGreaterThanOrEqual(1);
     expect(contractPkg).toHaveProperty('markdown');
@@ -160,15 +154,84 @@ describe('GET /agent/tasks/{taskId}/context-package', () => {
       await getPool().query(`SELECT count(*)::int AS n FROM context_snapshots WHERE task_id = $1`, [task.id])
     ).rows[0].n;
     expect(snapCount).toBe(1);
-    // 再次 GET 仍是同一快照 id
+    // 可信 Runner 证据链可从 Context Package 直接核对，不必从 CI Run 反查。
+    const changeset = await submitChangeset(app, task.id, pkg.contextSnapshotId, {
+      changedAreas: ['api:POST:/api/ctx/pay'],
+    });
+    const runner = (
+      await getPool().query(
+        `INSERT INTO trusted_runners
+           (project_id, account_id, name, capabilities, created_by_account_id)
+         VALUES ($1,$2,$3,ARRAY['ci']::text[],$2) RETURNING id`,
+        [projectId, reviewer.accountId, `ctx-runner-${task.id}`],
+      )
+    ).rows[0];
+    const signingKey = (
+      await getPool().query(
+        `INSERT INTO runner_signing_keys
+           (runner_id, key_id, public_key_pem, fingerprint)
+         VALUES ($1,$2,$3,$4) RETURNING id`,
+        [runner.id, 'ctx-key', 'ctx-public-key', `sha256:${'3'.repeat(64)}`],
+      )
+    ).rows[0];
+    const runnerJob = (
+      await getPool().query(
+        `INSERT INTO runner_jobs
+           (project_id, job_type, changeset_id, task_id, commit_sha, policy_json, spec_json,
+            spec_digest, status, result_status, completed_at)
+         VALUES ($1,'ci',$2,$3,$4,'{}'::jsonb,'{}'::jsonb,$5,'completed','passed',now())
+         RETURNING id`,
+        [projectId, changeset.id, task.id, changeset.commits[0].sha, `sha256:${'4'.repeat(64)}`],
+      )
+    ).rows[0];
+    const attestation = (
+      await getPool().query(
+        `INSERT INTO runner_attestations
+           (job_id, runner_id, signing_key_id, payload_json, payload_hash, signature_base64)
+         VALUES ($1,$2,$3,'{}'::jsonb,$4,$5) RETURNING id`,
+        [runnerJob.id, runner.id, signingKey.id, `sha256:${'5'.repeat(64)}`, `ctx-signature-${task.id}`],
+      )
+    ).rows[0];
+    await getPool().query(`UPDATE runner_jobs SET attestation_id = $2 WHERE id = $1`, [runnerJob.id, attestation.id]);
+    const ciRun = (
+      await getPool().query(
+        `INSERT INTO ci_runs
+           (project_id, changeset_id, task_id, status, commit_sha, attestation_id, trust_status)
+         VALUES ($1,$2,$3,'passed',$4,$5,'verified') RETURNING id`,
+        [projectId, changeset.id, task.id, changeset.commits[0].sha, attestation.id],
+      )
+    ).rows[0];
+
+    // 再次 GET 仍是同一快照 id，并直接返回最小可信链（不暴露签名或公钥）。
     const res2 = await request(app).get(`/api/v1/agent/tasks/${task.id}/context-package`).set(DEV_AUTH);
     expect(res2.body.contextSnapshotId).toBe(pkg.contextSnapshotId);
+    expect(res2.body.runnerAttestations).toEqual([
+      expect.objectContaining({
+        id: attestation.id,
+        jobId: runnerJob.id,
+        jobType: 'ci',
+        trustStatus: 'verified',
+        runner: expect.objectContaining({ id: runner.id }),
+        signingKey: expect.objectContaining({ keyId: 'ctx-key', fingerprint: `sha256:${'3'.repeat(64)}` }),
+        subject: expect.objectContaining({
+          taskId: task.id,
+          changesetId: changeset.id,
+          commitSha: changeset.commits[0].sha,
+        }),
+        projections: { ciRunId: ciRun.id, testRunId: null },
+        revocation: null,
+      }),
+    ]);
+    expect(res2.body.runnerAttestations[0]).not.toHaveProperty('signatureBase64');
+    expect(res2.body.runnerAttestations[0].signingKey).not.toHaveProperty('publicKeyPem');
   });
 });
 
 describe('GET /agent/tasks/{taskId}/next-actions', () => {
   it('按状态给动作数组，missingConditions 复用 complete 裁决且不改状态', async () => {
-    const { requirementId, featureId } = await preparedFeatureId('na');
+    const prepared = await preparedFeature('na');
+    const requirementId = prepared.requirement.id as string;
+    const featureId = prepared.feature.id as string;
     const task = await createTask(app, projectId, [featureId], {
       title: 'na-任务',
       requirementIds: [requirementId],
@@ -195,6 +258,10 @@ describe('GET /agent/tasks/{taskId}/next-actions', () => {
     expect(na2.body.allowedActions).toEqual(expect.arrayContaining(['wait_review', 'get_test_runs']));
     expect(na2.body.missingConditions).toContain('code_review_approved');
 
+    // 独立代码评审和 development 阶段评审通过后，才允许进入测试事实链。
+    await submitReviewDecision(app, reviewer, cs.reviewRound.id, 'approved');
+    await approveFeatureStage(app, reviewer, featureId, 'development');
+
     // 建 required 用例并跑失败 → test_failed：get_open_issues + submit_changeset
     const tc = await createTestCase(app, tester, task.id, { title: 'na-必测用例' });
     const failed = await request(app)
@@ -216,7 +283,9 @@ describe('GET /agent/tasks/{taskId}/next-actions', () => {
 
 describe('GET /agent/requirements/{requirementId}/context', () => {
   it('需求级只读聚合，不产生 ContextSnapshot', async () => {
-    const { requirementId, featureId } = await preparedFeatureId('rctx');
+    const prepared = await preparedFeature('rctx');
+    const requirementId = prepared.requirement.id as string;
+    const featureId = prepared.feature.id as string;
     const task = await createTask(app, projectId, [featureId], {
       title: 'rctx-任务',
       requirementIds: [requirementId],
@@ -265,7 +334,8 @@ describe('GET /agent/issues/open', () => {
 
 describe('GET /agent/recommended-tasks', () => {
   it('按 priority_score 降序返回可领取任务，被依赖阻塞的不出现', async () => {
-    const { featureId } = await preparedFeatureId('rec');
+    const { feature } = await preparedFeature('rec');
+    const featureId = feature.id as string;
     const low = await createTask(app, projectId, [featureId], {
       title: 'rec-低分任务',
       impactAreas: [{ areaType: 'api', areaKey: 'POST:/api/rec/low', changeType: 'create' }],

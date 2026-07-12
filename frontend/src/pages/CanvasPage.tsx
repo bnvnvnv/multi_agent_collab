@@ -14,7 +14,9 @@ import StatusBadge from '../components/StatusBadge/StatusBadge';
 import AgentAvatar from '../components/AgentAvatar/AgentAvatar';
 import { useHashRoute } from '../hooks/useHashRoute';
 import { useCanvasStore } from '../state/canvas';
+import { useRealtimeStore } from '../state/realtime';
 import { useSessionStore } from '../state/session';
+import { isFeatureReviewStage } from '../utils/stageReview';
 
 export default function CanvasPage() {
   const projectId = useSessionStore((s) => s.projectId);
@@ -22,27 +24,38 @@ export default function CanvasPage() {
   const drawerMode = useCanvasStore((s) => s.drawerMode);
   const closeDrawer = useCanvasStore((s) => s.closeDrawer);
   const openDrawer = useCanvasStore((s) => s.openDrawer);
-  const sseConnected = useCanvasStore((s) => s.sseConnected);
-  const onlineAgents = useCanvasStore((s) => s.onlineAgents);
+  const sseConnected = useRealtimeStore((s) => s.connected);
+  const onlineAgents = useRealtimeStore((s) => s.onlineParticipants);
   const route = useHashRoute();
   /** undefined = 项目总览画布；有值 = 单需求画布 */
   const [requirementId, setRequirementId] = useState<string | undefined>(undefined);
 
-  // 深链：?e=entityType:entityId（+ 可选 t=taskId，供变更集/测试/评审抽屉取数）。
+  // 深链：?e=entityType:entityId（可选 t=taskId；f/s 保留 synthetic 阶段评审上下文）。
   // 依赖 route 的 e/t 参数而非仅挂载时解析——同页粘贴/点击新深链（hashchange）同样生效；
   // 抽屉自身的写回走 replaceState（不触发 hashchange），不会形成回环。
   const eParam = route.query.get('e');
   const tParam = route.query.get('t');
+  const fParam = route.query.get('f');
+  const sParam = route.query.get('s');
   useEffect(() => {
     if (!eParam) return;
     const sep = eParam.indexOf(':');
     if (sep <= 0 || sep === eParam.length - 1) return;
     const target = { entityType: eParam.slice(0, sep), entityId: eParam.slice(sep + 1) };
     const state = useCanvasStore.getState();
-    if (state.selected?.entityId === target.entityId) return;
-    state.openDrawer({ entityType: target.entityType, entityId: target.entityId, taskId: tParam ?? undefined }, 'view');
+    const reviewStage = isFeatureReviewStage(sParam) ? sParam : undefined;
+    if (state.selected?.entityId === target.entityId
+      && state.selected?.featureId === (fParam ?? undefined)
+      && state.selected?.reviewStage === reviewStage) return;
+    state.openDrawer({
+      entityType: target.entityType,
+      entityId: target.entityId,
+      taskId: tParam ?? undefined,
+      featureId: fParam ?? undefined,
+      reviewStage,
+    }, 'view');
     state.requestFocus(target.entityType, target.entityId);
-  }, [eParam, tParam]);
+  }, [eParam, tParam, fParam, sParam]);
 
   // 选中实体 → 同步到 hash query（replaceState：Esc/关闭不产生历史条目，返回键行为不变）
   useEffect(() => {
@@ -55,9 +68,18 @@ export default function CanvasPage() {
       query.set('e', `${selected.entityType}:${selected.entityId}`);
       if (selected.taskId) query.set('t', selected.taskId);
       else query.delete('t');
+      if (selected.featureId && selected.reviewStage) {
+        query.set('f', selected.featureId);
+        query.set('s', selected.reviewStage);
+      } else {
+        query.delete('f');
+        query.delete('s');
+      }
     } else {
       query.delete('e');
       query.delete('t');
+      query.delete('f');
+      query.delete('s');
     }
     const qs = query.toString();
     window.history.replaceState(null, '', `#${path}${qs ? `?${qs}` : ''}`);
@@ -121,12 +143,16 @@ export default function CanvasPage() {
 
       {/* 中间画布 + 底部状态栏 */}
       <main className="canvas-main">
-        <CanvasWorkspace projectId={projectId} requirementId={requirementId} />
+        <CanvasWorkspace
+          key={`${projectId}:${requirementId ?? 'project'}`}
+          projectId={projectId}
+          requirementId={requirementId}
+        />
         <footer className="canvas-footer">
           <span className={`sse-dot${sseConnected ? ' is-on' : ''}`} aria-hidden="true" />
           <span>{sseConnected ? '实时同步已连接' : '实时同步未连接（自动重连中）'}</span>
           <span className="canvas-footer__sep" />
-          <span>在线 Agent：{onlineNames.length}</span>
+          <span data-testid="online-participant-count">在线 Agent：{onlineNames.length}</span>
           <span className="canvas-footer__agents">
             {onlineNames.slice(0, 8).map((name) => (
               <span key={name} className="canvas-footer__agent" title={name}>
@@ -140,13 +166,15 @@ export default function CanvasPage() {
       {/* 右侧详情抽屉：key 保证切换选中对象时重置内部状态 */}
       {selected && (
         <DetailDrawer
-          key={`${selected.entityType}:${selected.entityId}`}
+          key={`${selected.entityType}:${selected.entityId}:${selected.reviewStage ?? ''}`}
           entityType={selected.entityType}
           entityId={selected.entityId}
           initialMode={drawerMode}
           fallbackLabel={selected.label}
           fallbackStatus={selected.status}
           taskId={selected.taskId}
+          featureId={selected.featureId}
+          reviewStage={selected.reviewStage}
           onClose={closeDrawer}
         />
       )}

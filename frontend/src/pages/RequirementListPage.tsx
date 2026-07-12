@@ -116,6 +116,12 @@ export default function RequirementListPage() {
               </div>
               <div className="req-item__actions">
                 <button
+                  className="btn btn--sm btn--primary"
+                  onClick={() => navigate(`/planning?requirement=${encodeURIComponent(r.id)}`)}
+                >
+                  继续编排
+                </button>
+                <button
                   className="btn btn--sm"
                   onClick={() => {
                     // 跳到图谱页并直接打开该需求详情抽屉

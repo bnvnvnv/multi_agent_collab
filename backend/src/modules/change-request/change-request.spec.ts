@@ -2,16 +2,9 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/setup.js';
+import { getPool } from '../../database/db.js';
 import {
   registerMember,
-  createRequirement,
-  approveRequirement,
-  createFeature,
-  createDesignDoc,
-  approveDesignDoc,
-  createContract,
-  createTask,
-  approveTask,
   prepareInProgressTask,
   changesetPayload,
   type Actor,
@@ -30,23 +23,7 @@ afterAll(destroyTestApp);
 
 /** 准备：冻结契约 + 关联的 in_progress 任务。 */
 async function preparedFrozenChain(title: string) {
-  const requirement = await createRequirement(app, projectId, `${title}-需求`);
-  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
-  await approveRequirement(app, reviewer, requirement.id);
-  const design = await createDesignDoc(app, projectId, [feature.id], `${title}-设计`);
-  const contract = await createContract(app, projectId, design.id, `${title}-契约`);
-  await approveDesignDoc(app, reviewer, design.id);
-  const frozen = await request(app).post(`/api/v1/contracts/${contract.id}/freeze`).set(DEV_AUTH);
-  expect(frozen.status).toBe(200);
-  const task = await createTask(app, projectId, [feature.id], {
-    title: `${title}-任务`,
-    contractLinks: [{ contractId: contract.id }],
-  });
-  await approveTask(app, reviewer, task.id);
-  const claimed = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH).send({});
-  expect(claimed.status).toBe(200);
-  await request(app).post(`/api/v1/tasks/${task.id}/start`).set(DEV_AUTH);
-  return { requirement, feature, design, contract, task, contextSnapshotId: claimed.body.contextSnapshotId as string };
+  return prepareInProgressTask(app, projectId, reviewer, title);
 }
 
 describe('Change Request：变更流程', () => {
@@ -87,13 +64,21 @@ describe('Change Request：变更流程', () => {
     expect(taskAfter.body.status).toBe('context_stale');
     expect(taskAfter.body.previousStatus).toBe('in_progress');
 
-    // 快照已 stale → 再提交 ChangeSet 被 CONTEXT_STALE 拒绝
+    const snapshot = (
+      await getPool().query('SELECT is_stale FROM context_snapshots WHERE id = $1', [contextSnapshotId])
+    ).rows[0];
+    expect(snapshot.is_stale).toBe(true);
+
+    // 契约变化同时使 design 阶段批准失效；严格阶段门禁在 ChangeSet 命令入口优先拒绝。
     const submit = await request(app)
       .post(`/api/v1/tasks/${task.id}/changesets`)
       .set(DEV_AUTH)
       .send(changesetPayload(contextSnapshotId));
     expect(submit.status).toBe(409);
-    expect(submit.body.code).toBe('CONTEXT_STALE');
+    expect(submit.body.code).toBe('FEATURE_STAGE_GATE_BLOCKED');
+    expect(submit.body.details.blockers).toEqual(
+      expect.arrayContaining([expect.objectContaining({ code: 'STAGE_REVIEW_STALE' })]),
+    );
 
     // implement：change_pending 契约重新进入评审；close 收尾
     const implemented = await request(app).post(`/api/v1/change-requests/${crId}/implement`).set(DEV_AUTH);

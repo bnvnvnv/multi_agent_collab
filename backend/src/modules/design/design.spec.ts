@@ -2,10 +2,12 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/setup.js';
+import { getPool } from '../../database/db.js';
 import {
   registerMember,
   createRequirement,
   approveRequirement,
+  approveFeatureStage,
   createFeature,
   createDesignDoc,
   type Actor,
@@ -27,11 +29,39 @@ async function readyFeature(title: string) {
   const requirement = await createRequirement(app, projectId, `${title}-需求`);
   const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
   await approveRequirement(app, reviewer, requirement.id);
+  await approveFeatureStage(app, reviewer, feature.id, 'feature');
   return { requirement, feature };
 }
 
 describe('设计文档：评审链路与上游状态推导', () => {
-  it('创建 → 功能点 designing / 需求 designing；submit → design_reviewing；approve → design_approved', async () => {
+  it('功能点阶段未批准时不能越级创建设计，批准后才可进入设计阶段', async () => {
+    const requirement = await createRequirement(app, projectId, '阶段门禁-需求');
+    await approveRequirement(app, reviewer, requirement.id);
+    const feature = await createFeature(app, projectId, [requirement.id], '阶段门禁-功能点');
+
+    const blocked = await request(app).post('/api/v1/design-docs').set(DEV_AUTH).send({
+      projectId,
+      title: '不应创建的设计',
+      featureIds: [feature.id],
+      markdown: '# blocked',
+    });
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.code).toBe('FEATURE_STAGE_GATE_BLOCKED');
+    expect(blocked.body.details).toEqual(expect.objectContaining({
+      stage: 'design',
+      predecessorStage: 'feature',
+      allowed: false,
+    }));
+    expect(blocked.body.details.blockers).toContainEqual(
+      expect.objectContaining({ code: 'STAGE_REVIEW_MISSING' }),
+    );
+
+    await approveFeatureStage(app, reviewer, feature.id, 'feature');
+    const design = await createDesignDoc(app, projectId, [feature.id], '门禁通过后的设计');
+    expect(design.status).toBe('draft');
+  });
+
+  it('创建 → submit-review 绑定 Revision → 统一评审批准；freeze 不产生新 Revision', async () => {
     const { requirement, feature } = await readyFeature('链路');
     const design = await createDesignDoc(app, projectId, [feature.id], '支付设计');
     expect(design.status).toBe('draft');
@@ -44,33 +74,47 @@ describe('设计文档：评审链路与上游状态推导', () => {
     const submitted = await request(app).post(`/api/v1/design-docs/${design.id}/submit-review`).set(DEV_AUTH);
     expect(submitted.status).toBe(200);
     expect(submitted.body.status).toBe('submitted_for_review');
+    expect(submitted.body.reviewRound).toEqual(expect.objectContaining({
+      targetType: 'design_doc', targetId: design.id, revisionNumber: 1, status: 'open',
+    }));
     f = await request(app).get(`/api/v1/features/${feature.id}`).set(DEV_AUTH);
     expect(f.body.status).toBe('design_reviewing');
 
-    const approved = await request(app).post(`/api/v1/design-docs/${design.id}/approve`).set(reviewer.auth);
-    expect(approved.status).toBe(200);
-    expect(approved.body.status).toBe('approved');
+    const approved = await request(app)
+      .post('/api/v1/reviews')
+      .set(reviewer.auth)
+      .send({ reviewRoundId: submitted.body.reviewRound.id, status: 'approved' });
+    expect(approved.status).toBe(201);
+    const designAfter = await request(app).get(`/api/v1/design-docs/${design.id}`).set(DEV_AUTH);
+    expect(designAfter.body.status).toBe('approved');
     f = await request(app).get(`/api/v1/features/${feature.id}`).set(DEV_AUTH);
     expect(f.body.status).toBe('design_approved');
     r = await request(app).get(`/api/v1/requirements/${requirement.id}`).set(DEV_AUTH);
     expect(r.body.status).toBe('ready_for_design'); // 设计已全部定稿、任务未建
+
+    const frozen = await request(app).post(`/api/v1/design-docs/${design.id}/freeze`).set(DEV_AUTH);
+    expect(frozen.status).toBe(200);
+    expect(frozen.body.status).toBe('frozen');
+    expect(frozen.body.version).toBe(1);
   });
 
   it('自评审 approve 返回 403 SELF_REVIEW_FORBIDDEN', async () => {
     const { feature } = await readyFeature('自评审');
     const design = await createDesignDoc(app, projectId, [feature.id], '自评审设计');
-    await request(app).post(`/api/v1/design-docs/${design.id}/submit-review`).set(DEV_AUTH);
-    const res = await request(app).post(`/api/v1/design-docs/${design.id}/approve`).set(DEV_AUTH);
+    const submitted = await request(app).post(`/api/v1/design-docs/${design.id}/submit-review`).set(DEV_AUTH);
+    const res = await request(app)
+      .post('/api/v1/reviews')
+      .set(DEV_AUTH)
+      .send({ reviewRoundId: submitted.body.reviewRound.id, status: 'approved' });
     expect(res.status).toBe(403);
     expect(res.body.code).toBe('SELF_REVIEW_FORBIDDEN');
   });
 
-  it('draft 直接 approve → 409 INVALID_STATE；评审中 PATCH → 409', async () => {
+  it('direct approve 已删除；评审中 PATCH → 409', async () => {
     const { feature } = await readyFeature('非法转移');
     const design = await createDesignDoc(app, projectId, [feature.id], '非法转移设计');
     const res = await request(app).post(`/api/v1/design-docs/${design.id}/approve`).set(reviewer.auth);
-    expect(res.status).toBe(409);
-    expect(res.body.code).toBe('INVALID_STATE');
+    expect(res.status).toBe(404);
 
     await request(app).post(`/api/v1/design-docs/${design.id}/submit-review`).set(DEV_AUTH);
     const patch = await request(app)
@@ -87,9 +131,20 @@ describe('设计文档：评审链路与上游状态推导', () => {
     const ok = await request(app)
       .patch(`/api/v1/design-docs/${design.id}`)
       .set(DEV_AUTH)
-      .send({ expectedVersion: 1, markdown: '# v2' });
+      .send({ expectedVersion: 1, title: '版本设计 v2', summary: '完整快照', markdown: '# v2' });
     expect(ok.status).toBe(200);
     expect(ok.body.version).toBe(2);
+    const revision = (
+      await getPool().query(
+        `SELECT title_snapshot, summary_snapshot, content_hash
+           FROM design_versions WHERE design_doc_id = $1 AND version = 2`,
+        [design.id],
+      )
+    ).rows[0];
+    expect(revision).toEqual(expect.objectContaining({
+      title_snapshot: '版本设计 v2', summary_snapshot: '完整快照',
+    }));
+    expect(revision.content_hash).toMatch(/^sha256:[0-9a-f]{64}$/);
 
     const stale = await request(app)
       .patch(`/api/v1/design-docs/${design.id}`)

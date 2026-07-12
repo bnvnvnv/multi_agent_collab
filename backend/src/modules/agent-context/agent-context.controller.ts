@@ -3,8 +3,9 @@ import { getPool, withTransaction, type Queryable } from '../../database/db.js';
 import { assertProjectRole, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parsePagination, listResponse, pathParam } from '../../common/http.js';
-import { getActiveChangeset, requiredCaseLatestRuns } from '../changeset/delivery-status.js';
 import { buildContextSnapshotJson } from '../task/task.controller.js';
+import { evaluateTaskClaimGate, evaluateTaskCompletionGate, evaluateTaskReviewGate } from '../task/task-gates.js';
+import { latestApprovedFeatureStage } from '../review/feature-stage-review.js';
 
 export const agentContextRouter = Router();
 
@@ -14,7 +15,6 @@ export const agentContextRouter = Router();
  * 属于文档明确记录的副作用（06 §5）；需求级上下文（§9）为只读聚合，不产生快照。
  */
 
-/** 领取前必须完成的硬依赖类型（07 §6，与 task 模块一致）。 */
 const HARD_DEPENDENCY_TYPES = ['blocks', 'depends_on'];
 /** Issue 已了结的状态（07 §11）。 */
 const ISSUE_SETTLED_STATUSES = ['closed', 'wont_fix', 'duplicate', 'invalid'];
@@ -94,11 +94,14 @@ function toDesignDoc(r: Record<string, unknown>) {
   };
 }
 
-function toContract(r: Record<string, unknown>, linkedVersion?: number) {
+function toContract(
+  r: Record<string, unknown>,
+  baseline?: { id: string; revisionId: string; revisionNumber: number; contentHash: string; status: string },
+) {
   return {
     id: r.id, projectId: r.project_id, designDocId: r.design_doc_id, contractType: r.contract_type,
     name: r.name, status: r.status, version: r.version,
-    ...(linkedVersion !== undefined ? { linkedVersion } : {}),
+    ...(baseline ? { baseline } : {}),
     markdown: r.markdown, schemaJson: r.schema_json,
     createdAt: r.created_at, updatedAt: r.updated_at,
   };
@@ -157,29 +160,23 @@ function toChangeSet(r: Record<string, unknown>, commits: Array<Record<string, u
 
 // ---------- 可领取过滤（06 §8） ----------
 
-/**
- * 可领取条件 SQL 片段：status=ready、无有效租约、硬依赖全 done、
- * 无 critical/high open Issue、无 open critical 冲突。
- */
-function claimableWhere(alias: string, hardTypesParam: string): string {
-  return `
-    ${alias}.status = 'ready' AND ${alias}.deleted_at IS NULL
-    AND NOT EXISTS (
-      SELECT 1 FROM task_leases l
-      WHERE l.task_id = ${alias}.id AND l.status = 'active' AND l.expires_at > now())
-    AND NOT EXISTS (
-      SELECT 1 FROM task_dependencies d
-      JOIN tasks dt ON dt.id = d.target_task_id AND dt.deleted_at IS NULL
-      WHERE d.source_task_id = ${alias}.id AND d.relation_type = ANY(${hardTypesParam}) AND dt.status <> 'done')
-    AND NOT EXISTS (
-      SELECT 1 FROM issues i
-      JOIN issue_links il ON il.issue_id = i.id AND il.deleted_at IS NULL
-      WHERE il.target_type = 'task' AND il.target_id = ${alias}.id
-        AND i.severity IN ('critical','high')
-        AND i.status NOT IN ('closed','wont_fix','duplicate','invalid'))
-    AND NOT EXISTS (
-      SELECT 1 FROM conflicts c
-      WHERE c.status = 'open' AND c.severity = 'critical' AND c.task_ids @> ARRAY[${alias}.id])`;
+/** 先取状态/租约候选，再调用唯一 Claim Gate，避免列表和命令对 blocker 的定义漂移。 */
+async function gateClaimableTasks(db: Queryable, projectId: string): Promise<Array<Record<string, unknown>>> {
+  const candidates = (
+    await db.query(
+      `SELECT t.* FROM tasks t
+        WHERE t.project_id = $1 AND t.status = 'ready' AND t.deleted_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM task_leases l
+             WHERE l.task_id = t.id AND l.status = 'active' AND l.expires_at > now())`,
+      [projectId],
+    )
+  ).rows;
+  const claimable: Array<Record<string, unknown>> = [];
+  for (const task of candidates) {
+    if ((await evaluateTaskClaimGate(db, task.id)).passed) claimable.push(task);
+  }
+  return claimable;
 }
 
 agentContextRouter.get(
@@ -189,18 +186,10 @@ agentContextRouter.get(
     if (!projectId) throw Errors.validation('缺少 projectId 查询参数');
     await assertProjectRole(getPool(), req.auth, projectId, 'read');
     const p = parsePagination(req);
-    const where = `t.project_id = $1 AND ${claimableWhere('t', '$2')}`;
-    const params = [projectId, HARD_DEPENDENCY_TYPES];
-    const total = (
-      await getPool().query(`SELECT count(*)::int AS n FROM tasks t WHERE ${where}`, params)
-    ).rows[0].n;
-    const rows = (
-      await getPool().query(
-        `SELECT t.* FROM tasks t WHERE ${where} ORDER BY t.created_at LIMIT $3 OFFSET $4`,
-        [...params, p.pageSize, p.offset],
-      )
-    ).rows;
-    res.json(listResponse(rows.map(toTaskSummary), total, p));
+    const all = await gateClaimableTasks(getPool(), projectId);
+    all.sort((a, b) => new Date(a.created_at as string).getTime() - new Date(b.created_at as string).getTime());
+    const rows = all.slice(p.offset, p.offset + p.pageSize);
+    res.json(listResponse(rows.map(toTaskSummary), all.length, p));
   }),
 );
 
@@ -212,21 +201,13 @@ agentContextRouter.get(
     if (!projectId) throw Errors.validation('缺少 projectId 查询参数');
     await assertProjectRole(getPool(), req.auth, projectId, 'read');
     const p = parsePagination(req);
-    const where = `t.project_id = $1 AND ${claimableWhere('t', '$2')}`;
-    const params = [projectId, HARD_DEPENDENCY_TYPES];
-    const total = (
-      await getPool().query(`SELECT count(*)::int AS n FROM tasks t WHERE ${where}`, params)
-    ).rows[0].n;
-    const rows = (
-      await getPool().query(
-        `SELECT t.* FROM tasks t WHERE ${where}
-         ORDER BY t.priority_score DESC NULLS LAST,
-                  CASE t.priority WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
-                  t.created_at
-         LIMIT $3 OFFSET $4`,
-        [...params, p.pageSize, p.offset],
-      )
-    ).rows;
+    const all = await gateClaimableTasks(getPool(), projectId);
+    const priorityWeight: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1 };
+    all.sort((a, b) =>
+      Number(b.priority_score ?? -1) - Number(a.priority_score ?? -1)
+      || (priorityWeight[b.priority as string] ?? 0) - (priorityWeight[a.priority as string] ?? 0)
+      || new Date(a.created_at as string).getTime() - new Date(b.created_at as string).getTime());
+    const rows = all.slice(p.offset, p.offset + p.pageSize);
     const items = rows.map((r) => {
       const priorityScore = r.priority_score !== null ? Number(r.priority_score) : null;
       const matchReasons = [`优先级 ${r.priority}`, '硬依赖已全部完成，可立即领取'];
@@ -242,33 +223,9 @@ agentContextRouter.get(
         priorityScore,
       };
     });
-    res.json(listResponse(items, total, p));
+    res.json(listResponse(items, all.length, p));
   }),
 );
-
-/** 完成裁决缺失项（07 §10/§11 与 complete 端点同一规则，只读不改状态）。 */
-async function computeMissingConditions(db: Queryable, taskId: string): Promise<string[]> {
-  const missing: string[] = [];
-  const cs = await getActiveChangeset(db, taskId);
-  if (!cs) {
-    missing.push('has_valid_changeset');
-  } else {
-    if (cs.review_status !== 'approved') missing.push('code_review_approved');
-    const cases = await requiredCaseLatestRuns(db, taskId, cs.id);
-    if (!cases.every((c) => c.latest_status === 'passed')) missing.push('required_tests_passed');
-  }
-  const openIssues = (
-    await db.query(
-      `SELECT count(*)::int AS n FROM issues i
-       JOIN issue_links l ON l.issue_id = i.id AND l.deleted_at IS NULL
-       WHERE l.target_type = 'task' AND l.target_id = $1
-         AND i.severity IN ('critical','high') AND i.status <> ALL($2)`,
-      [taskId, ISSUE_SETTLED_STATUSES],
-    )
-  ).rows[0].n;
-  if (openIssues > 0) missing.push('critical_high_issues_closed');
-  return missing;
-}
 
 agentContextRouter.get(
   '/agent/tasks/:taskId/next-actions',
@@ -280,18 +237,55 @@ agentContextRouter.get(
     await assertProjectRole(getPool(), req.auth, task.project_id, 'read');
 
     const table = NEXT_ACTIONS[task.status] ?? { actions: [], reasons: [] };
-    const missingConditions = await computeMissingConditions(getPool(), task.id);
+    const [reviewGate, claimGate, completionGate] = await Promise.all([
+      evaluateTaskReviewGate(getPool(), task.id),
+      evaluateTaskClaimGate(getPool(), task.id),
+      evaluateTaskCompletionGate(getPool(), task.id),
+    ]);
+    const featureIds = (
+      await getPool().query(
+        `SELECT feature_id FROM feature_tasks
+          WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
+        [task.id],
+      )
+    ).rows.map((row) => row.feature_id as string);
+    const acceptanceApprovals = await Promise.all(
+      featureIds.map(async (featureId) => ({
+        featureId,
+        approval: await latestApprovedFeatureStage(getPool(), featureId, 'acceptance'),
+      })),
+    );
+    const acceptanceBlockedFeatureIds = acceptanceApprovals
+      .filter((item) => !item.approval)
+      .map((item) => item.featureId);
+    const acceptanceGate = {
+      passed: featureIds.length > 0 && acceptanceBlockedFeatureIds.length === 0,
+      featureIds,
+      blockedFeatureIds: acceptanceBlockedFeatureIds,
+    };
+    const finalAcceptanceDue = task.status === 'passed' || completionGate.passed;
+    const missingConditions = [
+      ...completionGate.missingConditions,
+      ...(finalAcceptanceDue && !acceptanceGate.passed ? ['feature_acceptance_stage_approved'] : []),
+    ];
     const reasons = [...table.reasons];
     if (missingConditions.length && task.status !== 'done') {
       reasons.push(`任务尚不满足完成条件：${missingConditions.join(', ')}`);
     }
+    const allowedActions = task.status === 'passed' && !acceptanceGate.passed
+      ? ['claim_acceptance_work', 'get_stage_review_summary']
+      : table.actions;
+    if (task.status === 'passed' && !acceptanceGate.passed) {
+      reasons.unshift('交付证据已通过，但关联功能点仍需完成独立的完整验收阶段评审');
+    }
     res.json({
       taskId: task.id,
       currentStatus: task.status,
-      allowedActions: table.actions,
-      recommendedAction: table.actions[0] ?? null,
+      allowedActions,
+      recommendedAction: allowedActions[0] ?? null,
       reasons,
       missingConditions,
+      gates: { review: reviewGate, claim: claimGate, completion: completionGate, acceptance: acceptanceGate },
     });
   }),
 );
@@ -348,12 +342,17 @@ agentContextRouter.get(
         [task.id, featureIds],
       )
     ).rows;
-    // 契约：任务显式关联（含锁定版本）∪ 设计文档下的契约
+    // 契约：任务显式关联只引用不可变 Baseline；设计文档下未绑定的契约仅作背景信息。
     const contractLinks = (
       await pool.query(
-        `SELECT c.*, l.contract_version AS linked_version FROM task_contract_links l
-         JOIN contracts c ON c.id = l.contract_id AND c.deleted_at IS NULL
-         WHERE l.task_id = $1 AND l.deleted_at IS NULL`,
+        `SELECT c.*, cb.id AS baseline_id, cb.contract_version_id AS baseline_revision_id,
+                cb.content_hash AS baseline_content_hash, cb.status AS baseline_status,
+                cv.version AS baseline_revision_number
+           FROM task_contract_links l
+           JOIN contracts c ON c.id = l.contract_id AND c.deleted_at IS NULL
+           JOIN contract_baselines cb ON cb.id = l.baseline_id
+           JOIN contract_versions cv ON cv.id = cb.contract_version_id
+          WHERE l.task_id = $1 AND l.deleted_at IS NULL`,
         [task.id],
       )
     ).rows;
@@ -365,9 +364,26 @@ agentContextRouter.get(
           )
         ).rows
       : [];
-    const contractMap = new Map<string, { row: Record<string, unknown>; linkedVersion?: number }>();
+    const contractMap = new Map<
+      string,
+      {
+        row: Record<string, unknown>;
+        baseline?: { id: string; revisionId: string; revisionNumber: number; contentHash: string; status: string };
+      }
+    >();
     for (const c of designContracts) contractMap.set(c.id, { row: c });
-    for (const c of contractLinks) contractMap.set(c.id, { row: c, linkedVersion: c.linked_version });
+    for (const c of contractLinks) {
+      contractMap.set(c.id, {
+        row: c,
+        baseline: {
+          id: c.baseline_id,
+          revisionId: c.baseline_revision_id,
+          revisionNumber: c.baseline_revision_number,
+          contentHash: c.baseline_content_hash,
+          status: c.baseline_status,
+        },
+      });
+    }
 
     // 仓库：需求关联仓库；无则回退项目全部仓库
     let repositories = requirements.length
@@ -477,6 +493,52 @@ agentContextRouter.get(
     ).rows.map((r) => ({
       id: r.id, testCaseId: r.test_case_id, changesetId: r.changeset_id ?? null,
       status: r.status, failureReason: r.failure_reason ?? null, executedAt: r.executed_at,
+      executedCommitSha: r.executed_commit_sha ?? null,
+      attestationId: r.attestation_id ?? null,
+      trustStatus: r.trust_status ?? 'legacy_untrusted',
+    }));
+    const runnerAttestations = (
+      await pool.query(
+        `SELECT attestation.id, attestation.job_id, attestation.runner_id,
+                attestation.payload_hash, attestation.status, attestation.verified_at,
+                job.job_type, job.changeset_id, job.test_case_id, job.commit_sha,
+                runner.name AS runner_name, runner.status AS runner_status,
+                signing_key.key_id, signing_key.fingerprint,
+                ci_run.id AS ci_run_id, test_run.id AS test_run_id,
+                revocation.reason AS revocation_reason, revocation.revoked_at
+           FROM runner_jobs job
+           JOIN runner_attestations attestation
+             ON attestation.id = job.attestation_id AND attestation.job_id = job.id
+           JOIN trusted_runners runner ON runner.id = attestation.runner_id
+           JOIN runner_signing_keys signing_key ON signing_key.id = attestation.signing_key_id
+           LEFT JOIN ci_runs ci_run ON ci_run.attestation_id = attestation.id
+           LEFT JOIN test_runs test_run ON test_run.attestation_id = attestation.id
+           LEFT JOIN runner_attestation_trust_revocations revocation
+             ON revocation.attestation_id = attestation.id
+          WHERE job.task_id = $1
+          ORDER BY attestation.verified_at DESC, attestation.id`,
+        [task.id],
+      )
+    ).rows.map((row) => ({
+      id: row.id,
+      jobId: row.job_id,
+      jobType: row.job_type,
+      status: row.status,
+      trustStatus: row.revoked_at ? 'revoked' : 'verified',
+      payloadHash: row.payload_hash,
+      verifiedAt: row.verified_at,
+      runner: { id: row.runner_id, name: row.runner_name, status: row.runner_status },
+      signingKey: { keyId: row.key_id, fingerprint: row.fingerprint },
+      subject: {
+        taskId: task.id,
+        changesetId: row.changeset_id,
+        testCaseId: row.test_case_id ?? null,
+        commitSha: row.commit_sha,
+      },
+      projections: { ciRunId: row.ci_run_id ?? null, testRunId: row.test_run_id ?? null },
+      revocation: row.revoked_at
+        ? { reason: row.revocation_reason, revokedAt: row.revoked_at }
+        : null,
     }));
     const reviews = changesetRows.length
       ? (
@@ -525,8 +587,11 @@ agentContextRouter.get(
       ...requirements.map((r) => ({ entityType: 'requirement', entityId: r.id, version: r.version })),
       ...features.map((f) => ({ entityType: 'feature', entityId: f.id, version: f.version })),
       ...designDocs.map((d) => ({ entityType: 'design_doc', entityId: d.id, version: d.version })),
-      ...[...contractMap.values()].map(({ row, linkedVersion }) => ({
-        entityType: 'contract', entityId: row.id as string, version: linkedVersion ?? (row.version as number),
+      ...[...contractMap.values()].map(({ row, baseline }) => ({
+        entityType: 'contract', entityId: row.id as string,
+        version: baseline?.revisionNumber ?? (row.version as number),
+        baselineId: baseline?.id ?? null,
+        contentHash: baseline?.contentHash ?? null,
       })),
       { entityType: 'task', entityId: task.id, version: task.version },
     ];
@@ -591,7 +656,7 @@ agentContextRouter.get(
       requirements: requirements.map(toRequirement),
       features: features.map(toFeature),
       designDocs: designDocs.map(toDesignDoc),
-      contracts: [...contractMap.values()].map(({ row, linkedVersion }) => toContract(row, linkedVersion)),
+      contracts: [...contractMap.values()].map(({ row, baseline }) => toContract(row, baseline)),
       repositories: repositories.map(toRepository),
       dependencies,
       blockedBy,
@@ -600,6 +665,7 @@ agentContextRouter.get(
       changesets,
       testCases,
       testRuns,
+      runnerAttestations,
       reviews: reviews.map((r) => ({
         id: r.id, targetType: r.target_type, targetId: r.target_id, status: r.status,
         comments: r.comments ?? null, createdAt: r.created_at,

@@ -1,4 +1,4 @@
--- 008: 人类可读短编号（UI 重设计 §9.4）
+-- 008: 人类可读短编号（UI 设计系统 §9.4）
 -- requirements/features/tasks/issues/change_requests 增加项目内自增 seq，
 -- 全站以 REQ-12 / FEAT-3 / TASK-47 / ISS-9 / CR-5 呈现与检索。
 -- 分配走 BEFORE INSERT 触发器 + project_seq_counters 行锁自增：

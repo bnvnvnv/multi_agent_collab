@@ -2,7 +2,7 @@
 
 版本：v0.3  
 日期：2026-07-06  
-用途：本文件是给本地 Agents 读取的最高优先级工程执行规则。任何 Agent 在实现本系统前，必须先阅读本文件和 `00_START_HERE.md`。
+用途：本文件是给本地 Agents 读取的最高优先级工程执行规则。任何 Agent 在实现本系统前，必须先阅读本文件和 `docs/spec/00_START_HERE.md`。
 
 ## 0. 总目标
 
@@ -22,11 +22,11 @@
 
 ## 1. 本地 Agent 实现顺序
 
-本系统按"一次交付完整端到端系统"交付：按 `01_product/03_SCOPE_AND_MVP_PLAN.md` 的 Phase 顺序实现，全部 Phase 均为交付范围，最终验收以全功能为准。本地 Agent 不要一上来实现 UI 动画。请严格按以下顺序：
+本系统按"一次交付完整端到端系统"交付：按 `docs/spec/01_product/03_SCOPE_AND_MVP_PLAN.md` 的 Phase 顺序实现，全部 Phase 均为交付范围，最终验收以全功能为准。本地 Agent 不要一上来实现 UI 动画。请严格按以下顺序：
 
-1. 阅读 `00_START_HERE.md` 和 `00_DOCUMENT_INDEX.md`。
-2. 阅读产品与范围文档：`01_product/`。
-3. 阅读架构和领域模型：`02_architecture/`。
+1. 阅读 `docs/spec/00_START_HERE.md` 和 `docs/spec/00_DOCUMENT_INDEX.md`。
+2. 阅读产品与范围文档：`docs/spec/01_product/`。
+3. 阅读架构和领域模型：`docs/spec/02_architecture/`。
 4. 优先实现后端核心事实源：
    - Account / API Key / Agent Identity
    - Project / Repository
@@ -36,9 +36,9 @@
    - TestCase / TestRun / Review / Issue
    - TimelineEvent / CanvasNode / CanvasEdge
 5. 实现 API 和状态机，参考：
-   - `03_backend/04_API_DESIGN.md`
-   - `03_backend/05_OPENAPI.yaml`
-   - `03_backend/07_STATE_TRANSITION_RULES.md`
+   - `docs/spec/03_backend/04_API_DESIGN.md`
+   - `docs/spec/03_backend/05_OPENAPI.yaml`
+   - `docs/spec/03_backend/07_STATE_TRANSITION_RULES.md`
 6. 实现 Agent 上下文接口：
    - `GET /api/v1/agent/tasks/{taskId}/context-package`
    - `GET /api/v1/agent/tasks/{taskId}/next-actions`
@@ -71,8 +71,8 @@
 
 系统交付通过标准见：
 
-- `07_testing_acceptance/02_ACCEPTANCE_CRITERIA.md`
-- `07_testing_acceptance/05_ENGINEERING_ACCEPTANCE_CHECKLIST.md`
+- `docs/spec/07_testing_acceptance/02_ACCEPTANCE_CRITERIA.md`
+- `docs/spec/07_testing_acceptance/05_ENGINEERING_ACCEPTANCE_CHECKLIST.md`
 
 最终验收 = 全部功能通过，不存在分期裁剪。系统必须支持以下完整闭环：
 
@@ -131,8 +131,8 @@
 
 任何 Agent 不得在以下条件未满足时声明系统完成：
 
-- `05_OPENAPI.yaml` 中的全部接口已实现。
-- `03_DATABASE_SCHEMA.sql` 对应核心表已落库或等价实现。
+- `docs/spec/03_backend/05_OPENAPI.yaml` 中的全部接口已实现。
+- `docs/spec/03_backend/03_DATABASE_SCHEMA.sql` 对应核心表已落库或等价实现。
 - 所有状态机单元测试通过。
 - 至少 5 条核心 E2E 场景通过。
 - 任务 Done 规则由服务端强制检查。

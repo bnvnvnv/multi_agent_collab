@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# 后端多阶段构建：tsc 编译 → 仅带生产依赖运行 node dist（不用 tsx 跑生产，R2 工程 P3）
+# 后端多阶段构建：tsc 编译 -> 仅带生产依赖运行 node dist，生产环境不加载 tsx。
 
 FROM node:22-alpine AS build
 WORKDIR /app
@@ -12,6 +12,7 @@ RUN npm run build && npm prune --omit=dev
 FROM node:22-alpine
 ENV NODE_ENV=production
 WORKDIR /app
+RUN apk add --no-cache docker-cli git
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 # migrate.ts 运行时从 dist/database/ 向上解析 ../../migrations

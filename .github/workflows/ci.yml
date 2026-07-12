@@ -1,48 +1,23 @@
-# 最小 CI（对应 docs/spec/06_engineering/05_CI_CD_AND_QUALITY_GATES.md 的第一落地版）：
-# typecheck×2 + 后端全量测试 + e2e 九场景 + 前端构建 + skill 离线测试。
-# 后端/e2e 在 Linux 上不用嵌入式 PG（其二进制定位是 Windows 专用），改用服务容器。
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   backend:
+    name: backend
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16.4-alpine
-        env:
-          POSTGRES_USER: collab
-          POSTGRES_PASSWORD: collab
-          POSTGRES_DB: collab
-        ports:
-          - "5432:5432"
-        options: >-
-          --health-cmd "pg_isready -U collab"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-    env:
-      DATABASE_URL: postgres://collab:collab@localhost:5432/collab
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: backend/package-lock.json
-      - run: npm ci
-        working-directory: backend
-      - run: npm run typecheck
-        working-directory: backend
-      - run: npm test
-        working-directory: backend
-
-  e2e:
-    runs-on: ubuntu-latest
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16.4-alpine
@@ -51,47 +26,275 @@ jobs:
           POSTGRES_PASSWORD: collab
           POSTGRES_DB: postgres
         ports:
-          # e2e harness 探测 localhost:5433（EMBEDDED_PG_PORT 默认值），可达即跳过嵌入式启动
-          - "5433:5432"
+          - "5432:5432"
         options: >-
-          --health-cmd "pg_isready -U collab"
+          --health-cmd "pg_isready -U collab -d postgres"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://collab:collab@localhost:5432/collab_backend_ci
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm ci
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        run: npm ci
         working-directory: backend
-      - run: npm ci
-        working-directory: e2e
-      - run: npm test
-        working-directory: e2e
+      - name: Typecheck backend
+        run: npm run typecheck
+        working-directory: backend
+      - name: Run full backend test suite
+        run: npm test
+        working-directory: backend
+
+  openapi:
+    name: openapi
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Check documentation metadata
+        run: npm run check:docs
+      - name: Install backend parser dependency
+        run: npm ci
+        working-directory: backend
+      - name: Check runtime routes against OpenAPI baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$(npm run check:openapi)"
+          printf '%s\n' "$output"
+          expected='OpenAPI route coverage passed: runtime=156, documented=156, operationIds=156'
+          if ! grep -Fqx "$expected" <<<"$output"; then
+            printf 'Expected exact OpenAPI baseline: %s\n' "$expected" >&2
+            exit 1
+          fi
 
   frontend:
+    name: frontend
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
+      - name: Install frontend dependencies
+        run: npm ci
         working-directory: frontend
-      # build = tsc -b + vite build，覆盖 typecheck
-      - run: npm run build
+      - name: Run frontend tests
+        run: npm test
         working-directory: frontend
+      - name: Typecheck frontend
+        run: npm run typecheck
+        working-directory: frontend
+      - name: Build frontend and enforce bundle budget
+        run: npm run build
+        working-directory: frontend
+      - name: Upload frontend distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  api-e2e:
+    name: api-e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_USER: collab
+          POSTGRES_PASSWORD: collab
+          POSTGRES_DB: postgres
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U collab -d postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      E2E_DATABASE_URL: postgres://collab:collab@localhost:5432/collab_e2e_ci
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            e2e/package-lock.json
+      - name: Install backend dependencies
+        run: npm ci
+        working-directory: backend
+      - name: Install E2E dependencies
+        run: npm ci
+        working-directory: e2e
+      - name: Typecheck E2E harness
+        run: npm run typecheck
+        working-directory: e2e
+      - name: Run API E2E suite
+        run: npm test
+        working-directory: e2e
+
+  browser:
+    name: browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_USER: collab
+          POSTGRES_PASSWORD: collab
+          POSTGRES_DB: postgres
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U collab -d postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://collab:collab@localhost:5432/postgres
+      BROWSER_DATABASE_NAME: collab_browser_ci
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+            e2e/package-lock.json
+      - name: Install backend dependencies
+        run: npm ci
+        working-directory: backend
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+      - name: Install E2E dependencies
+        run: npm ci
+        working-directory: e2e
+      - name: Install Chromium and system dependencies
+        run: npx playwright install --with-deps chromium
+        working-directory: e2e
+      - name: Run all browser release scenarios serially
+        run: npm run test:browser -- --workers=1
+        working-directory: e2e
+      - name: Upload browser diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-diagnostics
+          path: |
+            e2e/playwright-report
+            e2e/test-results/browser
+          if-no-files-found: warn
+          retention-days: 14
 
   skill:
+    name: skill
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pytest
-      - run: python -m pytest tests -q
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ steps.setup-python.outputs.python-version }}-pytest
+      - name: Install pytest
+        run: python -m pip install pytest
+      - name: Run offline Skill tests
+        run: python -m pytest tests -q
         working-directory: skill/python
+
+  backup-restore:
+    name: backup-restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_USER: collab
+          POSTGRES_PASSWORD: collab
+          POSTGRES_DB: collab_backup_fixture
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U collab -d postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        run: npm ci
+        working-directory: backend
+      - name: Migrate backup fixture database
+        run: npm run migrate
+        working-directory: backend
+        env:
+          DATABASE_URL: postgres://collab:collab@localhost:5432/collab_backup_fixture
+      - name: Seed backup fixture database
+        run: npm run seed
+        working-directory: backend
+        env:
+          DATABASE_URL: postgres://collab:collab@localhost:5432/collab_backup_fixture
+      - name: Exercise backup, verification, restore drill, and safety guards
+        run: bash scripts/test-backup-restore.sh
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          BACKUP_TEST_DB_NAME: collab_backup_fixture
+          DB_USER: collab
+
+  compose-smoke:
+    name: compose-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Build and exercise an empty-volume production stack
+        run: bash scripts/compose-smoke.sh

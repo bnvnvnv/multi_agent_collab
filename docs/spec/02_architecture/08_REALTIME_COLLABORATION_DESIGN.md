@@ -135,37 +135,45 @@ Authorization: Bearer <API_KEY>
 
 ### 4.1 编辑锁
 
-当Agent开始编辑文档时,应发送软锁信号（编辑者身份由鉴权头识别）:
+当人类或 Agent 开始编辑文档时，客户端为当前标签页生成 UUID `editorSessionId`，通过 PUT 获取软锁；
+同一 PUT 路由也用于 heartbeat。编辑者身份完全来自鉴权上下文的 Account/API Key/Agent 三元组：
 
 ```http
-POST /api/v1/requirements/req-001/edit-lock
+PUT /api/v1/projects/{projectId}/document-edit-sessions/{editorSessionId}
 Content-Type: application/json
 Authorization: Bearer <API_KEY>
 
 {
-  "lockType": "soft"
+  "documentType": "requirement",
+  "documentId": "requirement-uuid"
 }
 ```
 
-**响应**:
+TTL 固定 90 秒；客户端建议每 30 秒 heartbeat。离开编辑态时幂等释放：
+
+```http
+DELETE /api/v1/projects/{projectId}/document-edit-sessions/{editorSessionId}
+```
+
+页面首次加载或 SSE 重连后获取项目全量快照：
+
+```http
+GET /api/v1/projects/{projectId}/document-edit-sessions
+```
+
+**PUT 响应**:
 
 ```json
 {
-  "lockAcquired": true,
-  "currentEditors": [
-    {
-      "agentIdentityId": "agent-003",
-      "agentName": "Analyst-A",
-      "lockedAt": "2026-07-03T10:45:00Z",
-      "lockExpiresAt": "2026-07-03T10:50:00Z"
-    }
-  ]
+  "acquired": true,
+  "session": { "editorSessionId": "uuid", "expiresAt": "2026-07-03T10:46:30Z" },
+  "snapshot": { "projectId": "uuid", "ttlSeconds": 90, "editors": [{ "editorSessionId": "uuid" }] }
 }
 ```
 
 软锁不阻止其他Agent编辑,但会:
 - 在UI上显示"XX正在编辑"
-- 通过SSE推送给其他在线Agent
+- 通过 `document.editors.changed` 全量快照事件推送给其他在线Agent
 - 建议其他Agent等待或协调
 
 ### 4.2 在线Agent追踪

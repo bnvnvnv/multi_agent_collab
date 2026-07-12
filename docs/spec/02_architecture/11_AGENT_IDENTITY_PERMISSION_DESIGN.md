@@ -261,6 +261,8 @@ const ROLE_DEFINITIONS: RolePermissions[] = [
       'design:review',
       'task:read',
       'changeset:read',
+      'test_case:read',
+      'test_run:read',
       'review:create',
       'review:submit',
       'issue:create',
