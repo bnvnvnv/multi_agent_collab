@@ -9,6 +9,7 @@ import { Errors } from '../../common/errors.js';
 import { h, parseBody, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
+import { assertDesignRequirementsAnalysisApproved } from '../design/design.controller.js';
 import { openReviewRound, toReviewRound } from '../review/review-rounds.js';
 
 export const contractRouter = Router();
@@ -112,6 +113,7 @@ contractRouter.post(
             )
           ).rows[0];
           if (!design) throw Errors.notFound('设计文档', body.designDocId);
+          await assertDesignRequirementsAnalysisApproved(client, body.designDocId);
         }
         const row = (
           await client.query(
@@ -195,6 +197,9 @@ contractRouter.post(
       const row = await loadContract(client, pathParam(req, 'contractId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       await assertProjectCapability(client, req.auth, row.project_id, 'contract:freeze');
+      if (row.design_doc_id) {
+        await assertDesignRequirementsAnalysisApproved(client, row.design_doc_id as string);
+      }
       // 仅 approved 可冻结（04_STATUS_MACHINES §4）
       const target = assertTransition('contract', row.status, 'freeze');
       const revision = (
@@ -312,6 +317,9 @@ contractRouter.patch(
       const row = await loadContract(client, pathParam(req, 'contractId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       await assertProjectCapability(client, req.auth, row.project_id, 'contract:update');
+      if (row.design_doc_id) {
+        await assertDesignRequirementsAnalysisApproved(client, row.design_doc_id as string);
+      }
       if (!EDITABLE_STATUSES.includes(row.status)) {
         throw Errors.invalidState(
           `契约当前状态为 ${row.status}，不允许直接编辑（frozen 需走 Change Request）`,
@@ -368,6 +376,9 @@ contractRouter.post(
       const row = await loadContract(client, pathParam(req, 'contractId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       await assertProjectCapability(client, req.auth, row.project_id, 'contract:submit');
+      if (row.design_doc_id) {
+        await assertDesignRequirementsAnalysisApproved(client, row.design_doc_id as string);
+      }
       const target = assertTransition('contract', row.status, 'submit_review');
       const reviewRound = await openReviewRound(client, req.auth, {
         projectId: row.project_id,

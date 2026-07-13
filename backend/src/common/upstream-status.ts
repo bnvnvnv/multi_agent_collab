@@ -110,10 +110,7 @@ async function recomputeFeatureStatus(client: pg.PoolClient, auth: AuthContext, 
 
   let next: string;
   if (taskStatuses.some((s) => TASK_PROBLEM_STATES.includes(s))) next = 'problem';
-  else if (taskStatuses.length > 0 && taskStatuses.every((s) => s === 'done')) {
-    const { latestApprovedFeatureStage } = await import('../modules/review/feature-stage-review.js');
-    next = await latestApprovedFeatureStage(client, featureId, 'acceptance') ? 'done' : 'verifying';
-  }
+  else if (taskStatuses.length > 0 && taskStatuses.every((s) => s === 'done')) next = 'done';
   else if (taskStatuses.length > 0 && taskStatuses.every((s) => s === 'passed' || s === 'done')) next = 'verifying';
   else if (taskStatuses.some((s) => TASK_DEV_STATES.includes(s))) next = 'developing';
   else if (designStatuses.length > 0 && designStatuses.every((s) => s === 'approved' || s === 'frozen')) {

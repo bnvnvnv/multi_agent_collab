@@ -25,26 +25,33 @@ import {
 } from 'lucide-react';
 import * as api from '../api/client';
 import { ApiError } from '../api/client';
-import type { ClaimNextResponse, WorkItem, WorkType } from '../api/types';
+import type { ClaimNextResponse, WorkItem, WorkType, WorkflowReviewStage } from '../api/types';
 import AgentAvatar from '../components/AgentAvatar/AgentAvatar';
 import DetailDrawer from '../components/DetailDrawer/DetailDrawer';
 import { PrioBadge, RefBadge } from '../components/RefBadge';
 import StatusBadge from '../components/StatusBadge/StatusBadge';
 import { useFocusContainment } from '../hooks/useFocusContainment';
-import { useCanvasStore } from '../state/canvas';
+import { useCanvasStore, type DrawerTarget } from '../state/canvas';
 import { useSessionStore } from '../state/session';
 import { toast, toastApiError } from '../state/ui';
+import { STATUS_TEXT_COLORS, statusTone } from '../utils/status';
 import { formatDateTime, formatRelative } from '../utils/time';
-import { featureReviewStageLabel, isFeatureReviewStage } from '../utils/stageReview';
+import {
+  workflowStageReviewState,
+  workflowStageReviewStateLabel,
+  type WorkflowStageReviewState,
+  workflowReviewStageForScope,
+  workflowReviewStageLabel,
+} from '../utils/stageReview';
 
 const WORK_TYPE_META: Record<WorkType, { label: string; icon: LucideIcon; claimLabel: string }> = {
   analysis: { label: '需求分析', icon: ClipboardList, claimLabel: '领取分析' },
-  design: { label: '方案设计', icon: PenTool, claimLabel: '领取设计' },
-  dev: { label: '开发', icon: Hammer, claimLabel: '领取' },
+  design: { label: '需求设计', icon: PenTool, claimLabel: '领取设计' },
+  dev: { label: '代码编写', icon: Hammer, claimLabel: '领取开发' },
   review: { label: '评审', icon: Eye, claimLabel: '领取并评审' },
   test: { label: '测试', icon: FlaskConical, claimLabel: '领取' },
-  acceptance: { label: '完整验收', icon: FileCheck, claimLabel: '领取验收' },
-  split: { label: '拆分', icon: Scissors, claimLabel: '领取' },
+  acceptance: { label: '验收', icon: FileCheck, claimLabel: '领取验收' },
+  split: { label: '任务拆分', icon: Scissors, claimLabel: '领取拆分' },
   triage: { label: '分诊', icon: Stethoscope, claimLabel: '领取' },
 };
 const WORK_TYPES: WorkType[] = ['analysis', 'design', 'dev', 'review', 'test', 'acceptance', 'split', 'triage'];
@@ -78,29 +85,55 @@ function countdownText(expiresAt: string, now: number): string {
   return `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`;
 }
 
-/** 工作项 → 真实事实抽屉；review 可指向多类版本化对象，不能一律假设为 ChangeSet。 */
-export function drawerTargetOf(item: WorkItem) {
+const ASSIGNMENT_STAGE: Readonly<Record<string, WorkflowReviewStage>> = {
+  requirement_analysis: 'analysis',
+  requirement_design: 'design',
+  requirement_split: 'split',
+  task_development: 'development',
+  task_verification: 'verification',
+  task_acceptance: 'acceptance',
+};
+
+export function workflowStageOfWorkItem(item: WorkItem): WorkflowReviewStage | undefined {
+  const explicit = workflowReviewStageForScope(item.ref.type, item.extra?.targetStage);
+  if (explicit) return explicit;
+  const byAssignment = item.extra?.assignmentKind
+    ? ASSIGNMENT_STAGE[item.extra.assignmentKind]
+    : undefined;
+  const assignmentStage = workflowReviewStageForScope(item.ref.type, byAssignment);
+  if (assignmentStage) return assignmentStage;
   if (item.workType === 'review') {
-    const targetStage = item.extra?.targetStage;
-    const reviewStage = isFeatureReviewStage(targetStage) ? targetStage : undefined;
+    // Requirement analysis is the native revision review and stores target_stage = NULL.
+    return item.ref.type === 'requirement' && item.extra?.targetStage == null ? 'analysis' : undefined;
+  }
+  const byWorkType = item.workType === 'analysis' ? 'analysis'
+    : item.workType === 'design' ? 'design'
+      : item.workType === 'split' ? 'split'
+        : item.workType === 'dev' ? 'development'
+          : item.workType === 'test' ? 'verification'
+            : item.workType === 'acceptance' ? 'acceptance'
+              : undefined;
+  return workflowReviewStageForScope(item.ref.type, byWorkType);
+}
+
+/** 工作项 → 真实事实抽屉；Agent 工作类型与产品阶段通过 workflowStage 分离。 */
+export function drawerTargetOf(item: WorkItem): DrawerTarget {
+  const workflowStage = workflowStageOfWorkItem(item);
+  if (workflowStage) {
+    return {
+      entityType: item.ref.type,
+      entityId: item.ref.id,
+      ...(item.ref.type === 'task' ? { taskId: item.ref.id } : {}),
+      workflowStage,
+      label: item.title,
+      status: item.status,
+    };
+  }
+  if (item.workType === 'review') {
     return {
       entityType: item.ref.type,
       entityId: item.ref.id,
       taskId: item.task?.id,
-      label: item.title,
-      status: item.status,
-      ...(item.ref.type === 'feature' && reviewStage
-        ? { featureId: item.ref.id, reviewStage }
-        : {}),
-    };
-  }
-  const targetStage = item.extra?.targetStage;
-  if (item.ref.type === 'feature' && isFeatureReviewStage(targetStage)) {
-    return {
-      entityType: 'feature',
-      entityId: item.ref.id,
-      featureId: item.ref.id,
-      reviewStage: targetStage,
       label: item.title,
       status: item.status,
     };
@@ -125,14 +158,75 @@ export function assignmentActionsOf(item: WorkItem) {
   return { canComplete: manageable && item.workType !== 'dev', canRelease: manageable && item.workType !== 'dev' };
 }
 
-/** held Review receipt 的 target.status 是底层实体状态，不是阶段批准有效性。 */
-export function workItemDisplayStatus(item: WorkItem): string {
-  if (item.workType !== 'review' || item.readiness !== 'held') return item.status;
-  if (item.extra?.effectiveStatus === 'stale') return 'stale_review';
-  if (item.extra?.effectiveStatus === 'approved') {
-    return item.extra.isCurrent === true ? 'approved' : 'approval_unknown';
+/**
+ * WorkItem.status may be a Task/evidence state. The visible lifecycle is always
+ * the same strict four-state review model used by the main canvas.
+ */
+export function workItemDisplayStatus(item: WorkItem): WorkflowStageReviewState {
+  const fallbackStatus = item.workType === 'review'
+    ? 'pending_review'
+    : item.workType === 'triage'
+      ? 'available'
+      : item.status;
+  return workflowStageReviewState({
+    latestStatus: item.extra?.reviewStatus,
+    effectiveStatus: item.extra?.effectiveStatus,
+    isCurrent: item.extra?.isCurrent,
+  }, fallbackStatus);
+}
+
+export interface WorkItemQualifier {
+  status: string;
+  label: string;
+  title: string;
+}
+
+const WORK_ITEM_QUALIFIERS: Readonly<Record<string, string>> = {
+  test_failed: '测试证据失败',
+  review_failed: '评审证据未通过',
+  ci_failed: 'CI 证据失败',
+  passed: '证据已通过',
+  blocked: '前序门禁阻塞',
+  context_stale: '上下文已失效',
+  lease_expired: '执行租约已过期',
+};
+
+/** Evidence/blocker detail stays visible without becoming a fifth review state. */
+export function workItemQualifier(item: WorkItem): WorkItemQualifier | null {
+  const effectiveStatus = String(item.extra?.effectiveStatus ?? '').toLowerCase();
+  if (effectiveStatus === 'stale') {
+    return {
+      status: 'context_stale',
+      label: '批准已失效',
+      title: item.extra?.invalidReason?.message ?? '评审依据已变化，需要重新领取并提交当前版本',
+    };
   }
-  return item.extra?.effectiveStatus ?? item.extra?.reviewStatus ?? 'reviewing';
+  if (
+    (effectiveStatus === 'approved' && item.extra?.isCurrent !== true)
+    || item.status === 'approval_unknown'
+  ) {
+    return {
+      status: 'approval_unknown',
+      label: '批准有效性未知',
+      title: item.extra?.invalidReason?.message ?? '历史批准不能作为当前版本的审核结论',
+    };
+  }
+  if (item.readiness === 'blocked') {
+    return {
+      status: 'blocked',
+      label: `阻塞 ${item.blockedBy?.length ?? 0} 项`,
+      title: (item.blockedBy ?? [])
+        .map((blocker) => String(blocker.message ?? blocker.reason ?? blocker.code ?? '存在未完成前置工作'))
+        .join('；'),
+    };
+  }
+  const evidenceStatus = item.status.toLowerCase();
+  const label = WORK_ITEM_QUALIFIERS[evidenceStatus];
+  return label ? { status: evidenceStatus, label, title: label } : null;
+}
+
+export function workItemExecutionState(item: WorkItem): 'idle' | 'busy' {
+  return item.readiness === 'held' ? 'busy' : 'idle';
 }
 
 /* ------------------------------ 领取凭据卡 ------------------------------ */
@@ -363,7 +457,7 @@ export default function WorkPoolPage() {
           {queue.data && items.length === 0 && (
             <div className="attn-empty">
               <AgentAvatar state="idle" size={52} name="Agent 工作池" />
-              <span>{onlyClaimable || typeFilter !== 'all' ? '当前筛选下没有工作项' : 'Agent 工作池为空，请先创建需求和功能点，或等待流程生成可领取工作'}</span>
+              <span>{onlyClaimable || typeFilter !== 'all' ? '当前筛选下没有工作项' : 'Agent 工作池为空，请先创建并提交需求，后续工作会按审核门禁逐步生成'}</span>
             </div>
           )}
           {items.length > 0 && (
@@ -374,8 +468,9 @@ export default function WorkPoolPage() {
                   <th>编号</th>
                   <th>标题</th>
                   <th>优先级</th>
-                  <th>上下文</th>
-                  <th>事实状态</th>
+                  <th>领取条件</th>
+                  <th>审核状态</th>
+                  <th>执行占用</th>
                   <th className="wq-table__actions">动作</th>
                 </tr>
               </thead>
@@ -390,7 +485,12 @@ export default function WorkPoolPage() {
                     })
                     .join('\n');
                   const assignmentActions = assignmentActionsOf(item);
-                  const reviewStageLabel = featureReviewStageLabel(item.extra?.targetStage);
+                  const reviewState = workItemDisplayStatus(item);
+                  const qualifier = workItemQualifier(item);
+                  const executionState = workItemExecutionState(item);
+                  const workflowStage = workflowStageOfWorkItem(item);
+                  const reviewStageLabel = workflowReviewStageLabel(workflowStage);
+                  const reviewStageScope = item.ref.type === 'requirement' ? '需求' : '开发任务';
                   return (
                     <tr key={`${item.workType}:${item.ref.id}`} className={item.readiness === 'held' ? 'is-held' : ''}>
                       <td className="wq-table__type"><Icon /> {meta.label}</td>
@@ -402,7 +502,7 @@ export default function WorkPoolPage() {
                         {item.workType === 'review' && (
                           <span className="wq-table__sub">
                             {reviewStageLabel
-                              ? `功能点阶段 · ${reviewStageLabel} · Revision v${item.extra?.revisionNumber ?? '?'}`
+                              ? `${reviewStageScope}阶段 · ${reviewStageLabel} · Revision v${item.extra?.revisionNumber ?? '?'}`
                               : item.task
                                 ? `TASK-${item.task.seq} · ${item.extra?.commitsCount ?? 0} commits`
                                 : item.extra?.revisionNumber != null
@@ -412,17 +512,11 @@ export default function WorkPoolPage() {
                         )}
                         {item.workType === 'test' && (
                           <span className="wq-table__sub">
-                            {item.extra?.assignmentKind === 'verification_stage_close'
-                              ? '功能点测试阶段收口 · 聚合全部开发工作项'
-                              : `Task 测试执行 · required 用例待执行 ${item.extra?.pendingCases?.length ?? 0} 条`}
+                            开发任务测试 · required 用例待执行 {item.extra?.pendingCases?.length ?? 0} 条
                           </span>
                         )}
                         {item.workType === 'acceptance' && (
-                          <span className="wq-table__sub">
-                            {item.extra?.assignmentKind === 'acceptance_stage_close'
-                              ? '功能点完整验收阶段收口'
-                              : 'Task 最终完成 · 已通过功能点完整验收'}
-                          </span>
+                          <span className="wq-table__sub">开发任务验收</span>
                         )}
                       </td>
                       <td><PrioBadge priority={item.priority} /></td>
@@ -436,15 +530,33 @@ export default function WorkPoolPage() {
                         {item.readiness === 'held' && <span className="wq-readiness">—</span>}
                       </td>
                       <td>
-                        <span title={item.extra?.invalidReason?.message}>
-                          <StatusBadge status={workItemDisplayStatus(item)} size="small" />
-                        </span>
+                        <StatusBadge
+                          status={reviewState}
+                          label={workflowStageReviewStateLabel(reviewState)}
+                          size="small"
+                        />
+                        {qualifier && (
+                          <span
+                            className="wq-table__sub"
+                            data-tone={statusTone(qualifier.status)}
+                            title={qualifier.title}
+                            style={{ color: STATUS_TEXT_COLORS[statusTone(qualifier.status)] }}
+                          >
+                            {qualifier.label}
+                          </span>
+                        )}
+                      </td>
+                      <td>
                         {item.readiness === 'held' && item.holder && (
                           <span className="wq-holder" title={`占用至 ${formatDateTime(item.holdExpiresAt ?? undefined)}`}>
                             <AgentAvatar state="busy" size={18} name={item.holder.displayName} />
                             {item.holder.isMe ? '我' : item.holder.displayName} · <span className="num">{remainText(item.holdExpiresAt, now)}</span>
                           </span>
                         )}
+                        {executionState === 'busy' && !item.holder && (
+                          <span className="wq-readiness" style={{ color: STATUS_TEXT_COLORS.yellow }}>Agent 工作中</span>
+                        )}
+                        {executionState === 'idle' && <span className="wq-muted">未占用</span>}
                       </td>
                       <td className="wq-table__actions">
                         {item.readiness === 'ready' && item.claimableByMe && (
@@ -495,16 +607,15 @@ export default function WorkPoolPage() {
       {/* 右侧详情抽屉（与图谱页同一套） */}
       {selected && (
         <DetailDrawer
-          key={`${selected.entityType}:${selected.entityId}:${selected.reviewStage ?? ''}`}
+          key={`${selected.entityType}:${selected.entityId}:${selected.workflowStage ?? ''}`}
           entityType={selected.entityType}
           entityId={selected.entityId}
           initialMode={drawerMode}
           fallbackLabel={selected.label}
           fallbackStatus={selected.status}
           taskId={selected.taskId}
-          featureId={selected.featureId}
-          reviewStage={selected.reviewStage}
-          designGates={selected.designGates}
+          workflowStage={selected.workflowStage}
+          designArtifacts={selected.designArtifacts}
           initialTaskTab={selected.taskTab}
           onClose={closeDrawer}
         />

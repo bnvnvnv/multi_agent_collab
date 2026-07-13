@@ -231,6 +231,7 @@ export default function MarkdownEditor({
       onSaved();
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: entityQueryKey }),
+        queryClient.invalidateQueries({ queryKey: ['stage-review'] }),
         queryClient.invalidateQueries({ queryKey: ['timeline'] }),
       ]).catch(() => undefined);
     } catch (error) {

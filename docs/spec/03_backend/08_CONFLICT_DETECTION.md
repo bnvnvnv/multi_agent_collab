@@ -59,7 +59,7 @@ path:src/modules/payment/*
 
 - 创建任务；
 - 修改任务影响范围；
-- 任务提交评审；
+- Requirement split 提交评审；
 - 任务领取；
 - 提交 ChangeSet；
 - Contract 变更；

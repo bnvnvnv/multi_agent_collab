@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkItem } from '../api/types';
-import { assignmentActionsOf, drawerTargetOf, workItemDisplayStatus } from './WorkPoolPage';
+import {
+  assignmentActionsOf,
+  drawerTargetOf,
+  workflowStageOfWorkItem,
+  workItemDisplayStatus,
+  workItemExecutionState,
+  workItemQualifier,
+} from './WorkPoolPage';
 
 function workItem(overrides: Partial<WorkItem>): WorkItem {
   return {
@@ -51,7 +58,7 @@ describe('Agent work item drawer target', () => {
     expect(drawerTargetOf(designItem)).toMatchObject({ entityType: 'feature', entityId: 'feature-a' });
   });
 
-  it('keeps a Feature stage review attached to its original stage instead of creating a review node', () => {
+  it('opens an unsupported Feature review queue item as artifact details only', () => {
     const item = workItem({
       ref: { type: 'feature', id: 'feature-a', seq: 5 },
       extra: {
@@ -62,29 +69,57 @@ describe('Agent work item drawer target', () => {
       },
     });
 
-    expect(drawerTargetOf(item)).toMatchObject({
+    expect(drawerTargetOf(item)).toEqual({
       entityType: 'feature',
       entityId: 'feature-a',
-      featureId: 'feature-a',
-      reviewStage: 'verification',
+      taskId: undefined,
+      label: item.title,
+      status: item.status,
     });
   });
 
   it.each([
-    ['test', 'verification_stage_close', 'verification'],
-    ['acceptance', 'acceptance_stage_close', 'acceptance'],
-  ] as const)('opens %s Feature stage-close work on the stage panel', (workType, assignmentKind, targetStage) => {
+    ['analysis', 'requirement', 'requirement_analysis', 'analysis'],
+    ['design', 'requirement', 'requirement_design', 'design'],
+    ['split', 'requirement', 'requirement_split', 'split'],
+    ['dev', 'task', 'task_development', 'development'],
+    ['test', 'task', 'task_verification', 'verification'],
+    ['acceptance', 'task', 'task_acceptance', 'acceptance'],
+  ] as const)(
+    'opens %s assignment kind %s on its %s workflow panel',
+    (workType, entityType, assignmentKind, workflowStage) => {
+      const item = workItem({
+        workType,
+        ref: { type: entityType, id: `${entityType}-stage`, seq: 8 },
+        extra: { assignmentKind, targetStage: workflowStage },
+      });
+
+      expect(workflowStageOfWorkItem(item)).toBe(workflowStage);
+      expect(drawerTargetOf(item)).toMatchObject({
+        entityType,
+        entityId: `${entityType}-stage`,
+        workflowStage,
+      });
+    },
+  );
+
+  it.each([
+    ['requirement', null, 'analysis'],
+    ['requirement', 'design', 'design'],
+    ['requirement', 'split', 'split'],
+    ['task', 'development', 'development'],
+    ['task', 'verification', 'verification'],
+    ['task', 'acceptance', 'acceptance'],
+  ] as const)('opens a %s review with targetStage %s on the workflow panel', (entityType, targetStage, stage) => {
     const item = workItem({
-      workType,
-      ref: { type: 'feature', id: 'feature-stage-close', seq: 6 },
-      extra: { assignmentKind, targetStage },
+      ref: { type: entityType, id: `${entityType}-review`, seq: 9 },
+      extra: { targetType: entityType, targetStage, reviewRoundId: 'round-stage' },
     });
 
     expect(drawerTargetOf(item)).toMatchObject({
-      entityType: 'feature',
-      entityId: 'feature-stage-close',
-      featureId: 'feature-stage-close',
-      reviewStage: targetStage,
+      entityType,
+      entityId: `${entityType}-review`,
+      workflowStage: stage,
     });
   });
 
@@ -106,7 +141,7 @@ describe('Agent work item drawer target', () => {
     expect(assignmentActionsOf({ ...mine, workType: 'dev' })).toEqual({ canComplete: false, canRelease: false });
   });
 
-  it('does not present an underlying Feature approved status as a held stage-review approval', () => {
+  it('does not present an underlying entity status as a held workflow-stage approval', () => {
     const heldReview = workItem({
       status: 'design_approved',
       readiness: 'held',
@@ -115,8 +150,8 @@ describe('Agent work item drawer target', () => {
       holder: { displayName: 'me', agentName: null, isMe: true },
     });
 
-    expect(workItemDisplayStatus(heldReview)).toBe('reviewing');
-    expect(workItemDisplayStatus({
+    expect(workItemDisplayStatus(heldReview)).toBe('pending_review');
+    const staleReview = {
       ...heldReview,
       extra: {
         targetStage: 'design',
@@ -125,11 +160,61 @@ describe('Agent work item drawer target', () => {
         isCurrent: false,
         invalidReason: { code: 'STAGE_REVIEW_STALE', message: '设计证据已变化' },
       },
-    })).toBe('stale_review');
+    } satisfies WorkItem;
+    expect(workItemDisplayStatus(staleReview)).toBe('available');
+    expect(workItemQualifier(staleReview)).toMatchObject({
+      status: 'context_stale',
+      label: '批准已失效',
+      title: '设计证据已变化',
+    });
     expect(workItemDisplayStatus({
       ...heldReview,
       extra: { targetStage: 'design', reviewStatus: 'approved', effectiveStatus: 'approved', isCurrent: true },
     })).toBe('approved');
-    expect(workItemDisplayStatus({ ...heldReview, workType: 'design' })).toBe('design_approved');
+    expect(workItemDisplayStatus({ ...heldReview, workType: 'design' })).toBe('available');
+  });
+
+  it('keeps execution occupancy and evidence qualifiers orthogonal to review state', () => {
+    const heldRework = workItem({
+      workType: 'test',
+      ref: { type: 'task', id: 'task-rework', seq: 11 },
+      status: 'test_failed',
+      readiness: 'held',
+      claimableByMe: false,
+      holder: { displayName: 'tester', agentName: 'test-agent', isMe: false },
+      extra: {
+        assignmentKind: 'task_verification',
+        targetStage: 'verification',
+        reviewStatus: 'changes_requested',
+        effectiveStatus: 'changes_requested',
+      },
+    });
+
+    expect(workItemDisplayStatus(heldRework)).toBe('changes_requested');
+    expect(workItemExecutionState(heldRework)).toBe('busy');
+    expect(workItemQualifier(heldRework)).toMatchObject({
+      status: 'test_failed',
+      label: '测试证据失败',
+    });
+
+    const blocked = workItem({
+      workType: 'dev',
+      ref: { type: 'task', id: 'task-blocked', seq: 12 },
+      status: 'blocked',
+      readiness: 'blocked',
+      claimableByMe: false,
+      blockedBy: [{ code: 'PREDECESSOR_STALE', message: '任务拆分批准已失效' }],
+      extra: { assignmentKind: 'task_development', targetStage: 'development' },
+    });
+    expect(workItemDisplayStatus(blocked)).toBe('available');
+    expect(workItemExecutionState(blocked)).toBe('idle');
+    expect(workItemQualifier(blocked)).toMatchObject({ status: 'blocked', label: '阻塞 1 项' });
+
+    const issueTriage = workItem({
+      workType: 'triage',
+      ref: { type: 'issue', id: 'issue-open', seq: 13 },
+      status: 'open',
+    });
+    expect(workItemDisplayStatus(issueTriage)).toBe('available');
   });
 });

@@ -10,9 +10,8 @@ import {
   prepareFeatureDesignApproved,
   createTask,
   approveTask,
-  approveFeatureStage,
+  approveWorkflowStage,
   submitChangeset,
-  submitReviewDecision,
   createTestCase,
   type Actor,
 } from '../../test/helpers.js';
@@ -21,6 +20,7 @@ let app: Express;
 let projectId: string;
 let reviewer: Actor;
 let tester: Actor;
+let workflowReviewer: Actor;
 
 // 贯穿链路共享对象（beforeAll 一次性搭建：test_failed 任务 + 依赖 + 冲突对）
 let requirementId: string;
@@ -45,6 +45,7 @@ beforeAll(async () => {
   repositoryId = seed.repositoryId;
   reviewer = await registerMember(app, projectId, 'graph-reviewer');
   tester = await registerMember(app, projectId, 'graph-tester', 'tester');
+  workflowReviewer = await registerMember(app, projectId, 'graph-workflow-reviewer');
 
   const prepared = await prepareFeatureDesignApproved(app, projectId, reviewer, 'graph');
   const { requirement, feature, design, contract, frozenContract: frozen } = prepared;
@@ -73,8 +74,7 @@ beforeAll(async () => {
     changedAreas: ['api:POST:/api/graph/a'],
   });
   changesetId = cs.id;
-  await submitReviewDecision(app, reviewer, cs.reviewRound.id, 'approved');
-  await approveFeatureStage(app, reviewer, featureId, 'development');
+  await approveWorkflowStage(app, workflowReviewer, 'task', taskAId, 'development');
   const tc = await createTestCase(app, tester, taskAId, { title: 'graph-必测用例' });
   testCaseId = tc.id;
   const run = await request(app)
@@ -101,6 +101,9 @@ beforeAll(async () => {
   // 任务 B：依赖 A（depends_on 边）
   const taskB = await createTask(app, projectId, [featureId], {
     title: 'graph-任务B',
+    requirementIds: [requirementId],
+    designDocIds: [designId],
+    contractLinks: [{ contractBaselineId: frozen.baseline.id, relationType: 'implements' }],
     impactAreas: [{ areaType: 'api', areaKey: 'POST:/api/graph/b', changeType: 'create' }],
     dependencies: [{ dependsOnTaskId: taskAId, dependencyType: 'blocks' }],
   });
@@ -109,12 +112,18 @@ beforeAll(async () => {
   // 任务 C/D：同 API 影响范围 → 冲突边
   const taskC = await createTask(app, projectId, [featureId], {
     title: 'graph-任务C',
+    requirementIds: [requirementId],
+    designDocIds: [designId],
+    contractLinks: [{ contractBaselineId: frozen.baseline.id, relationType: 'implements' }],
     impactAreas: [{ areaType: 'api', areaKey: 'POST:/api/graph/shared', changeType: 'modify' }],
   });
   taskCId = taskC.id;
   await approveTask(app, reviewer, taskCId); // ready → 参与冲突检测
   const taskD = await createTask(app, projectId, [featureId], {
     title: 'graph-任务D',
+    requirementIds: [requirementId],
+    designDocIds: [designId],
+    contractLinks: [{ contractBaselineId: frozen.baseline.id, relationType: 'implements' }],
     impactAreas: [{ areaType: 'api', areaKey: 'POST:/api/graph/shared', changeType: 'modify' }],
   });
   taskDId = taskD.id;
@@ -253,16 +262,16 @@ describe('GraphProjection 项目全集', () => {
     expect(projection.edges.some((edge) => edge.source === decisionId || edge.target === decisionId)).toBe(false);
   });
 
-  it('保留 Issue relation_type，并把 Feature 阶段 Issue 只投影到原阶段', async () => {
+  it('保留 Issue relation_type，并把节点打回 Issue 只投影到原 Task 代码编写节点', async () => {
     const created = await request(app)
       .post('/api/v1/issues')
       .set(DEV_AUTH)
       .set('Idempotency-Key', 'graph-stage-issue-relation')
       .send({
         projectId,
-        title: 'graph-开发阶段打回',
+        title: 'graph-代码编写阶段打回',
         severity: 'high',
-        links: [{ targetType: 'feature', targetId: featureId, relationType: 'stage:development' }],
+        links: [{ targetType: 'task', targetId: taskAId, relationType: 'stage:development' }],
       });
     expect(created.status).toBe(201);
 
@@ -270,21 +279,24 @@ describe('GraphProjection 项目全集', () => {
     expect(canonical.edges).toContainEqual(expect.objectContaining({
       sourceType: 'issue',
       source: created.body.id,
-      targetType: 'feature',
-      target: featureId,
+      targetType: 'task',
+      target: taskAId,
       relationType: 'issue_relates_to',
       label: 'stage:development',
     }));
 
     const workflow = workflowCanvasProjection(canonical);
-    const issuesFor = (type: string) => (
-      workflow.nodes.find((node) => node.type === type && node.id === featureId)?.data.workflow as {
+    const issuesFor = (type: string, id: string) => (
+      workflow.nodes.find((node) => node.type === type && node.id === id)?.data.workflow as {
         issues: Array<{ id: string }>;
-      }
-    ).issues.map((issue) => issue.id);
-    expect(issuesFor('development_phase')).toContain(created.body.id);
-    for (const type of ['feature', 'verification_phase', 'acceptance_phase']) {
-      expect(issuesFor(type)).not.toContain(created.body.id);
+      } | undefined
+    )?.issues.map((issue) => issue.id) ?? [];
+    expect(issuesFor('task', taskAId)).toContain(created.body.id);
+    for (const taskId of [taskBId, taskCId, taskDId]) {
+      expect(issuesFor('task', taskId)).not.toContain(created.body.id);
+    }
+    for (const type of ['verification_phase', 'acceptance_phase']) {
+      expect(issuesFor(type, taskAId)).not.toContain(created.body.id);
     }
   });
 
@@ -292,19 +304,20 @@ describe('GraphProjection 项目全集', () => {
     const canonical = await buildGraphProjection(getPool(), projectId);
     const workflow = workflowCanvasProjection(canonical);
     const types = new Set(workflow.nodes.map((node) => node.type));
-    for (const type of ['requirement', 'feature', 'development_phase', 'verification_phase', 'acceptance_phase']) {
+    for (const type of [
+      'requirement_analysis_phase', 'requirement_design_phase', 'task_split_phase', 'task', 'verification_phase',
+    ]) {
       expect(types.has(type), type).toBe(true);
     }
-    expect(types.has('design_phase')).toBe(false);
-    for (const hidden of ['task', 'changeset', 'commit', 'test_case', 'test_run', 'review', 'issue']) {
+    for (const hidden of ['feature', 'changeset', 'commit', 'test_case', 'test_run', 'review', 'issue']) {
       expect(types.has(hidden), hidden).toBe(false);
     }
 
-    const featureVerification = workflow.nodes.find(
-      (node) => node.type === 'verification_phase' && node.id === featureId,
+    const taskVerification = workflow.nodes.find(
+      (node) => node.type === 'verification_phase' && node.id === taskAId,
     );
-    expect(featureVerification).toBeTruthy();
-    const summary = featureVerification?.data.workflow as {
+    expect(taskVerification).toBeTruthy();
+    const summary = taskVerification?.data.workflow as {
       review: { rounds: number; latestStatus: string | null };
       metrics: Array<{ key: string; value: number; total?: number }>;
       issues: Array<{ id: string }>;
@@ -314,13 +327,15 @@ describe('GraphProjection 项目全集', () => {
     expect(summary.review.latestStatus).toBeNull();
     expect(summary.issues.length).toBeGreaterThan(0);
 
-    const chain = ['feature', 'development_phase', 'verification_phase', 'acceptance_phase'];
-    for (let index = 0; index < chain.length - 1; index += 1) {
+    for (const [sourceType, source, targetType, target] of [
+      ['requirement_analysis_phase', requirementId, 'requirement_design_phase', requirementId],
+      ['requirement_design_phase', requirementId, 'task_split_phase', requirementId],
+      ['task_split_phase', requirementId, 'task', taskAId],
+      ['task', taskAId, 'verification_phase', taskAId],
+    ]) {
       expect(workflow.edges.some((edge) => (
-        edge.sourceType === chain[index]
-        && edge.targetType === chain[index + 1]
-        && edge.source === featureId
-        && edge.target === featureId
+        edge.sourceType === sourceType && edge.source === source
+        && edge.targetType === targetType && edge.target === target
         && edge.relationType === 'workflow_next'
       ))).toBe(true);
     }

@@ -6,10 +6,10 @@ import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/set
 import {
   registerMember,
   prepareInProgressTask,
+  changesetPayload,
   submitChangeset,
   createTestCase,
-  approveFeatureStage,
-  submitReviewDecision,
+  approveWorkflowStage,
   type Actor,
 } from '../../test/helpers.js';
 
@@ -17,12 +17,12 @@ let app: Express;
 let projectId: string;
 let reviewer: Actor;
 let tester: Actor;
+let stageReviewer: Actor;
 
 async function prepareDevelopmentApproved(title: string) {
   const prepared = await prepareInProgressTask(app, projectId, reviewer, title);
   const changeset = await submitChangeset(app, prepared.task.id, prepared.contextSnapshotId);
-  await submitReviewDecision(app, reviewer, changeset.reviewRound.id, 'approved');
-  await approveFeatureStage(app, reviewer, prepared.feature.id, 'development');
+  await approveWorkflowStage(app, stageReviewer, 'task', prepared.task.id, 'development');
   return { ...prepared, changeset };
 }
 
@@ -31,6 +31,7 @@ beforeAll(async () => {
   projectId = (await seedIds()).projectId;
   reviewer = await registerMember(app, projectId, 'test-reviewer');
   tester = await registerMember(app, projectId, 'test-tester', 'tester');
+  stageReviewer = await registerMember(app, projectId, 'test-stage-reviewer');
 });
 afterAll(destroyTestApp);
 
@@ -90,8 +91,19 @@ describe('测试用例与测试执行', () => {
       .set(DEV_AUTH);
     expect(failed.body.total).toBe(1);
 
-    // 07 §9.1：test_failed 后租约持有者可直接重提 ChangeSet，旧的置 superseded
-    const second = await submitChangeset(app, task.id, contextSnapshotId);
+    // 代码编写阶段提交时租约已经释放；失败后必须重新领取并生成新上下文，不能复用旧租约。
+    const staleRetry = await request(app)
+      .post(`/api/v1/tasks/${task.id}/changesets`)
+      .set(DEV_AUTH)
+      .send(changesetPayload(contextSnapshotId));
+    expect(staleRetry.status).toBe(409);
+    expect(staleRetry.body.code).toBe('LEASE_EXPIRED');
+
+    const reclaimed = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH).send({});
+    expect(reclaimed.status, JSON.stringify(reclaimed.body)).toBe(200);
+    expect(reclaimed.body.contextSnapshotId).not.toBe(contextSnapshotId);
+    expect((await request(app).post(`/api/v1/tasks/${task.id}/start`).set(DEV_AUTH)).status).toBe(200);
+    const second = await submitChangeset(app, task.id, reclaimed.body.contextSnapshotId);
     expect(second.taskStatus).toBe('code_reviewing');
     const list = await request(app).get(`/api/v1/tasks/${task.id}/changesets`).set(DEV_AUTH);
     expect(list.body.total).toBe(2);

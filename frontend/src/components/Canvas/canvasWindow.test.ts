@@ -4,6 +4,9 @@ import {
   MAX_CANVAS_NODE_LIMIT,
   canvasEntryViewport,
   canvasFocusFrame,
+  canvasProjectionFocusTarget,
+  canvasReadableFitViewOptions,
+  canvasReadableZoom,
   canonicalCanvasEntityType,
   nextCanvasNodeLimit,
   normalizeCanvasWindow,
@@ -37,6 +40,22 @@ describe('bounded canvas window', () => {
     expect(canonicalCanvasEntityType('design')).toBe('design_doc');
     expect(canonicalCanvasEntityType('change_set')).toBe('changeset');
     expect(canonicalCanvasEntityType('TASK')).toBe('task');
+  });
+
+  it.each([
+    ['requirement', undefined, 'requirement_analysis_phase'],
+    ['requirement', 'analysis', 'requirement_analysis_phase'],
+    ['requirement', 'design', 'requirement_design_phase'],
+    ['requirement', 'split', 'task_split_phase'],
+    ['task', undefined, 'task'],
+    ['task', 'development', 'task'],
+    ['task', 'verification', 'verification_phase'],
+    ['task', 'acceptance', 'acceptance_phase'],
+  ] as const)('maps %s stage %s to the exact six-stage focus projection', (type, stage, projectedType) => {
+    expect(canvasProjectionFocusTarget(type, 'entity-a', stage)).toEqual({
+      entityType: projectedType,
+      entityId: 'entity-a',
+    });
   });
 
   it('deduplicates nodes and edges while dropping edges outside the returned window', () => {
@@ -112,5 +131,17 @@ describe('bounded canvas window', () => {
     const mobile = canvasEntryViewport(first, { width: 390, height: 550 }, sizeOf);
     expect(mobile).toMatchObject({ x: -68, zoom: 0.86 });
     expect(mobile.y).toBeCloseTo(95.32);
+  });
+
+  it('keeps native Fit View above the responsive card-readability floor', () => {
+    expect(canvasReadableZoom(390)).toBe(0.86);
+    expect(canvasReadableZoom(1_020)).toBe(0.74);
+    expect(canvasReadableZoom(1_280)).toBe(0.8);
+    expect(canvasReadableFitViewOptions(390)).toEqual({
+      minZoom: 0.86,
+      maxZoom: 1.1,
+      padding: 0.1,
+      duration: 400,
+    });
   });
 });

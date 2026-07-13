@@ -8,7 +8,7 @@ import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { parseRepositoryPathScope } from '../../common/path-scope.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { detectConflicts } from '../conflict/conflict.controller.js';
-import { assertFeatureStageEntryAllowed } from '../review/feature-stage-review.js';
+import { latestApprovedWorkflowStage } from '../review/workflow-stage-review.js';
 import { writeTaskVersionSnapshot } from '../task/task.controller.js';
 
 export const splittingRouter = Router();
@@ -44,6 +44,7 @@ interface TaskDraft {
   goal: string;
   boundary: { inScope: string[]; outOfScope: string[] };
   completionCriteria: string[];
+  testRequirements: string[];
   estimatedComplexity: 'simple' | 'medium' | 'complex';
   estimatedHours: number;
   impactAreas: ImpactAreaInput[];
@@ -66,6 +67,10 @@ function makeDraft(input: {
     goal: input.description,
     boundary: { inScope: input.inScope, outOfScope: input.outOfScope },
     completionCriteria: DEFAULT_CRITERIA,
+    testRequirements: [
+      `覆盖「${input.taskName}」的正常路径、边界条件与失败路径`,
+      '逐条验证完成标准并保存可追溯测试证据',
+    ],
     estimatedComplexity: input.complexity,
     estimatedHours: input.hours,
     impactAreas: input.impactAreas,
@@ -380,6 +385,18 @@ splittingRouter.post(
           [design.id],
         )
       ).rows;
+      if (!contracts.length) {
+        throw Errors.conflict(
+          'WORKFLOW_STAGE_EVIDENCE_INCOMPLETE',
+          '设计文档缺少可验证的结构化设计或契约，无法生成任务拆分建议',
+          {
+            stage: 'split',
+            designDocId: design.id,
+            designVersion: design.version,
+            missingConditions: ['structured_design_or_contract'],
+          },
+        );
+      }
       drafts = contracts.map(draftFromContract);
       // 只有真实 table 草案是其他实现任务的前置（迁移先行）
       const dataNames = drafts.filter((d) => d.impactAreas.some((a) => a.areaType === 'table')).map((d) => d.taskName);
@@ -393,32 +410,7 @@ splittingRouter.post(
         : drafts.some((d) => d.impactAreas.some((a) => a.areaType === 'table')) ? 'by_data'
         : drafts.some((d) => d.impactAreas.some((a) => a.areaType === 'page')) ? 'by_page'
         : 'by_feature';
-      if (!drafts.length) {
-        drafts = [
-          makeDraft({
-            taskName: `实现「${design.title}」`,
-            description: `按设计文档「${design.title}」完成功能实现`,
-            inScope: [`${design.title} 功能实现`], outOfScope: ['设计文档之外的改动'],
-            complexity: 'medium', hours: 8,
-            impactAreas: [{ areaType: 'path', areaKey: 'src/*', changeType: 'modify' }],
-            reasoning: '设计文档无结构化数据与契约，退化为单一实现任务',
-          }),
-        ];
-        strategy = 'by_feature';
-      }
     }
-    // 外加测试任务（依赖全部实现任务）
-    const implNames = drafts.map((d) => d.taskName);
-    drafts.push(makeDraft({
-      taskName: `测试「${design.title}」`,
-      description: `为设计「${design.title}」的全部实现任务编写并执行测试用例`,
-      inScope: ['测试用例设计与执行', '失败问题记录'], outOfScope: ['功能实现代码'],
-      complexity: 'simple', hours: 4,
-      impactAreas: [{ areaType: 'path', areaKey: 'tests/*', changeType: 'create' }],
-      dependencies: implNames,
-      reasoning: '实现任务之外附加统一测试任务',
-    }));
-
     res.json({
       designDocId: design.id,
       designVersion: design.version,
@@ -896,7 +888,30 @@ splittingRouter.post(
         if (!feature) throw Errors.notFound('功能点', body.featureId);
         await assertProjectRole(client, req.auth, feature.project_id, 'write');
         await assertProjectCapability(client, req.auth, feature.project_id, 'task:create');
-        await assertFeatureStageEntryAllowed(client, feature.id as string, 'development');
+        const requirementIds = (
+          await client.query(
+            `SELECT requirement_id FROM requirement_features
+              WHERE feature_id = $1 AND deleted_at IS NULL ORDER BY requirement_id`,
+            [feature.id],
+          )
+        ).rows.map((row) => row.requirement_id as string);
+        const approvals: Array<{ requirementId: string; approval: unknown }> = [];
+        for (const requirementId of requirementIds) {
+          approvals.push({
+            requirementId,
+            approval: await latestApprovedWorkflowStage(client, 'requirement', requirementId, 'design'),
+          });
+        }
+        const blockedRequirementIds = approvals
+          .filter(({ approval }) => !approval)
+          .map(({ requirementId }) => requirementId);
+        if (requirementIds.length === 0 || blockedRequirementIds.length > 0) {
+          throw Errors.conflict('WORKFLOW_STAGE_GATE_BLOCKED', '需求设计阶段尚未通过当前有效评审', {
+            featureId: feature.id,
+            requirementIds,
+            blockedRequirementIds,
+          });
+        }
 
         const goal = applyVars(template.goal_template as string, body.variables);
         const boundaryTemplate = (template.boundary_template ?? {}) as { inScope?: string[]; outOfScope?: string[] };

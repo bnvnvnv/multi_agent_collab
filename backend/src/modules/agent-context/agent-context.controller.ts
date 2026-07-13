@@ -4,8 +4,8 @@ import { assertProjectRole, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 import { h, parsePagination, listResponse, pathParam } from '../../common/http.js';
 import { buildContextSnapshotJson } from '../task/task.controller.js';
-import { evaluateTaskClaimGate, evaluateTaskCompletionGate, evaluateTaskReviewGate } from '../task/task-gates.js';
-import { latestApprovedFeatureStage } from '../review/feature-stage-review.js';
+import { evaluateTaskClaimGate, evaluateTaskCompletionGate } from '../task/task-gates.js';
+import { latestApprovedWorkflowStage } from '../review/workflow-stage-review.js';
 
 export const agentContextRouter = Router();
 
@@ -27,9 +27,18 @@ const MUST_PASS_CHECKS = ['required_tests_passed', 'code_review_approved', 'crit
  * submit_changeset → POST /tasks/{id}/changesets；get_open_issues → GET /agent/issues/open。
  */
 const NEXT_ACTIONS: Record<string, { actions: string[]; reasons: string[] }> = {
-  draft: { actions: ['submit_review'], reasons: ['任务契约尚未提交评审'] },
-  submitted_for_review: { actions: ['wait_review'], reasons: ['任务契约评审中，等待评审结论'] },
-  changes_requested: { actions: ['revise_task', 'submit_review'], reasons: ['契约评审被打回，需修改后重新提交'] },
+  draft: {
+    actions: ['get_requirement_split_status', 'revise_task'],
+    reasons: ['任务属于 Requirement 任务拆分产物；完善拆分内容并等待所属 split 当前批准'],
+  },
+  submitted_for_review: {
+    actions: ['wait_historical_review'],
+    reasons: ['历史 Task ReviewRound 仍须通过通用评审决策闭合；新流程不会进入此状态'],
+  },
+  changes_requested: {
+    actions: ['get_requirement_split_status', 'revise_task'],
+    reasons: ['在原 Requirement split 节点按意见整改 TaskContract，并重新提交 split 评审'],
+  },
   ready: { actions: ['claim_task'], reasons: ['任务已就绪，可领取'] },
   claimed: { actions: ['get_context_package', 'start_task', 'release_task'], reasons: ['已领取任务，开发前必须先获取完整上下文包'] },
   in_progress: { actions: ['get_context_package', 'submit_changeset', 'release_task'], reasons: ['开发中，完成后提交 ChangeSet'] },
@@ -45,7 +54,10 @@ const NEXT_ACTIONS: Record<string, { actions: string[]; reasons: string[] }> = {
     actions: ['get_review_comments', 'get_open_issues', 'submit_changeset'],
     reasons: ['代码评审被打回，需按评审意见修复后重新提交 ChangeSet'],
   },
-  passed: { actions: ['complete_task'], reasons: ['评审与测试均已通过，可完成任务'] },
+  passed: {
+    actions: ['get_stage_review_summary'],
+    reasons: ['工程证据已通过；Task 仍须按当前阶段批准状态进入测试或验收节点'],
+  },
   done: { actions: [], reasons: ['任务已完成'] },
   blocked: { actions: ['get_blockers', 'wait_unblock'], reasons: ['任务被阻塞，需先解除阻塞'] },
   context_stale: {
@@ -237,46 +249,41 @@ agentContextRouter.get(
     await assertProjectRole(getPool(), req.auth, task.project_id, 'read');
 
     const table = NEXT_ACTIONS[task.status] ?? { actions: [], reasons: [] };
-    const [reviewGate, claimGate, completionGate] = await Promise.all([
-      evaluateTaskReviewGate(getPool(), task.id),
+    const [claimGate, completionGate] = await Promise.all([
       evaluateTaskClaimGate(getPool(), task.id),
       evaluateTaskCompletionGate(getPool(), task.id),
     ]);
-    const featureIds = (
-      await getPool().query(
-        `SELECT feature_id FROM feature_tasks
-          WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
-        [task.id],
-      )
-    ).rows.map((row) => row.feature_id as string);
-    const acceptanceApprovals = await Promise.all(
-      featureIds.map(async (featureId) => ({
-        featureId,
-        approval: await latestApprovedFeatureStage(getPool(), featureId, 'acceptance'),
-      })),
-    );
-    const acceptanceBlockedFeatureIds = acceptanceApprovals
-      .filter((item) => !item.approval)
-      .map((item) => item.featureId);
+    const [developmentApproval, verificationApproval, acceptanceApproval] = await Promise.all([
+      latestApprovedWorkflowStage(getPool(), 'task', task.id as string, 'development'),
+      latestApprovedWorkflowStage(getPool(), 'task', task.id as string, 'verification'),
+      latestApprovedWorkflowStage(getPool(), 'task', task.id as string, 'acceptance'),
+    ]);
     const acceptanceGate = {
-      passed: featureIds.length > 0 && acceptanceBlockedFeatureIds.length === 0,
-      featureIds,
-      blockedFeatureIds: acceptanceBlockedFeatureIds,
+      passed: Boolean(acceptanceApproval),
+      taskId: task.id,
+      reviewRoundId: acceptanceApproval?.reviewRoundId ?? null,
     };
     const finalAcceptanceDue = task.status === 'passed' || completionGate.passed;
     const missingConditions = [
       ...completionGate.missingConditions,
-      ...(finalAcceptanceDue && !acceptanceGate.passed ? ['feature_acceptance_stage_approved'] : []),
+      ...(finalAcceptanceDue && !acceptanceGate.passed ? ['task_acceptance_stage_approved'] : []),
     ];
     const reasons = [...table.reasons];
     if (missingConditions.length && task.status !== 'done') {
       reasons.push(`任务尚不满足完成条件：${missingConditions.join(', ')}`);
     }
-    const allowedActions = task.status === 'passed' && !acceptanceGate.passed
-      ? ['claim_acceptance_work', 'get_stage_review_summary']
-      : table.actions;
-    if (task.status === 'passed' && !acceptanceGate.passed) {
-      reasons.unshift('交付证据已通过，但关联功能点仍需完成独立的完整验收阶段评审');
+    const taskNeedsRecovery = ['test_failed', 'review_failed', 'blocked', 'context_stale'].includes(task.status as string);
+    const allowedActions = taskNeedsRecovery
+      ? table.actions
+      : developmentApproval && !verificationApproval
+      ? ['claim_test_work', 'get_stage_review_summary']
+      : verificationApproval && !acceptanceApproval
+        ? ['claim_acceptance_work', 'get_stage_review_summary']
+        : table.actions;
+    if (!taskNeedsRecovery && developmentApproval && !verificationApproval) {
+      reasons.unshift('代码编写已通过，下一步是领取该 Task 的测试节点');
+    } else if (!taskNeedsRecovery && verificationApproval && !acceptanceApproval) {
+      reasons.unshift('测试已通过，下一步是领取该 Task 的验收节点');
     }
     res.json({
       taskId: task.id,
@@ -285,7 +292,16 @@ agentContextRouter.get(
       recommendedAction: allowedActions[0] ?? null,
       reasons,
       missingConditions,
-      gates: { review: reviewGate, claim: claimGate, completion: completionGate, acceptance: acceptanceGate },
+      gates: {
+        claim: claimGate,
+        completion: completionGate,
+        workflow: {
+          developmentApproved: Boolean(developmentApproval),
+          verificationApproved: Boolean(verificationApproval),
+          acceptanceApproved: Boolean(acceptanceApproval),
+        },
+        acceptance: acceptanceGate,
+      },
     });
   }),
 );

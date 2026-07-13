@@ -159,7 +159,8 @@ high/critical Issue 的独立复验若只有普通 TestRun、Git Verification �
 
 - 项目开启 CI 后，活跃 ChangeSet 没有最新 verified+passed CiRun 时，任务停在
   `ci_running`；legacy/untrusted 记录不能开门。
-- verified+passed 完成后，服务端重新推导到 `code_reviewing`、`testing` 或 `passed`。
+- verified+passed 完成后，development Evidence Gate 才可能满足；执行者提交 Task development ReviewRound，
+  任务展示为 `code_reviewing`。只有该阶段当前批准后才派生测试，不从 CI 直接跳到 `testing/passed`。
 - verified+failed 会写 CiRun，把可回退的 `ci_running` 任务转回 `in_progress`，并创建
   `sourceType=ci_run` 的 high Issue；随后重新计算上游状态。
 - Attestation 完成时 ChangeSet 若已 superseded，证据仍落库并标记 `superseded=true`，但不

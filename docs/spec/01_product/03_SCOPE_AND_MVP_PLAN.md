@@ -11,21 +11,14 @@
 系统必须覆盖以下主链路：
 
 ```text
-需求澄清
- -> 需求上传
- -> 功能点拆分
- -> 设计文档
- -> 契约定义
- -> 任务契约
- -> 任务评审
- -> 任务领取
- -> 开发提交 ChangeSet
- -> 测试用例
- -> 测试执行
- -> 代码评审
- -> 失败修复
- -> 任务完成
- -> 需求完成
+需求分析 -> 对抗评审
+ -> 需求设计（DesignDoc / Contract / Feature 产物）-> 对抗评审
+ -> 任务拆分（TaskContract / Feature 覆盖 / 验收标准）-> 对抗评审
+ -> N 个 Task 分支
+    -> 代码编写 -> 对抗评审
+    -> 测试（每 Task 一个节点、多个 TestCase）-> 对抗评审
+    -> 验收 -> 对抗评审 -> Task 完成
+ -> 全部 Task 完成后 Requirement 完成
 ```
 
 ### 1.2 全功能清单
@@ -34,8 +27,9 @@
 
 - 协作事实源：Account / API Key / Agent Identity、Project / Repository、Requirement、Feature、DesignDoc、Contract、TaskContract、Timeline、Review，结构化 Markdown + JSON 保存；
 - Agent 角色权限（RBAC）：Agent Identity 与角色绑定、按角色约束可执行操作、全部 API 行为审计；
-- 工作流闭环：submit review、approve / request changes、freeze contract、claim task、submit changeset、submit test case、submit test run、complete task、自动状态计算、Issue 生成、Context Package；
-- 任务拆分建议引擎：从需求/功能点生成任务拆分建议，供人类和 Agent 评审确认；
+- 工作流闭环：submit review、approve / request changes、freeze contract、claim task、submit changeset、submit test case、submit test run、acceptance 批准原子完成 Task、自动状态计算、Issue 生成、Context Package；
+- 任务拆分建议引擎：在需求设计当前批准后，从结构化设计/有效 Contract 生成开发 Task 草案，由拆分 Agent
+  映射到一个或多个 Feature，并把测试要求固化在同一 Task 中；
 - 测试数据与环境子系统：测试环境登记与领取、测试数据集管理、测试证据与环境绑定；
 - 无限画布：单需求图谱、节点展开/收起、Markdown 渲染、详情抽屉、状态颜色、时间线展示、手动拖拽保存、自动布局；
 - 并行协作：任务租约、影响范围声明、上下文快照、过期上下文提示、SSE/WebSocket 实时刷新；
@@ -109,11 +103,12 @@
 - submit changeset；
 - submit test case；
 - submit test run；
-- complete task；
+- acceptance 独立批准时原子完成 Task；
 - 自动状态计算；
 - Issue 生成；
 - Context Package；
-- 任务拆分建议引擎：从需求/功能点生成拆分建议并可评审确认；
+- 任务拆分建议引擎：从当前批准设计的结构化 impact/有效 Contract 生成开发 Task 草案，支持多 Feature 覆盖，
+  无可靠来源时拒绝生成占位草案；
 - 测试数据与环境子系统：测试环境登记与领取、测试数据集管理、测试证据与环境绑定。
 
 ### Phase 4：基础画布

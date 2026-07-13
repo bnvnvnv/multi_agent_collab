@@ -16,7 +16,7 @@ skill/
 │   ├── errors.py             # 异常层级与错误码映射
 │   ├── config.py             # 配置加载（文件 + 环境变量）
 │   ├── runner.py             # Runner payload/canonical JSON/签名请求纯本地 builder
-│   └── polling.py            # wait_for_action / watch_reviews 轮询辅助
+│   └── polling.py            # wait_for_action / watch_development_review 轮询辅助
     ├── config.example.json       # 配置示例（与 docs/spec/05_agent_skill 对齐）
     ├── smoke_online.py           # 在线冒烟脚本（后端运行时手动执行）
     └── tests/
@@ -165,8 +165,23 @@ Builder 会本地检查 exact payload fields、非空且不重名的 checks、`e
 ## 典型流程代码片段
 
 以下片段假设 `analyst`、`architect`、`dev`、`tester`、`rev` 和 `acceptor` 分别是需求、架构、
-开发、测试、评审和完整验收 Agent，来自独立账户并使用绑定 Agent Identity 的最小权限 Key。
+开发、测试、评审和验收 Agent，来自独立账户并使用绑定 Agent Identity 的最小权限 Key。
 服务端按项目角色强制能力隔离：`reviewer` 不能代替 `tester` 提交 TestRun，`developer` 也不能冻结 Contract。
+
+绑定 Agent Identity 的 reviewer 不能直接裁决。以下辅助函数显式执行“领取精确 ReviewRound -> 裁决 ->
+完成评审回执”；人类 Account Principal 可保留直接治理，但主流程示例不依赖该例外：
+
+```python
+def decide_review(reviewer, project_id, target_id, review_round_id, status, comments=None):
+    work = reviewer.claim_review_assignment(
+        project_id, target_id, review_round_id, lease_minutes=60,
+    )
+    decision = reviewer.submit_review(
+        review_round_id, status, comments=comments,
+    )
+    reviewer.complete_work_assignment(work["claim"]["assignmentId"])
+    return decision
+```
 
 ### 1. 上传需求（用户确认后）
 
@@ -177,9 +192,19 @@ req = analyst.create_requirement(
     structured_json={"acceptanceCriteria": [{"id": "ac1", "text": "..."}]},
     repository_ids=[repository_id],
 )
-req_submission = analyst.submit_requirement_for_review(req["id"])
-rev.submit_review(req_submission["reviewRound"]["id"], "approved",
-                  comments="需求边界清晰")
+analysis_work = analyst.claim_next_work(
+    project_id, work_types=["analysis"], target_id=req["id"],
+)
+analyst.require_work_assignment_kind(analysis_work, "requirement_analysis")
+# analysis 直接评审原生 Requirement Revision。若分析中补充了完成说明，必须先调用
+# update_requirement(req["id"], req["version"], markdown=..., structured_json=...) 生成新版本；
+# 不要把 completion_summary/checklist 临时塞进 analysis submit-review。
+req_submission = analyst.submit_requirement_stage_review(req["id"], "analysis")
+decide_review(rev, project_id, req["id"], req_submission["reviewRound"]["id"],
+              "approved", comments="需求边界清晰")
+analysis_summary = analyst.get_requirement_stage_review_summary(req["id"], "analysis")
+assert analysis_summary["review"]["isCurrent"]
+assert analysis_summary["review"]["effectiveStatus"] == "approved"
 ```
 
 ### 2. 查询需求与上下文
@@ -193,14 +218,16 @@ ctx = architect.get_requirement_context(detail["id"])   # 编写设计前必须�
 ### 3. 上传设计与契约
 
 ```python
-feature = analyst.create_feature(project_id, [req["id"]], "导出接口")
-feature_submission = analyst.submit_feature_stage_review(feature["id"], "feature")
-feature_context = rev.get_feature_stage_review_context(feature_submission["reviewRound"]["id"])
-rev.submit_review(feature_context["reviewRoundId"], "approved")
-feature_summary = analyst.get_feature_stage_review_summary(feature["id"], "feature")
-assert feature_summary["review"]["isCurrent"]
-assert feature_summary["review"]["effectiveStatus"] == "approved"
-assert architect.get_feature_stage_gate(feature["id"], "design")["allowed"]
+assert architect.get_requirement_stage_gate(req["id"], "design")["allowed"]
+design_work = architect.claim_next_work(
+    project_id, work_types=["design"], target_id=req["id"],
+)
+architect.require_work_assignment_kind(design_work, "requirement_design")
+
+# Feature 在需求设计阶段创建，是版本化结构化产物，不是主流程节点或独立阶段。
+feature = architect.create_feature(
+    project_id, [req["id"]], "导出接口", acceptance_criteria_ids=["ac1"],
+)
 
 design = architect.create_design_doc(project_id, [feature["id"]], "导出设计", markdown="## 设计\n...")
 contract = architect.create_contract(
@@ -209,22 +236,27 @@ contract = architect.create_contract(
 )
 
 design_submission = architect.submit_design_for_review(design["id"])
-rev.submit_review(design_submission["reviewRound"]["id"], "approved")
+decide_review(rev, project_id, design["id"], design_submission["reviewRound"]["id"], "approved")
 architect.freeze_design(design["id"])
 
 # Contract 有独立 Review Round；设计通过不能替代契约评审。
 contract_submission = architect.submit_contract_for_review(contract["id"])
-rev.submit_review(contract_submission["reviewRound"]["id"], "approved")
+decide_review(rev, project_id, contract["id"], contract_submission["reviewRound"]["id"], "approved")
 frozen = architect.freeze_contract(contract["id"])
 contract_baseline_id = frozen["baseline"]["id"]
 baseline = architect.get_contract_baseline(contract_baseline_id)
 assert baseline["contentHash"] == frozen["baseline"]["contentHash"]
 
-# 文档和契约全部先完成各自评审与冻结，再提交 Feature design 阶段评审。
-stage_design = architect.submit_feature_stage_review(feature["id"], "design")
-stage_design_context = rev.get_feature_stage_review_context(stage_design["reviewRound"]["id"])
-rev.submit_review(stage_design_context["reviewRoundId"], "approved")
-design_summary = architect.get_feature_stage_review_summary(feature["id"], "design")
+# 文档、契约和 Feature 产物齐备后，再提交 Requirement design 阶段评审。
+stage_design = architect.submit_requirement_stage_review(
+    req["id"], "design",
+    completion_summary="DesignDoc、Feature 和冻结契约已齐备",
+    checklist=["设计已冻结", "Feature 验收标准已映射", "Contract Baseline 已激活"],
+    evidence_refs=[{"type": "contract_baseline", "id": contract_baseline_id}],
+)
+stage_design_context = rev.get_workflow_stage_review_context(stage_design["reviewRound"]["id"])
+decide_review(rev, project_id, req["id"], stage_design_context["reviewRoundId"], "approved")
+design_summary = architect.get_requirement_stage_review_summary(req["id"], "design")
 assert design_summary["review"]["isCurrent"]
 assert design_summary["review"]["effectiveStatus"] == "approved"
 ```
@@ -232,17 +264,32 @@ assert design_summary["review"]["effectiveStatus"] == "approved"
 ### 4. 拆任务
 
 ```python
+split_work = dev.claim_next_work(
+    project_id, work_types=["split"], target_id=req["id"],
+)
+dev.require_work_assignment_kind(split_work, "requirement_split")
 suggestion = dev.get_split_suggestions(design["id"], strategy="auto")
 task = dev.create_task(
     project_id, [req["id"]], [feature["id"]], [design["id"]],
     title="实现导出接口", goal="按契约实现 GET /orders/export",
     boundary={"inScope": ["src/export/**"], "outOfScope": ["无关模块"]},
-    impact_areas=[{"areaType": "api", "areaKey": "GET /orders/export", "changeType": "create"}],
+    impact_areas=[
+        {"areaType": "api", "areaKey": "GET /orders/export", "changeType": "create"},
+        {"areaType": "path", "areaKey": "src/export/**", "changeType": "create"},
+    ],
     completion_criteria=["契约用例全部通过"],
     contract_baseline_ids=[contract_baseline_id],
+    test_requirements=["成功、边界和失败路径均有 required TestCase"],
 )
-task_submission = dev.submit_task_for_review(task["id"])
-rev.submit_review(task_submission["reviewRound"]["id"], "approved")
+# 所有 TaskContract、Feature 覆盖、依赖和验收标准齐备后，只提交一次 Requirement split 评审；
+# TaskContract 不再逐个开启独立评审轮次。
+split_submission = dev.submit_requirement_stage_review(req["id"], "split")
+split_context = rev.get_workflow_stage_review_context(split_submission["reviewRound"]["id"])
+decide_review(rev, project_id, req["id"], split_context["reviewRoundId"], "approved")
+split_summary = dev.get_requirement_stage_review_summary(req["id"], "split")
+assert split_summary["review"]["isCurrent"]
+assert split_summary["review"]["effectiveStatus"] == "approved"
+assert dev.get_task(task["id"])["status"] == "ready"
 gates = dev.get_task_gates(task["id"])
 ```
 
@@ -272,28 +319,29 @@ cs = dev.submit_changeset(
     changed_areas=["api:GET /orders/export"],
 )
 
-# 当前 ChangeSet 先完成可信 Git Verification 和独立代码评审，再收口 development 阶段。
-rev.submit_review(cs["reviewRound"]["id"], "approved", comments="LGTM")
-stage_development = dev.submit_feature_stage_review(feature["id"], "development")
-development_context = rev.get_feature_stage_review_context(stage_development["reviewRound"]["id"])
-rev.submit_review(development_context["reviewRoundId"], "approved")
-development_summary = dev.get_feature_stage_review_summary(feature["id"], "development")
+# ChangeSet 是代码证据，不再产生第二个审核任务；development 是代码编写节点的唯一对抗审核。
+stage_development = dev.submit_task_stage_review(task["id"], "development")
+development_context = rev.get_workflow_stage_review_context(stage_development["reviewRound"]["id"])
+decide_review(
+    rev, project_id, task["id"], development_context["reviewRoundId"], "approved",
+    comments="ChangeSet、Git/CI 与任务边界均符合要求",
+)
+development_summary = dev.get_task_stage_review_summary(task["id"], "development")
 assert development_summary["review"]["isCurrent"]
 assert development_summary["review"]["effectiveStatus"] == "approved"
 
 ```
 
-### 7. Task 测试、Feature 测试收口与独立评审
+### 7. Task 单一测试节点与独立评审
 
 ```python
-# assignmentKind 不是 claim 请求参数；用 workType + 队列项 ref.id 领取，再精确校验响应。
-# 项目自定义提示词不能改变该职责；即使提示词遗漏步骤，也以 item.extra.assignmentKind 为准。
-task_test = tester.claim_next_work(
+# assignmentKind 不是 claim 请求参数；用 workType + Task ref.id 领取，再精确校验响应。
+verification_work = tester.claim_next_work(
     project_id, work_types=["test"], target_id=task["id"],
 )
-tester.require_work_assignment_kind(task_test, "task_test")
+tester.require_work_assignment_kind(verification_work, "task_verification")
 # 长时间执行期间按剩余 TTL 续租；每次逻辑心跳使用新的幂等请求，网络重试会复用同一个 Key。
-tester.heartbeat_work_assignment(task_test["claim"]["assignmentId"], lease_minutes=60)
+tester.heartbeat_work_assignment(verification_work["claim"]["assignmentId"], lease_minutes=60)
 
 case = tester.create_test_case(task["id"], "导出返回 CSV",
                                steps=["GET /orders/export", "断言 Content-Type"],
@@ -301,21 +349,12 @@ case = tester.create_test_case(task["id"], "导出返回 CSV",
 run = tester.submit_test_run(task["id"], case["id"], cs["id"], "passed",
                              actual_result="真实执行返回 200 text/csv")
 tester.submit_test_evidence(run["id"], "log", content=actual_test_log)
-tester.complete_work_assignment(task_test["claim"]["assignmentId"])
+stage_verification = tester.submit_task_stage_review(task["id"], "verification")
 
-# 同 Feature 下测试领域证据全部满足，且已有 active task_test 占用已关闭/释放/过期后，
-# 单独领取 Feature 阶段收口工作。
-verification_close = tester.claim_next_work(
-    project_id, work_types=["test"], target_id=feature["id"],
-)
-tester.require_work_assignment_kind(verification_close, "verification_stage_close")
-stage_verification = tester.submit_feature_stage_review(feature["id"], "verification")
-tester.complete_work_assignment(verification_close["claim"]["assignmentId"])
-
-# 收口回执只证明 Review Round 已提交；必须由另一独立 reviewer 批准。
-verification_context = rev.get_feature_stage_review_context(stage_verification["reviewRound"]["id"])
-rev.submit_review(verification_context["reviewRoundId"], "approved")
-verification_summary = tester.get_feature_stage_review_summary(feature["id"], "verification")
+# submit_task_stage_review 会原子关闭 execution assignment；仍必须由另一独立 reviewer 批准。
+verification_context = rev.get_workflow_stage_review_context(stage_verification["reviewRound"]["id"])
+decide_review(rev, project_id, task["id"], verification_context["reviewRoundId"], "approved")
+verification_summary = tester.get_task_stage_review_summary(task["id"], "verification")
 assert verification_summary["review"]["isCurrent"]
 assert verification_summary["review"]["effectiveStatus"] == "approved"
 
@@ -331,7 +370,7 @@ result = wait_for_action(dev, task["id"], until_status={"passed", "done"},
 if result["rejected"]:                                   # wait_for_action 检测到打回
     issues = dev.list_issues(project_id, status="open")["items"]
     issue = dev.get_issue(issues[0]["id"])               # 打回后必读 Issue 与评审意见
-    comments = dev.list_reviews("changeset", cs["id"])
+    comments = dev.list_reviews("task", task["id"], target_stage="development")
     # 修复代码后重新提交（旧 ChangeSet 自动 superseded；租约仍有效，无需重新 claim）
     cs2 = dev.submit_changeset(
         task["id"], snapshot_id, repository_id, "feat/export-fix",
@@ -339,6 +378,18 @@ if result["rejected"]:                                   # wait_for_action 检�
     )
     dev.resolve_issue(issue["id"], "修复 CSV 编码，见新 ChangeSet",
                       fixed_changeset_id=cs2["id"])
+    # ChangeSet 只是新代码证据；必须在同一个 Task development 节点重新提交并由独立 reviewer 批准。
+    development_retry = dev.submit_task_stage_review(task["id"], "development")
+    development_retry_context = rev.get_workflow_stage_review_context(
+        development_retry["reviewRound"]["id"],
+    )
+    decide_review(
+        rev, project_id, task["id"], development_retry_context["reviewRoundId"], "approved",
+        comments="修复后的 ChangeSet 与任务边界一致",
+    )
+    development_retry_summary = dev.get_task_stage_review_summary(task["id"], "development")
+    assert development_retry_summary["review"]["effectiveStatus"] == "approved"
+    assert development_retry_summary["review"]["isCurrent"]
     # 独立测试 Agent 复测并提交新 TestRun 后，必须绑定执行证据；通过后再显式关闭
     rerun = tester.submit_test_run(task["id"], case["id"], cs2["id"], "passed",
                                    actual_result="真实执行的 UTF-8 CSV 断言通过")
@@ -351,58 +402,89 @@ if result["rejected"]:                                   # wait_for_action 检�
 上例的 SHA 只是格式示意，调用时必须替换为远端真实 tip。`high` / `critical` Issue 的复验还必须绑定
 未撤销的 Trusted Runner Attestation，普通 TestRun 不能解除高风险 Gate。
 
-### 9. 完整验收并完成任务
+### 9. 验收并完成任务
 
 ```python
-acceptance_close = acceptor.claim_next_work(
-    project_id, work_types=["acceptance"], target_id=feature["id"],
+acceptance_work = acceptor.claim_next_work(
+    project_id, work_types=["acceptance"], target_id=task["id"],
 )
-acceptor.require_work_assignment_kind(acceptance_close, "acceptance_stage_close")
-# ... 独立核对全部工作项、当前 ChangeSet、测试、Issue、冲突和完成证据。
-stage_acceptance = acceptor.submit_feature_stage_review(feature["id"], "acceptance")
-acceptor.complete_work_assignment(acceptance_close["claim"]["assignmentId"])
+acceptor.require_work_assignment_kind(acceptance_work, "task_acceptance")
+# ... 独立核对当前 Task 的 ChangeSet 证据、代码编写阶段批准、测试、Issue、冲突、Context 和 Contract Baseline。
+stage_acceptance = acceptor.submit_task_stage_review(
+    task["id"], "acceptance",
+    completion_summary="已完成自动证据核对，提交业务验收",
+    checklist=["当前 ChangeSet 证据有效且代码编写阶段批准仍当前有效", "required 测试均通过"],
+    evidence_refs=[{"type": "test_run", "id": run["id"]}],
+)
 
-# 收口回执完成后，仍须由另一独立 reviewer 批准 acceptance。
-acceptance_context = rev.get_feature_stage_review_context(stage_acceptance["reviewRound"]["id"])
-rev.submit_review(acceptance_context["reviewRoundId"], "approved")
+# 阶段提交自动关闭 execution assignment；另一独立 reviewer 要求补充人工验收记录。
+acceptance_context = rev.get_workflow_stage_review_context(stage_acceptance["reviewRound"]["id"])
+rejection = decide_review(
+    rev, project_id, task["id"], acceptance_context["reviewRoundId"],
+    "changes_requested", comments="缺少业务负责人确认和失败路径复核记录",
+)
+rejected_summary = acceptor.get_task_stage_review_summary(task["id"], "acceptance")
+assert rejected_summary["review"]["effectiveStatus"] == "changes_requested"
 
-acceptance_summary = acceptor.get_feature_stage_review_summary(feature["id"], "acceptance")
+# 仍是同一个 Task 验收节点。重新领取后补材料并更换 completionSummary；verification 批准仍当前有效，
+# 因此不创建新测试节点，也不为了文字材料重复执行已经有效的 TestRun。
+acceptance_retry_work = acceptor.claim_next_work(
+    project_id, work_types=["acceptance"], target_id=task["id"],
+)
+acceptor.require_work_assignment_kind(acceptance_retry_work, "task_acceptance")
+stage_acceptance_retry = acceptor.submit_task_stage_review(
+    task["id"], "acceptance",
+    completion_summary="已补充业务负责人确认，并完成失败路径人工复核",
+    checklist=["业务验收标准逐项通过", "失败路径已人工复核"],
+    evidence_refs=[
+        {"type": "test_run", "id": run["id"], "note": "原测试批准仍当前有效"},
+        {"type": "review", "id": rejection["id"], "note": "已响应本轮打回意见"},
+    ],
+    structured_evidence={"acceptanceOwnerConfirmed": True},
+)
+acceptance_retry_context = rev.get_workflow_stage_review_context(
+    stage_acceptance_retry["reviewRound"]["id"],
+)
+decide_review(
+    rev, project_id, task["id"], acceptance_retry_context["reviewRoundId"], "approved",
+)
+
+acceptance_summary = acceptor.get_task_stage_review_summary(task["id"], "acceptance")
 assert acceptance_summary["review"]["isCurrent"]
 assert acceptance_summary["review"]["effectiveStatus"] == "approved"
-
-# acceptance 真正批准后，才逐 Task 出现 task_complete；每个 Task 都有独立回执。
-for final_task in [task]:
-    task_complete = acceptor.claim_next_work(
-        project_id, work_types=["acceptance"], target_id=final_task["id"],
-    )
-    acceptor.require_work_assignment_kind(task_complete, "task_complete")
-    acceptor.complete_task(final_task["id"])  # 服务端重新计算全部完成门禁。
-    acceptor.complete_work_assignment(task_complete["claim"]["assignmentId"])
+assert acceptor.get_task(task["id"])["status"] == "done"  # acceptance 批准时服务端原子完成 Task。
 ```
 
-四类工作项的正常领取顺序固定为 `task_test` -> `verification_stage_close` ->
-`acceptance_stage_close` -> `task_complete`，两个 `stage_close` 之间分别等待独立评审批准。队列的业务
-放行依据是服务端领域 evidence；`PRIOR_WORK_ASSIGNMENT_ACTIVE` 只表示前序工作仍被 active 占用。
-完成、主动释放或租约过期后占用解除，后续工作可按当前 evidence 开放，不要求存在历史 completed 回执。
-因此正常执行应在领域动作成功后立即 `complete_work_assignment`，但协调器不得把历史回执当作事实证据。
+主流程 assignmentKind 固定为：`requirement_analysis`、`requirement_design`、`requirement_split`、
+`task_development`、`task_verification`、`task_acceptance`。前三项指向真实 Requirement，后三项指向真实
+Task；Feature 不是工作流 scope。`task_development` 使用 TaskLease，其余非开发工作使用 WorkAssignment。
+
+队列的业务放行依据是服务端领域 evidence；`PRIOR_WORK_ASSIGNMENT_ACTIVE` 只表示同一阶段仍被 active 占用。
+Requirement/Task 阶段 `submit-review` 成功时服务端原子关闭对应 execution assignment；主动释放或租约过期
+也会解除占用。Review/Triage assignment 在领域动作成功后仍显式 `complete_work_assignment`。协调器不得把
+历史回执当作事实证据。
 
 项目自定义 `test` / `acceptance` 提示词应保留 `{{instructions}}`。若遗漏，服务端会把按
 `assignmentKind` 生成的“系统强制执行步骤”追加到提示词末尾；Agent 仍必须校验响应
 `item.extra.assignmentKind`，不能仅凭提示词标题或内容选择领域命令。
 
-若 Feature 阶段被打回，先读取关联 Issue。贡献者修复后调用
-`remediate_feature_stage_issue(...)`，另一隔离主体调用
-`verify_feature_stage_issue_remediation(...)`；复核通过后仍需在原 stage 调用
-`submit_feature_stage_review(...)` 创建新轮次，旧 approved 不会恢复。
+若 Requirement/Task 阶段被打回，先读取关联 Issue，在原 scope/stage 修复事实并生成变化后的证据，再调用
+对应 `submit_requirement_stage_review(...)` 或 `submit_task_stage_review(...)` 创建新轮次。非 analysis 阶段
+可通过变化后的 `completion_summary/checklist/evidence_refs/structured_evidence` 补充本节点完成材料；这不会
+创建返工节点，也不会使无关的当前有效测试失效。analysis 必须先更新 Requirement 并生成新原生 Revision。
+旧 approved、旧 snapshot 和历史 assignment 回执都不会恢复。
 
-恢复或追查 Feature 阶段评审时，`get_current_review_round(target_type, target_id,
+恢复或追查 Requirement/Task 阶段评审时，`get_current_review_round(target_type, target_id,
 target_stage=None)` 与 `list_reviews(target_type, target_id, page=1, page_size=20,
-target_stage=None)` 必须用阶段消歧；普通 Requirement/Design/Contract/Task/ChangeSet 调用不传
-`target_stage`：
+target_stage=None)` 必须用阶段消歧。Requirement analysis 绑定原生 Requirement Revision，不传
+`target_stage`；Requirement design/split 和 Task 三阶段传对应值：
+
+Feature/ChangeSet 的 open ReviewRound 已由 Migration 043/044 永久退役；Skill 会在发请求前拒绝这两类
+`get_current_review_round`。它们迁移前已关闭的记录只能用历史审计 GET 或 `list_reviews` 查询。
 
 ```python
-round_info = rev.get_current_review_round("feature", feature["id"], target_stage="design")
-history = rev.list_reviews("feature", feature["id"], target_stage="design",
+round_info = rev.get_current_review_round("requirement", req["id"], target_stage="design")
+history = rev.list_reviews("task", task["id"], target_stage="verification",
                            page=1, page_size=20)
 ```
 
@@ -411,7 +493,7 @@ history = rev.list_reviews("feature", feature["id"], target_stage="design",
 `collab_skill.polling` 实现 SKILL.md §7 的指数退避（30s → 1m → 2m → 4m → 5m 上限）：
 
 - `wait_for_action(client, task_id, until_status=..., predicate=..., initial=30, max_interval=300, timeout=3600)`：轮询 `get_next_actions`（端点未就绪自动降级 `get_task`），命中目标状态返回 `matched=True`；进入 `test_failed/review_failed/changes_requested` 立即返回 `rejected=True`；超时抛 `PollingTimeout`。
-- `watch_reviews(client, task_id, ...)`：轮询任务活跃 ChangeSet 的 `reviewStatus` 直到 approved / changes_requested / rejected。
+- `watch_development_review(client, task_id, ...)`：轮询 Task `development` 的 `review-summary`；只有 `effectiveStatus=approved` 且 `isCurrent=true` 才算通过。`watch_reviews` 仅是同语义兼容别名，不读取 ChangeSet 状态。
 
 长时间轮询期间记得用 `on_poll` 回调触发 `heartbeat_lease`（每 30 分钟）。
 
@@ -448,8 +530,9 @@ HTTPS 仓库需要配置 `GIT_VERIFIER_HTTPS_ALLOWLIST`。本地 `file://` 仓�
 ## Agent 必须遵守的核心规则（摘自 SKILL.md §5/§9）
 
 1. 开发前必须 `claim_task` → `get_context_package` → `start_task`；
-2. 提交代码后必须 `submit_changeset`（唯一提交路径），并按打回感知协议轮询；
+2. 提交代码后必须 `submit_changeset`（唯一提交路径）→ `submit_task_stage_review(..., "development")` → 轮询 development 阶段审核；
 3. 测试必须绑定 ChangeSet，评审必须绑定目标版本；
 4. 不得测试/评审/approve 自己提交的内容（服务端返回 `SELF_REVIEW_FORBIDDEN`）;
 5. 修改冻结对象或任务边界外内容必须走 Change Request；
-6. 不允许直接声明任务完成，必须 `complete_task` 由服务端裁决。
+6. 不允许直接声明或 PATCH 任务完成；独立 reviewer 批准当前有效的 Task acceptance Revision 时，
+   服务端在同一事务内重算完成门禁并将 Task 置为 `done`。

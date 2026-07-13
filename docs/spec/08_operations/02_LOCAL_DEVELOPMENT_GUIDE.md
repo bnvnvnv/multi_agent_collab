@@ -59,7 +59,7 @@ db migrate
 
 ## 6. 调试建议
 
-- 先用 API 测试验证后端；
+- 先运行 API 测试校验后端；
 - 再接前端画布；
 - 最后接 Agent Skill；
 - 出现状态不一致时先查 Timeline；

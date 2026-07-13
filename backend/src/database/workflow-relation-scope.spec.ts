@@ -8,6 +8,7 @@ let app: Express;
 let firstProjectId: string;
 let secondProjectId: string;
 let firstRequirementId: string;
+let secondRequirementId: string;
 let firstFeatureId: string;
 let secondFeatureId: string;
 let firstTaskId: string;
@@ -27,6 +28,12 @@ beforeAll(async () => {
     await getPool().query(
       `INSERT INTO requirements (project_id, title) VALUES ($1, 'scope requirement') RETURNING id`,
       [firstProjectId],
+    )
+  ).rows[0].id;
+  secondRequirementId = (
+    await getPool().query(
+      `INSERT INTO requirements (project_id, title) VALUES ($1, 'scope requirement two') RETURNING id`,
+      [secondProjectId],
     )
   ).rows[0].id;
   firstFeatureId = (
@@ -94,8 +101,8 @@ describe('workflow relation database scope', () => {
     await expect(getPool().query(
       `INSERT INTO work_assignments
          (project_id, work_type, work_key, target_type, target_id, account_id, api_key_id, expires_at)
-       VALUES ($1,'analysis',$2,'feature',$3,$4,$5,now() + interval '5 minutes')`,
-      [firstProjectId, `analysis:${secondFeatureId}`, secondFeatureId, ids.accountId, ids.apiKeyId],
+       VALUES ($1,'analysis',$2,'requirement',$3,$4,$5,now() + interval '5 minutes')`,
+      [firstProjectId, `analysis:${secondRequirementId}`, secondRequirementId, ids.accountId, ids.apiKeyId],
     )).rejects.toThrow(/does not belong to project/i);
   });
 });

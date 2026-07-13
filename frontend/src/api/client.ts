@@ -22,9 +22,6 @@ import type {
   DocumentType,
   EntityDetail,
   Feature,
-  FeatureReviewStage,
-  FeatureStageReviewSubmission,
-  FeatureStageReviewSummaryResponse,
   GraphData,
   Issue,
   IssueEvidenceRef,
@@ -34,6 +31,7 @@ import type {
   ProjectStats,
   RegisterResponse,
   Requirement,
+  RequirementReviewStage,
   ResolveIssueRequest,
   Review,
   ReviewRound,
@@ -42,11 +40,17 @@ import type {
   StreamTokenResponse,
   SplitSuggestionResponse,
   Task,
+  TaskReviewStage,
   TaskIssueItem,
   TestRun,
   TimelineEvent,
   WorkQueueResponse,
   WorkType,
+  WorkflowReviewStage,
+  WorkflowScopeType,
+  WorkflowStageSubmissionEvidence,
+  WorkflowStageReviewSubmission,
+  WorkflowStageReviewSummaryResponse,
   VerifyIssueRequest,
 } from './types';
 
@@ -302,35 +306,90 @@ export function getFeature(id: string): Promise<Feature> {
   return request(`/features/${encodeURIComponent(id)}`);
 }
 
-/** 阶段评审有效性只能由服务端按当前证据快照与前序批准链裁决。 */
-export function getFeatureStageReviewSummary(
-  featureId: string,
-  stage: FeatureReviewStage,
-): Promise<FeatureStageReviewSummaryResponse> {
+function workflowScopePath(scopeType: WorkflowScopeType): 'requirements' | 'tasks' {
+  return scopeType === 'requirement' ? 'requirements' : 'tasks';
+}
+
+/** Requirement/Task six-stage truth; scope/stage compatibility is enforced by the server. */
+export function getWorkflowStageReviewSummary(
+  scopeType: WorkflowScopeType,
+  scopeId: string,
+  stage: WorkflowReviewStage,
+): Promise<WorkflowStageReviewSummaryResponse> {
   return request(
-    `/features/${encodeURIComponent(featureId)}/stages/${encodeURIComponent(stage)}/review-summary`,
+    `/${workflowScopePath(scopeType)}/${encodeURIComponent(scopeId)}/stages/${encodeURIComponent(stage)}/review-summary`,
   );
 }
 
-/** 服务端冻结当前阶段证据并创建唯一 open Review Round。 */
-export function submitFeatureStageReview(
-  featureId: string,
-  stage: FeatureReviewStage,
-): Promise<FeatureStageReviewSubmission> {
+export function submitWorkflowStageReview(
+  scopeType: WorkflowScopeType,
+  scopeId: string,
+  stage: WorkflowReviewStage,
+  evidence: WorkflowStageSubmissionEvidence = {},
+): Promise<WorkflowStageReviewSubmission> {
   return request(
-    `/features/${encodeURIComponent(featureId)}/stages/${encodeURIComponent(stage)}/submit-review`,
-    { method: 'POST', body: {} },
+    `/${workflowScopePath(scopeType)}/${encodeURIComponent(scopeId)}/stages/${encodeURIComponent(stage)}/submit-review`,
+    { method: 'POST', body: evidence },
   );
 }
 
-/** 阶段 summary 不暴露 round id，决策前必须读取该 Feature 子资源的当前 open round。 */
-export function getCurrentFeatureStageReviewRound(
-  featureId: string,
-  stage: FeatureReviewStage,
+/** analysis is a compatibility alias for the native Requirement round, whose targetStage is null. */
+export function getCurrentWorkflowStageReviewRound(
+  scopeType: WorkflowScopeType,
+  scopeId: string,
+  stage: WorkflowReviewStage,
 ): Promise<ReviewRound> {
   return request('/review-rounds/current', {
-    query: { targetType: 'feature', targetId: featureId, targetStage: stage },
+    query: {
+      targetType: scopeType,
+      targetId: scopeId,
+      targetStage: scopeType === 'requirement' && stage === 'analysis' ? undefined : stage,
+    },
   });
+}
+
+export function getRequirementStageReviewSummary(
+  requirementId: string,
+  stage: RequirementReviewStage,
+): Promise<WorkflowStageReviewSummaryResponse> {
+  return getWorkflowStageReviewSummary('requirement', requirementId, stage);
+}
+
+export function submitRequirementStageReview(
+  requirementId: string,
+  stage: RequirementReviewStage,
+  evidence: WorkflowStageSubmissionEvidence = {},
+): Promise<WorkflowStageReviewSubmission> {
+  return submitWorkflowStageReview('requirement', requirementId, stage, evidence);
+}
+
+export function getCurrentRequirementStageReviewRound(
+  requirementId: string,
+  stage: RequirementReviewStage,
+): Promise<ReviewRound> {
+  return getCurrentWorkflowStageReviewRound('requirement', requirementId, stage);
+}
+
+export function getTaskStageReviewSummary(
+  taskId: string,
+  stage: TaskReviewStage,
+): Promise<WorkflowStageReviewSummaryResponse> {
+  return getWorkflowStageReviewSummary('task', taskId, stage);
+}
+
+export function submitTaskStageReview(
+  taskId: string,
+  stage: TaskReviewStage,
+  evidence: WorkflowStageSubmissionEvidence = {},
+): Promise<WorkflowStageReviewSubmission> {
+  return submitWorkflowStageReview('task', taskId, stage, evidence);
+}
+
+export function getCurrentTaskStageReviewRound(
+  taskId: string,
+  stage: TaskReviewStage,
+): Promise<ReviewRound> {
+  return getCurrentWorkflowStageReviewRound('task', taskId, stage);
 }
 
 export function getDesignDoc(id: string): Promise<DesignDoc> {
@@ -355,6 +414,7 @@ export function getContract(id: string): Promise<Contract> {
 export function createFeature(input: {
   projectId: string;
   requirementIds: string[];
+  acceptanceCriteriaIds: string[];
   title: string;
   summary?: string;
   markdown?: string;
@@ -523,9 +583,34 @@ export function listChangesets(taskId: string, pageSize = 20): Promise<ListRespo
 
 /* ---------------------------- 状态流转动作（人工干预） ---------------------------- */
 
-/** 提交评审：requirement / design / task 通用（draft → submitted_for_review） */
+/** 提交普通对象评审；Requirement/Task 主流程只能使用显式 stage API。 */
 export function submitEntityReview(entityType: string, id: string): Promise<{ reviewRound: ReviewRound }> {
-  const seg = ENTITY_PATH[(entityType ?? '').toLowerCase()];
+  const normalized = (entityType ?? '').toLowerCase();
+  if (normalized === 'requirement') {
+    return Promise.reject(new ApiError(
+      'REQUIREMENT_STAGE_REVIEW_REQUIRED',
+      'Requirement 必须通过需求分析、需求设计或任务拆分阶段 API 提交评审',
+      {},
+      0,
+    ));
+  }
+  if (normalized === 'task') {
+    return Promise.reject(new ApiError(
+      'TASK_STAGE_REVIEW_REQUIRED',
+      'Task 必须通过代码编写、测试或验收阶段 API 提交评审',
+      {},
+      0,
+    ));
+  }
+  if (normalized === 'changeset') {
+    return Promise.reject(new ApiError(
+      'CHANGESET_REVIEW_READ_ONLY',
+      'ChangeSet 仅作为代码证据保留历史评审读取；请提交 Task 的代码编写阶段审核',
+      {},
+      0,
+    ));
+  }
+  const seg = ENTITY_PATH[normalized];
   if (!seg) return Promise.reject(new ApiError('UNSUPPORTED_ENTITY', `暂不支持提交评审 ${entityType}`, {}, 0));
   return request(`/${seg}/${encodeURIComponent(id)}/submit-review`, { method: 'POST', body: {} });
 }
@@ -533,7 +618,7 @@ export function submitEntityReview(entityType: string, id: string): Promise<{ re
 function reviewTargetType(entityType: string): ReviewRound['targetType'] {
   const normalized = normalizeEntityType(entityType);
   if (normalized === 'design') return 'design_doc';
-  if (['requirement', 'contract', 'task', 'changeset'].includes(normalized)) {
+  if (['requirement', 'contract', 'task'].includes(normalized)) {
     return normalized as ReviewRound['targetType'];
   }
   throw new ApiError('UNSUPPORTED_ENTITY', `暂不支持评审 ${entityType}`, {}, 0);
@@ -541,6 +626,14 @@ function reviewTargetType(entityType: string): ReviewRound['targetType'] {
 
 /** 刷新页面后重新取得目标当前进行中的不可变评审轮次。 */
 export function getCurrentReviewRound(entityType: string, targetId: string): Promise<ReviewRound> {
+  if (normalizeEntityType(entityType) === 'changeset') {
+    return Promise.reject(new ApiError(
+      'CHANGESET_REVIEW_READ_ONLY',
+      '当前流程不再创建 ChangeSet 评审轮次；历史结论请使用评审列表读取',
+      {},
+      0,
+    ));
+  }
   return request('/review-rounds/current', {
     query: { targetType: reviewTargetType(entityType), targetId },
   });

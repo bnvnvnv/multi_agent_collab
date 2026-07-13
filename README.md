@@ -5,8 +5,9 @@ Contract Baseline、TaskContract、ChangeSet、可信测试/评审证据、Issue
 同一条可审计链路中，并向浏览器用户和本地 Agent Skill 提供一致的工作流 API。
 
 设计入口见 [`docs/spec/00_START_HERE.md`](docs/spec/00_START_HERE.md)，当前验证口径见
-[`docs/ACCEPTANCE_REPORT.md`](docs/ACCEPTANCE_REPORT.md)。Phase 0-5 已通过同一工作树的仓库级发布
-回归；正式环境仍须完成 TLS、Secret Manager、监控告警、容量基线和定时灾备等部署前置工作。
+[`docs/ACCEPTANCE_REPORT.md`](docs/ACCEPTANCE_REPORT.md)。Phase 17 六阶段门禁派生已完成同版本总回归，
+并部署到 `https://agents.gamejoy.life`；生产 Migration 044 与 `CANVAS_PROJECTION_VERSION=5` 已验证。
+正式环境还须完成 TLS、Secret Manager、监控告警、容量基线和定时灾备等部署前置工作。
 
 ## 仓库结构
 

@@ -9,7 +9,7 @@ import {
   prepareFeatureDesignApproved,
   createTask,
   approveTask,
-  approveFeatureStage,
+  approveTaskWorkflowStage,
   prepareInProgressTask,
   submitChangeset,
   createTestCase,
@@ -288,12 +288,7 @@ describe('冲突生命周期闭环（R2 P1：resolve 端点 / claim 阻断 / don
 
     // 把主任务推到 done：提交变更集（changedAreas 与覆写后的 impactAreas 对齐）→ 评审通过 → 测试通过 → complete
     const cs = await submitChangeset(app, task.id, contextSnapshotId, { changedAreas: [`api:${areaKey}`] });
-    const review = await request(app)
-      .post('/api/v1/reviews')
-      .set(reviewer.auth)
-      .send({ reviewRoundId: cs.reviewRound.id, status: 'approved' });
-    expect(review.status).toBe(201);
-    await approveFeatureStage(app, reviewer, feature.id, 'development');
+    await approveTaskWorkflowStage(app, reviewer, task.id, 'development');
     const tc = await createTestCase(app, tester, task.id, { title: 'cf-done 用例' });
     const run = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
@@ -311,10 +306,9 @@ describe('冲突生命周期闭环（R2 P1：resolve 端点 / claim 阻断 / don
         .send({ note: '已协调，待主任务完成时自动收口' });
       expect(acknowledged.status).toBe(200);
     }
-    await approveFeatureStage(app, reviewer, feature.id, 'verification');
-    await approveFeatureStage(app, reviewer, feature.id, 'acceptance');
-    const done = await request(app).post(`/api/v1/tasks/${task.id}/complete`).set(DEV_AUTH);
-    expect(done.status).toBe(200);
+    await approveTaskWorkflowStage(app, reviewer, task.id, 'verification');
+    await approveTaskWorkflowStage(app, reviewer, task.id, 'acceptance');
+    expect((await request(app).get(`/api/v1/tasks/${task.id}`).set(DEV_AUTH)).body.status).toBe('done');
 
     // open 中不再有该冲突；resolved 中出现且 detail 记录自动解除
     const stillOpen = (await listConflicts()).filter((c) => c.taskIds.includes(task.id));

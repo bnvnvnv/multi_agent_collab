@@ -2,8 +2,21 @@ import { memo, useContext, useEffect, useRef, useState } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import { CircleAlert, ShieldCheck } from 'lucide-react';
 import type { CanvasWorkflowPhase, CanvasWorkflowWorker } from '../../api/types';
-import { aggregatedTone, avatarStateFor, STATUS_TEXT_COLORS, statusLabel, statusTone } from '../../utils/status';
-import { stageReviewPresentation } from '../../utils/stageReview';
+import {
+  aggregatedTone,
+  avatarStateFor,
+  STATUS_TEXT_COLORS,
+  statusLabel,
+  statusTone,
+  type StatusTone,
+} from '../../utils/status';
+import {
+  stageReviewPresentation,
+  workflowStageReviewState,
+  workflowStageReviewStateLabel,
+  type StageReviewPresentation,
+  type WorkflowStageReviewState,
+} from '../../utils/stageReview';
 import EntityIcon from '../EntityIcon';
 import { PrioBadge, RefBadge } from '../RefBadge';
 import StatusBadge from '../StatusBadge/StatusBadge';
@@ -13,12 +26,26 @@ import { CanvasNodeActivationContext, isCanvasNodeActivationKey } from './canvas
 import { entityLabel, type EntityFlowNode } from './canvasMapping';
 
 const PHASE_STEP: Record<CanvasWorkflowPhase, string> = {
-  requirement: '01',
-  feature: '02',
-  development: '03',
-  verification: '04',
-  acceptance: '05',
+  analysis: '01',
+  design: '02',
+  split: '03',
+  development: '04',
+  verification: '05',
+  acceptance: '06',
 };
+
+/** Main-canvas lifecycle wording is deliberately narrower than generic entity status wording. */
+export function workflowStatusLabel(status: string | null | undefined): string {
+  const normalized = (status ?? '').toLowerCase();
+  if (normalized === 'approved') return workflowStageReviewStateLabel('approved');
+  if (normalized === 'changes_requested' || normalized === 'rejected') {
+    return workflowStageReviewStateLabel('changes_requested');
+  }
+  if (normalized === 'pending_review' || normalized === 'open' || normalized === 'submitted_for_review') {
+    return workflowStageReviewStateLabel('pending_review');
+  }
+  return workflowStageReviewStateLabel('available');
+}
 
 function borderClass(status: string | undefined): string {
   const s = (status ?? '').toLowerCase();
@@ -29,6 +56,77 @@ function borderClass(status: string | undefined): string {
   if (s === 'frozen') return 'st-frozen';
   if (s === 'blocked') return 'st-blocked';
   return '';
+}
+
+interface WorkflowQualifier {
+  status: string;
+  label: string;
+  title: string;
+}
+
+const WORKFLOW_STATUS_QUALIFIERS: Readonly<Record<string, string>> = {
+  claimed: '执行：已领取',
+  in_progress: '执行：进行中',
+  developing: '执行：开发中',
+  testing: '执行：测试中',
+  verifying: '执行：验证中',
+  ci_running: '执行：CI 运行中',
+  code_reviewing: '执行：代码编写审核中',
+  reviewing: '执行：审核中',
+  test_failed: '证据：测试失败',
+  review_failed: '证据：评审未通过',
+  ci_failed: '证据：CI 失败',
+  passed: '证据：已通过',
+  blocked: '门禁：被阻塞',
+  context_stale: '门禁：上下文过期',
+  lease_expired: '执行：租约过期',
+};
+
+function workflowQualifier(
+  status: string | undefined,
+  reviewTruth: StageReviewPresentation,
+  workers: CanvasWorkflowWorker[],
+): WorkflowQualifier | null {
+  if (reviewTruth.validity === 'stale') {
+    return { status: 'stale_review', label: '批准已失效', title: reviewTruth.title };
+  }
+  if (reviewTruth.validity === 'unknown') {
+    return { status: 'approval_unknown', label: '批准有效性未知', title: reviewTruth.title };
+  }
+  const normalized = (status ?? '').toLowerCase();
+  const label = WORKFLOW_STATUS_QUALIFIERS[normalized];
+  const busyWorkers = workers.filter((worker) => worker.state === 'busy');
+  if (busyWorkers.length > 0) {
+    const executionLabel = label?.startsWith('执行：')
+      ? label
+      : busyWorkers.length === 1
+        ? '执行：Agent 工作中'
+        : `执行：${busyWorkers.length} 位 Agent`;
+    return {
+      status: 'in_progress',
+      label: executionLabel,
+      title: `执行中：${busyWorkers.map((worker) => worker.name).join('、')}`,
+    };
+  }
+  return label ? { status: normalized, label, title: label } : null;
+}
+
+function workflowVisualTone(
+  reviewState: WorkflowStageReviewState,
+  evidenceStatus: string,
+  aggregatedStatus: string | undefined,
+  reviewTruth: StageReviewPresentation,
+): StatusTone {
+  if (reviewTruth.validity === 'stale') return 'orange';
+  if (reviewTruth.validity === 'unknown') return 'gray';
+  if (reviewState === 'changes_requested') return 'red';
+
+  const evidenceTone = aggregatedTone(aggregatedStatus, evidenceStatus);
+  if (evidenceTone === 'red' || evidenceTone === 'orange') return evidenceTone;
+  if (reviewState === 'approved') return 'green';
+  if (reviewState === 'pending_review' || evidenceTone === 'yellow') return 'yellow';
+  // Passing evidence without a current approval is still available, not completed.
+  return 'gray';
 }
 
 function ProgressRing({ done, total }: { done: number; total: number }) {
@@ -66,7 +164,9 @@ function fallbackWorker(
     ? 'test'
     : phase === 'acceptance'
       ? 'review'
-      : phase === 'requirement' || phase === 'feature'
+      : phase === 'design'
+        ? 'design'
+        : phase === 'analysis' || phase === 'split'
           ? 'analyst'
           : 'dev';
   return { agentId: null, name: '等待 Agent', role, state };
@@ -75,9 +175,11 @@ function fallbackWorker(
 export function WorkflowNodeBody({
   data,
   celebrating,
+  reviewState: reviewStateProp,
 }: {
   data: EntityFlowNode['data'];
   celebrating: boolean;
+  reviewState?: WorkflowStageReviewState;
 }) {
   const {
     entityType,
@@ -90,35 +192,24 @@ export function WorkflowNodeBody({
     workers = [],
     issues = [],
     assignee,
+    seq,
   } = data;
   const derivedState = celebrating ? 'celebrate' : avatarStateFor(status);
-  const officeWorkers = (workers.length > 0
+  const allOfficeWorkers = (workers.length > 0
     ? workers
-    : [fallbackWorker(phase, derivedState, assignee)])
+    : [fallbackWorker(phase, derivedState, assignee)]);
+  const officeWorkers = allOfficeWorkers
     .slice(0, 3)
     .map((worker) => ({ ...worker, state: workerPresentationState(worker.state, celebrating) }));
+  const hiddenWorkerCount = Math.max(0, allOfficeWorkers.length - officeWorkers.length);
   const reviewStatus = review?.latestStatus ?? null;
-  const designGates = data.workflow?.designGates ?? [];
-  const approvedDesignGates = designGates.filter((gate) => (
-    gate.review.effectiveStatus === 'approved' && gate.review.isCurrent === true
-  )).length;
-  const designReviewTruth = data.workflow?.designReview
-    ? stageReviewPresentation(data.workflow.designReview)
-    : null;
-  const designReviewTone = statusTone(designReviewTruth?.status);
-  const reviewTruth = phase === 'requirement'
-    ? { status: reviewStatus, validity: 'current' as const, title: '需求当前评审结论' }
-    : stageReviewPresentation(review);
-  const reviewTone = statusTone(reviewTruth.status);
-  const displayStatus = reviewTruth.validity === 'stale' || reviewTruth.validity === 'unknown'
-    ? reviewTruth.status
-    : status;
+  const reviewTruth = stageReviewPresentation(review);
+  const reviewState = reviewStateProp ?? workflowStageReviewState(review, status);
+  const qualifier = workflowQualifier(status, reviewTruth, workers);
   const baseReviewTitle = reviewStatus && reviewTruth.validity !== 'current'
     ? `历史结论：${statusLabel(reviewStatus)}。${reviewTruth.title}`
     : reviewTruth.title;
-  const reviewTitle = phase === 'requirement' && designGates.length > 0
-    ? `${baseReviewTitle}；方案评审通过 ${approvedDesignGates}/${designGates.length}`
-    : baseReviewTitle;
+  const reviewTitle = baseReviewTitle;
   const issueTitle = issues
     .map((issue) => entityRef('issue', issue.seq) ?? issue.id)
     .join('、');
@@ -130,10 +221,18 @@ export function WorkflowNodeBody({
         <EntityIcon entityType={entityType} />
         <span className="gnode__phase-label">{phaseLabel ?? entityLabel(entityType)}</span>
         <span className="gnode__spacer" />
-        <StatusBadge status={displayStatus} size="small" />
+        <StatusBadge status={reviewState} label={workflowStageReviewStateLabel(reviewState)} size="small" />
       </div>
 
-      <div className="gnode__title gnode__title--workflow" title={label}>{label}</div>
+      <div className="gnode__title-row">
+        {seq != null && (
+          <RefBadge
+            entityType={phase === 'analysis' || phase === 'design' || phase === 'split' ? 'requirement' : 'task'}
+            seq={seq}
+          />
+        )}
+        <div className="gnode__title gnode__title--workflow" title={label}>{label}</div>
+      </div>
 
       <div
         className="gnode__review"
@@ -145,29 +244,14 @@ export function WorkflowNodeBody({
           {review && review.rounds > 0 ? `对抗评审 ${review.rounds} 轮` : '对抗评审待发起'}
         </span>
         {review?.latestRound != null && <span className="num">第 {review.latestRound} 轮</span>}
-        {reviewTruth.status && (
-          <span className="gnode__review-status" data-tone={reviewTone}>{statusLabel(reviewTruth.status)}</span>
-        )}
-        {phase === 'requirement' && designGates.length > 0 && (
+        {qualifier && (
           <span
-            className="gnode__gate"
-            style={{
-              flex: 'none',
-              marginLeft: 'auto',
-              color: STATUS_TEXT_COLORS[approvedDesignGates === designGates.length ? 'green' : 'gray'],
-              fontWeight: 650,
-            }}
+            className="gnode__review-status"
+            data-tone={statusTone(qualifier.status)}
+            title={qualifier.title}
+            style={{ color: STATUS_TEXT_COLORS[statusTone(qualifier.status)] }}
           >
-            方案 <span className="num">{approvedDesignGates}/{designGates.length}</span>
-          </span>
-        )}
-        {phase === 'development' && designReviewTruth && (
-          <span
-            className="gnode__gate"
-            style={{ flex: 'none', marginLeft: 'auto', color: STATUS_TEXT_COLORS[designReviewTone], fontWeight: 650 }}
-            title={`前置方案 Gate：${designReviewTruth.title}`}
-          >
-            方案 {statusLabel(designReviewTruth.status)}
+            {qualifier.label}
           </span>
         )}
         {issues.length > 0 && (
@@ -192,7 +276,8 @@ export function WorkflowNodeBody({
       <div
         className="gnode__office"
         data-worker-count={officeWorkers.length}
-        aria-label={`当前阶段共 ${officeWorkers.length} 个 Agent 工位`}
+        data-worker-total={allOfficeWorkers.length}
+        aria-label={`当前阶段共 ${allOfficeWorkers.length} 个 Agent 工位`}
       >
         {officeWorkers.map((worker, index) => (
           <OfficeWorkstation
@@ -202,6 +287,15 @@ export function WorkflowNodeBody({
             celebrating={celebrating}
           />
         ))}
+        {hiddenWorkerCount > 0 && (
+          <span
+            className="gnode__office-overflow num"
+            title={`另有 ${hiddenWorkerCount} 个 Agent：${allOfficeWorkers.slice(3).map((worker) => worker.name).join('、')}`}
+            aria-label={`另有 ${hiddenWorkerCount} 个 Agent 工位`}
+          >
+            +{hiddenWorkerCount}
+          </span>
+        )}
       </div>
     </>
   );
@@ -222,7 +316,7 @@ function LegacyNodeBody({ data }: { data: EntityFlowNode['data'] }) {
           <ProgressRing done={progress.done} total={progress.total} />
         )}
         {type === 'feature' && progress && (
-          <span className="gnode__progress num" title="Agent 工作项完成数">{progress.done}/{progress.total} 工作项</span>
+          <span className="gnode__progress num" title="开发任务完成数">{progress.done}/{progress.total} 开发任务</span>
         )}
       </div>
       <div className="gnode__title" title={label}>{label}</div>
@@ -246,14 +340,17 @@ function LegacyNodeBody({ data }: { data: EntityFlowNode['data'] }) {
 function NodeCardInner({ id, data, selected }: NodeProps<EntityFlowNode>) {
   const { entityType, entityId, label, status, pulse, branchRelated } = data;
   const activateNode = useContext(CanvasNodeActivationContext);
+  const nodeReview = data.review ?? data.workflow?.review;
+  const reviewTruth = stageReviewPresentation(nodeReview);
+  const reviewState = workflowStageReviewState(nodeReview, status);
   const [celebrating, setCelebrating] = useState(false);
   const [doneFlash, setDoneFlash] = useState(false);
-  const prevStatusRef = useRef(status);
+  const prevReviewStateRef = useRef(reviewState);
 
   useEffect(() => {
-    const prev = prevStatusRef.current;
-    prevStatusRef.current = status;
-    if (prev !== status && statusTone(status) === 'green' && statusTone(prev) !== 'green') {
+    const prev = prevReviewStateRef.current;
+    prevReviewStateRef.current = reviewState;
+    if (prev !== 'approved' && reviewState === 'approved') {
       setCelebrating(true);
       setDoneFlash(true);
       const t1 = window.setTimeout(() => setCelebrating(false), 2000);
@@ -265,27 +362,23 @@ function NodeCardInner({ id, data, selected }: NodeProps<EntityFlowNode>) {
     }
     setCelebrating(false);
     setDoneFlash(false);
-  }, [status]);
+  }, [reviewState]);
 
   const type = (entityType ?? '').toLowerCase();
   const isWorkflow = Boolean(data.workflow || data.phase || type.endsWith('_phase'));
   const tier = isWorkflow ? 'workflow' : type === 'requirement' || type === 'feature' || type === 'task' ? type : 'generic';
-  const nodeReview = data.review ?? data.workflow?.review;
-  const reviewTruth = data.phase === 'requirement'
-    ? { status: nodeReview?.latestStatus ?? null, validity: 'current' as const, title: '需求当前评审结论' }
-    : stageReviewPresentation(nodeReview);
-  const aggTone = reviewTruth.validity === 'stale'
-    ? 'orange'
-    : reviewTruth.validity === 'unknown'
-      ? 'gray'
-      : aggregatedTone(data.aggregatedStatus, status);
-  const displayStatus = reviewTruth.validity === 'stale' || reviewTruth.validity === 'unknown'
-    ? reviewTruth.status ?? status
-    : status;
+  const aggTone = isWorkflow
+    ? workflowVisualTone(reviewState, status, data.aggregatedStatus, reviewTruth)
+    : aggregatedTone(data.aggregatedStatus, status);
+  const borderStatus = reviewState === 'changes_requested'
+    ? 'changes_requested'
+    : reviewTruth.validity === 'stale' || reviewTruth.validity === 'unknown'
+      ? 'stale_review'
+      : status;
   const classes = [
     'gnode',
     `gnode--${tier}`,
-    borderClass(displayStatus),
+    borderClass(borderStatus),
     pulse ? 'is-pulse' : '',
     doneFlash ? 'is-done-flash' : '',
     selected || branchRelated ? 'is-selected' : '',
@@ -296,9 +389,14 @@ function NodeCardInner({ id, data, selected }: NodeProps<EntityFlowNode>) {
       className={classes}
       data-testid={`canvas-node-${entityType}-${entityId}`}
       data-phase={data.phase}
+      data-review-state={isWorkflow ? reviewState : undefined}
+      data-evidence-status={isWorkflow ? status : undefined}
       tabIndex={0}
       role="button"
       aria-label={`${data.phaseLabel ?? entityLabel(entityType)}：${label}`}
+      title={isWorkflow
+        ? `${data.phaseLabel ?? entityLabel(entityType)}：${label}；审核状态：${workflowStageReviewStateLabel(reviewState)}`
+        : undefined}
       onKeyDown={(event) => {
         if (isCanvasNodeActivationKey(event.key)) {
           event.preventDefault();
@@ -310,7 +408,7 @@ function NodeCardInner({ id, data, selected }: NodeProps<EntityFlowNode>) {
       <span className="gnode__bar" data-tone={aggTone} aria-hidden="true" />
       <Handle type="target" position={Position.Left} className="node-handle" isConnectable={false} />
       {isWorkflow
-        ? <WorkflowNodeBody data={data} celebrating={celebrating} />
+        ? <WorkflowNodeBody data={data} celebrating={celebrating} reviewState={reviewState} />
         : <LegacyNodeBody data={data} />}
       <Handle type="source" position={Position.Right} className="node-handle" isConnectable={false} />
     </div>

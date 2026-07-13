@@ -195,6 +195,7 @@ export interface ProjectContext {
   dev: Actor;
   collaborator: Actor;
   reviewer: Actor;
+  stageReviewer: Actor;
   tester: Actor;
   acceptor: Actor;
   humanReviewer: Actor;
@@ -222,6 +223,7 @@ export async function newProject(tag: string): Promise<ProjectContext> {
   const devAccount = await registerAccount(`e2e-dev-${tag}-${uid()}`);
   const collaboratorAccount = await registerAccount(`e2e-dev2-${tag}-${uid()}`);
   const reviewerAccount = await registerAccount(`e2e-rev-${tag}-${uid()}`);
+  const stageReviewerAccount = await registerAccount(`e2e-stage-rev-${tag}-${uid()}`);
   const testerAccount = await registerAccount(`e2e-test-${tag}-${uid()}`);
   const acceptorAccount = await registerAccount(`e2e-accept-${tag}-${uid()}`);
   const project = ok(
@@ -241,6 +243,7 @@ export async function newProject(tag: string): Promise<ProjectContext> {
   await addMember(devAccount, 'developer', '添加开发成员');
   await addMember(collaboratorAccount, 'developer', '添加协作开发成员');
   await addMember(reviewerAccount, 'reviewer', '添加评审成员');
+  await addMember(stageReviewerAccount, 'reviewer', '添加阶段评审成员');
   await addMember(testerAccount, 'tester', '添加测试成员');
   await addMember(acceptorAccount, 'developer', '添加验收成员');
   const humanReviewer = await issueProjectAccountKey(reviewerAccount, project.id, 'reviewer');
@@ -256,6 +259,9 @@ export async function newProject(tag: string): Promise<ProjectContext> {
   );
   const reviewer = await provisionProjectAgent(
     owner, reviewerAccount, project.id, `review-agent-${tag}`, 'reviewer',
+  );
+  const stageReviewer = await provisionProjectAgent(
+    owner, stageReviewerAccount, project.id, `stage-review-agent-${tag}`, 'reviewer',
   );
   const tester = await provisionProjectAgent(owner, testerAccount, project.id, `test-agent-${tag}`, 'tester');
   const acceptor = await provisionProjectAgent(
@@ -283,6 +289,7 @@ export async function newProject(tag: string): Promise<ProjectContext> {
     dev,
     collaborator,
     reviewer,
+    stageReviewer,
     tester,
     acceptor,
     humanReviewer,
@@ -307,11 +314,7 @@ export async function createRequirement(ctx: ProjectContext, title: string, extr
 }
 
 export async function approveRequirement(ctx: ProjectContext, requirementId: string) {
-  const submitted = ok(
-    await call('POST', `/requirements/${requirementId}/submit-review`, { actor: ctx.analyst }),
-    200, '需求提交评审',
-  );
-  await submitReview(ctx, submitted.reviewRound.id, 'approved');
+  await approveRequirementStage(ctx, requirementId, 'analysis');
   return ok(await call('GET', `/requirements/${requirementId}`, { actor: ctx.analyst }), 200, '读取已批准需求');
 }
 
@@ -319,7 +322,14 @@ export async function createFeature(ctx: ProjectContext, requirementIds: string[
   return ok(
     await call('POST', '/features', {
       actor: ctx.analyst,
-      body: { projectId: ctx.projectId, title, requirementIds, markdown: `## ${title}` },
+      body: {
+        projectId: ctx.projectId,
+        title,
+        requirementIds,
+        markdown: `## ${title}`,
+        structuredJson: { acceptanceCriteriaIds: ['ac1'] },
+        acceptanceCriteriaIds: ['ac1'],
+      },
     }),
     201, '创建功能点',
   );
@@ -380,77 +390,112 @@ export async function freezeContract(ctx: ProjectContext, contractId: string) {
   );
 }
 
-export type FeatureReviewStage = 'feature' | 'design' | 'development' | 'verification' | 'acceptance';
+export type RequirementWorkflowStage = 'analysis' | 'design' | 'split';
+export type TaskWorkflowStage = 'development' | 'verification' | 'acceptance';
+export type WorkflowStage = RequirementWorkflowStage | TaskWorkflowStage;
 
-function featureStageSubmitter(ctx: ProjectContext, stage: FeatureReviewStage): Actor {
-  if (stage === 'feature') return ctx.analyst;
+function workflowStageSubmitter(ctx: ProjectContext, stage: WorkflowStage): Actor {
+  if (stage === 'analysis') return ctx.analyst;
   if (stage === 'design') return ctx.architect;
-  if (stage === 'development') return ctx.dev;
+  if (stage === 'split' || stage === 'development') return ctx.dev;
   if (stage === 'verification') return ctx.tester;
   return ctx.acceptor;
 }
 
-export async function submitFeatureStage(
+function workflowScope(stage: WorkflowStage): 'requirements' | 'tasks' {
+  return ['analysis', 'design', 'split'].includes(stage) ? 'requirements' : 'tasks';
+}
+
+export async function submitWorkflowStage(
   ctx: ProjectContext,
-  featureId: string,
-  stage: FeatureReviewStage,
-  actor: Actor = featureStageSubmitter(ctx, stage),
+  scopeId: string,
+  stage: WorkflowStage,
+  actor: Actor = workflowStageSubmitter(ctx, stage),
 ) {
+  const scope = workflowScope(stage);
   return ok(
-    await call('POST', `/features/${featureId}/stages/${stage}/submit-review`, { actor }),
+    await call('POST', `/${scope}/${scopeId}/stages/${stage}/submit-review`, { actor }),
     201,
     `提交 ${stage} 阶段评审`,
   );
 }
 
-export async function approveSubmittedFeatureStage(
+export async function decideSubmittedWorkflowStage(
   ctx: ProjectContext,
   submission: any,
-  reviewer: Actor = ctx.reviewer,
+  status: 'approved' | 'changes_requested' | 'rejected' = 'approved',
+  comments?: string,
+  reviewer: Actor = ctx.stageReviewer,
 ) {
   const context = ok(
-    await call('GET', `/review-rounds/${submission.reviewRound.id}/feature-stage-context`, { actor: reviewer }),
+    await call('GET', `/review-rounds/${submission.reviewRound.id}/workflow-stage-context`, { actor: reviewer }),
     200,
-    '读取阶段评审不可变上下文',
+    '读取六阶段评审不可变上下文',
   );
-  if (context.featureId !== submission.featureId || context.stage !== submission.stage) {
-    throw new Error(`阶段评审上下文与提交目标不一致: ${JSON.stringify(context)}`);
+  if (
+    context.scopeType !== submission.scopeType
+    || context.scopeId !== submission.scopeId
+    || context.stage !== submission.stage
+  ) {
+    throw new Error(`六阶段评审上下文与提交目标不一致: ${JSON.stringify(context)}`);
   }
   const decision = await submitReview(
     ctx,
     submission.reviewRound.id,
-    'approved',
-    `${submission.stage} 阶段证据完整`,
+    status,
+    comments ?? `${submission.stage} 阶段证据${status === 'approved' ? '完整' : '需要修订'}`,
     reviewer,
   );
+  const scope = workflowScope(submission.stage as WorkflowStage);
   const summary = ok(
     await call(
       'GET',
-      `/features/${submission.featureId}/stages/${submission.stage}/review-summary`,
+      `/${scope}/${submission.scopeId}/stages/${submission.stage}/review-summary`,
       { actor: reviewer },
     ),
     200,
-    '读取阶段评审有效性',
+    '读取六阶段评审有效性',
   );
-  if (summary.review?.effectiveStatus !== 'approved' || summary.review?.isCurrent !== true) {
-    throw new Error(`阶段批准未成为当前有效结论: ${JSON.stringify(summary.review)}`);
+  const expectedCurrent = status === 'approved';
+  if (
+    summary.review?.effectiveStatus !== status
+    || summary.review?.isCurrent !== expectedCurrent
+  ) {
+    throw new Error(`六阶段评审结论未正确生效: ${JSON.stringify(summary.review)}`);
   }
   return { context, decision, summary };
 }
 
-export async function approveFeatureStage(
+export async function approveRequirementStage(
   ctx: ProjectContext,
-  featureId: string,
-  stage: FeatureReviewStage,
-  actor: Actor = featureStageSubmitter(ctx, stage),
-  reviewer: Actor = ctx.reviewer,
+  requirementId: string,
+  stage: RequirementWorkflowStage,
 ) {
-  const submission = await submitFeatureStage(ctx, featureId, stage, actor);
-  const approved = await approveSubmittedFeatureStage(ctx, submission, reviewer);
-  return { submission, ...approved };
+  const actor = workflowStageSubmitter(ctx, stage);
+  const assignment = await claimStageWork(
+    ctx,
+    actor,
+    stage,
+    requirementId,
+    `requirement_${stage}`,
+  );
+  const submission = await submitWorkflowStage(ctx, requirementId, stage, actor);
+  const approval = await decideSubmittedWorkflowStage(ctx, submission);
+  return { assignment, submission, ...approval };
+}
+
+export async function approveTaskDevelopment(
+  ctx: ProjectContext,
+  taskId: string,
+  actor: Actor = ctx.dev,
+) {
+  const submission = await submitWorkflowStage(ctx, taskId, 'development', actor);
+  const approval = await decideSubmittedWorkflowStage(ctx, submission);
+  return { submission, ...approval };
 }
 
 export interface ApprovedDesignBundle {
+  requirementIds: string[];
   designDoc: any;
   contract: any;
   taskLinks: {
@@ -465,7 +510,13 @@ export async function prepareMinimalFeatureDesign(
   featureId: string,
   tag = '最小设计',
 ): Promise<ApprovedDesignBundle> {
-  await approveFeatureStage(ctx, featureId, 'feature');
+  const feature = ok(
+    await call('GET', `/features/${featureId}`, { actor: ctx.architect }),
+    200,
+    '读取功能点关联需求',
+  );
+  const requirementIds = feature.requirementIds as string[];
+  if (!requirementIds.length) throw new Error(`功能点 ${featureId} 未关联需求`);
   const design = await createDesignDoc(ctx, [featureId], `${tag}-设计文档`);
   const contract = await createContract(ctx, design.id, 'api', `${tag}-API 契约`, {
     method: 'POST',
@@ -474,8 +525,11 @@ export async function prepareMinimalFeatureDesign(
   await approveDesignDoc(ctx, design.id);
   const frozenDesign = await freezeDesignDoc(ctx, design.id);
   const frozenContract = await freezeContract(ctx, contract.id);
-  await approveFeatureStage(ctx, featureId, 'design');
+  for (const requirementId of requirementIds) {
+    await approveRequirementStage(ctx, requirementId, 'design');
+  }
   return {
+    requirementIds,
     designDoc: frozenDesign,
     contract: frozenContract,
     taskLinks: {
@@ -513,24 +567,44 @@ export function taskPayload(ctx: ProjectContext, featureIds: string[], overrides
 }
 
 export async function createTask(ctx: ProjectContext, featureIds: string[], overrides: Record<string, unknown> = {}) {
+  let requirementIds = overrides.requirementIds;
+  if (!Array.isArray(requirementIds)) {
+    const features = await Promise.all(featureIds.map(async (featureId) => ok(
+      await call('GET', `/features/${featureId}`, { actor: ctx.dev }),
+      200,
+      '读取任务关联功能点',
+    )));
+    requirementIds = [...new Set(features.flatMap((feature) => feature.requirementIds as string[]))];
+  }
   return ok(
-    await call('POST', '/tasks', { actor: ctx.dev, body: taskPayload(ctx, featureIds, overrides) }),
+    await call('POST', '/tasks', {
+      actor: ctx.dev,
+      body: taskPayload(ctx, featureIds, { requirementIds, ...overrides }),
+    }),
     201, '创建任务',
   );
 }
 
 export async function approveTask(ctx: ProjectContext, taskId: string) {
-  const submitted = ok(
-    await call('POST', `/tasks/${taskId}/submit-review`, { actor: ctx.dev }),
-    200, '任务提交评审',
-  );
-  await submitReview(ctx, submitted.reviewRound.id, 'approved');
+  const task = ok(await call('GET', `/tasks/${taskId}`, { actor: ctx.dev }), 200, '读取任务关联需求');
+  if (!Array.isArray(task.requirementIds) || task.requirementIds.length === 0) {
+    throw new Error(`任务 ${taskId} 未关联需求，不能提交任务拆分评审`);
+  }
+  for (const requirementId of task.requirementIds as string[]) {
+    const summary = ok(
+      await call('GET', `/requirements/${requirementId}/stages/split/review-summary`, { actor: ctx.dev }),
+      200,
+      '读取任务拆分评审摘要',
+    );
+    if (summary.review?.effectiveStatus === 'approved' && summary.review?.isCurrent === true) continue;
+    await approveRequirementStage(ctx, requirementId, 'split');
+  }
   return ok(await call('GET', `/tasks/${taskId}`, { actor: ctx.dev }), 200, '读取已批准任务');
 }
 
-export async function claimAndStart(ctx: ProjectContext, taskId: string) {
-  const claimed = ok(await call('POST', `/tasks/${taskId}/claim`, { actor: ctx.dev, body: {} }), 200, '领取任务');
-  ok(await call('POST', `/tasks/${taskId}/start`, { actor: ctx.dev }), 200, '开始任务');
+export async function claimAndStart(ctx: ProjectContext, taskId: string, actor: Actor = ctx.dev) {
+  const claimed = ok(await call('POST', `/tasks/${taskId}/claim`, { actor, body: {} }), 200, '领取任务');
+  ok(await call('POST', `/tasks/${taskId}/start`, { actor }), 200, '开始任务');
   return { leaseId: claimed.leaseId as string, contextSnapshotId: claimed.contextSnapshotId as string };
 }
 
@@ -558,10 +632,11 @@ export async function submitChangeset(
   taskId: string,
   contextSnapshotId: string,
   overrides: Record<string, unknown> = {},
+  actor: Actor = ctx.dev,
 ) {
   return ok(
     await call('POST', `/tasks/${taskId}/changesets`, {
-      actor: ctx.dev,
+      actor,
       body: changesetPayload(ctx, contextSnapshotId, overrides),
     }),
     201, '提交 ChangeSet',
@@ -595,27 +670,66 @@ export async function submitTestRun(
 export async function submitReview(
   ctx: ProjectContext,
   reviewRoundId: string,
-  status: string,
+  status: 'approved' | 'changes_requested' | 'rejected',
   comments?: string,
   actor: Actor = ctx.reviewer,
 ) {
-  return ok(
+  let assignmentId: string | null = null;
+  if (actor.agentId) {
+    const queue = ok(
+      await call('GET', `/agent/work-queue?projectId=${ctx.projectId}&types=review`, { actor }),
+      200,
+      '读取评审工作池',
+    );
+    const item = queue.items.find((candidate: any) => candidate.extra?.reviewRoundId === reviewRoundId);
+    if (!item) throw new Error(`评审轮 ${reviewRoundId} 不在当前 Agent 可见工作池中`);
+    if (item.readiness === 'held' && item.holder?.isMe && item.assignmentId) {
+      assignmentId = item.assignmentId as string;
+    } else {
+      const claimed = ok<ClaimedWorkAssignment>(
+        await call('POST', '/agent/work-queue/claim-next', {
+          actor,
+          body: { projectId: ctx.projectId, workTypes: ['review'], targetId: item.ref.id },
+        }),
+        200,
+        '领取精确评审工作',
+      );
+      if (
+        claimed.workType !== 'review'
+        || claimed.claim.kind !== 'assignment'
+        || claimed.item?.extra?.reviewRoundId !== reviewRoundId
+      ) {
+        throw new Error(`领取的评审轮与目标不一致，期望 ${reviewRoundId}: ${JSON.stringify(claimed)}`);
+      }
+      assignmentId = claimed.claim.assignmentId;
+    }
+  }
+  const decision = ok(
     await call('POST', '/reviews', {
       actor,
       body: { reviewRoundId, status, comments },
     }),
     201, '提交评审',
   );
+  if (assignmentId) await completeWorkAssignment(actor, assignmentId);
+  return decision;
 }
 
 export type StageWorkAssignmentKind =
-  | 'task_test'
-  | 'verification_stage_close'
-  | 'acceptance_stage_close'
-  | 'task_complete';
+  | 'requirement_analysis'
+  | 'requirement_design'
+  | 'requirement_split'
+  | 'task_verification'
+  | 'task_acceptance';
+
+export type AssignmentWorkType =
+  | RequirementWorkflowStage
+  | 'review'
+  | 'test'
+  | 'acceptance';
 
 export interface ClaimedWorkAssignment {
-  workType: 'test' | 'acceptance';
+  workType: AssignmentWorkType;
   item: any;
   claim: {
     kind: 'assignment';
@@ -626,11 +740,11 @@ export interface ClaimedWorkAssignment {
   prompt: string;
 }
 
-/** 精确领取一项测试/验收工作，并校验服务端派生的职责类型。 */
+/** 精确领取一项六阶段工作，并校验服务端派生的职责类型。 */
 export async function claimStageWork(
   ctx: ProjectContext,
   actor: Actor,
-  workType: 'test' | 'acceptance',
+  workType: Exclude<AssignmentWorkType, 'review'>,
   targetId: string,
   expectedKind: StageWorkAssignmentKind,
 ): Promise<ClaimedWorkAssignment> {
@@ -665,44 +779,34 @@ export async function releaseWorkAssignment(actor: Actor, assignmentId: string) 
 }
 
 export async function claimTaskTestWork(ctx: ProjectContext, taskId: string) {
-  return claimStageWork(ctx, ctx.tester, 'test', taskId, 'task_test');
+  return claimStageWork(ctx, ctx.tester, 'test', taskId, 'task_verification');
 }
 
-/** 领取并提交唯一的 Feature 阶段收口工作，完成回执后交由独立 Reviewer 批准。 */
-export async function closeFeatureStageThroughWorkQueue(
+export async function approveClaimedTaskVerification(
   ctx: ProjectContext,
-  featureId: string,
-  stage: 'verification' | 'acceptance',
+  taskId: string,
+  claimed: ClaimedWorkAssignment,
 ) {
-  const actor = stage === 'verification' ? ctx.tester : ctx.acceptor;
-  const workType = stage === 'verification' ? 'test' : 'acceptance';
-  const assignmentKind = stage === 'verification' ? 'verification_stage_close' : 'acceptance_stage_close';
-  const claimed = await claimStageWork(ctx, actor, workType, featureId, assignmentKind);
-  const submission = await submitFeatureStage(ctx, featureId, stage, actor);
-  const receipt = await completeWorkAssignment(actor, claimed.claim.assignmentId);
-  const approval = await approveSubmittedFeatureStage(ctx, submission);
-  return { claimed, submission, receipt, approval };
+  if (claimed.workType !== 'test' || claimed.item?.extra?.assignmentKind !== 'task_verification') {
+    throw new Error(`不是 Task 测试工作: ${JSON.stringify(claimed)}`);
+  }
+  const submission = await submitWorkflowStage(ctx, taskId, 'verification', ctx.tester);
+  const approval = await decideSubmittedWorkflowStage(ctx, submission);
+  return { claimed, submission, approval };
 }
 
 /**
- * 严格执行最终两阶段，并通过 task_complete Assignment 调用领域命令和提交工作回执。
- * 调用前要求当前 ChangeSet 已代码评审通过、Development 已批准且 Task 测试工作已回执。
+ * 领取唯一 Task 验收节点并提交 Revision；独立批准是服务端原子完成 Task 的唯一命令。
  */
 export async function completeTaskThroughAcceptance(
   ctx: ProjectContext,
-  featureId: string,
   taskId: string,
 ) {
-  const verification = await closeFeatureStageThroughWorkQueue(ctx, featureId, 'verification');
-  const acceptance = await closeFeatureStageThroughWorkQueue(ctx, featureId, 'acceptance');
-  const claimed = await claimStageWork(ctx, ctx.acceptor, 'acceptance', taskId, 'task_complete');
-  const task = ok(
-    await call('POST', `/tasks/${taskId}/complete`, { actor: ctx.acceptor, body: {} }),
-    200,
-    '完整验收完成任务',
-  );
-  const receipt = await completeWorkAssignment(ctx.acceptor, claimed.claim.assignmentId);
-  return { verification, acceptance, claimed, task, receipt };
+  const claimed = await claimStageWork(ctx, ctx.acceptor, 'acceptance', taskId, 'task_acceptance');
+  const submission = await submitWorkflowStage(ctx, taskId, 'acceptance', ctx.acceptor);
+  const approval = await decideSubmittedWorkflowStage(ctx, submission);
+  const task = ok(await call('GET', `/tasks/${taskId}`, { actor: ctx.acceptor }), 200, '读取验收完成任务');
+  return { claimed, submission, approval, task };
 }
 
 export async function enableTrustedCi(ctx: ProjectContext): Promise<void> {

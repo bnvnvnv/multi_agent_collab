@@ -26,6 +26,7 @@ ImpactArea
 TaskDependency
 ContextSnapshot
 TaskLease
+WorkAssignment
 
 ChangeSet
 CommitRecord
@@ -40,6 +41,8 @@ TestEnvironment
 ReproductionPackage
 
 Review
+ReviewRound
+WorkflowStageRevision
 Issue
 ChangeRequest
 DecisionRecord
@@ -104,6 +107,11 @@ erDiagram
 
 - REQUIREMENT 与 REPOSITORY 为多对多关系：一个需求可以关联多个仓库，一个仓库可以服务多个需求；
 - ISSUE 与 CHANGE_REQUEST 的关联已放宽为多态关联，通过 `target_type + target_id` 可指向任意核心对象（需求、功能点、设计、契约、任务、ChangeSet、TestRun 等）。ER 图中的 `ISSUE → TASK_CONTRACT`、`CHANGE_REQUEST → REQUIREMENT` 仅为最常见关联的示意，不是唯一取值。
+- Requirement analysis/design/split 和逐 Task development/verification/acceptance 使用
+  WorkflowStageRevision 保存不可变快照；ReviewRound 固定真实 scope、stage 和 Revision，Review 只在该
+  Round 内追加结论。Feature 是 design 的结构化产物，不是主画布阶段对象。
+- WorkAssignment 表示 Agent 对非开发执行工作或评审轮次的 TTL 占用；代码编写仍由 TaskLease 独占。两者
+  都不是节点审核状态，completed 回执也不能替代 ReviewRound 的 approved 结论。
 
 ## 3. 身份模型
 
@@ -234,6 +242,7 @@ deliverables
 - TestRun；
 - TestEvidence；
 - Review；
+- ReviewRound 及其绑定的不可变 WorkflowStageRevision；
 - Issue closure。
 
 ## 8. 时间线模型
@@ -291,7 +300,7 @@ z_index
 style_json
 ```
 
-`position_locked=false` 表示坐标归自动投影所有，可在新增 Feature 时随完整泳道重排；节点拖拽 PATCH 或
+`position_locked=false` 表示坐标归自动投影所有，可在新增 Task 分支时随完整泳道重排；节点拖拽 PATCH 或
 保存布局后置为 `true`，后续常规投影刷新保留坐标。该字段不改变实体、业务边或阶段 Gate。
 
 ## 10. 测试数据与环境对象

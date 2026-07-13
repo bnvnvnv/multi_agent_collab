@@ -135,7 +135,7 @@ writeAuditLog
 
 - 任务契约 CRUD；
 - 任务版本；
-- 任务评审；
+- Requirement split Revision 聚合全部任务契约并统一评审；
 - 任务领取；
 - 任务租约；
 - 任务依赖；
@@ -144,9 +144,9 @@ writeAuditLog
 
 关键规则：
 
-- 任务 ready 前必须有目标、边界、影响范围、完成标准；
+- 任务 ready 前必须有目标、边界、影响范围、完成标准，且所属 Requirement split 当前批准；
 - 任务完成不允许直接 PATCH；
-- 必须通过 complete command 检查条件；
+- Task acceptance 当前批准事务必须重算完成条件并原子完成；complete command 仅兼容旧客户端；
 - 任务领取生成 ContextSnapshot。
 
 ## 8. ChangeSet 模块
@@ -164,6 +164,8 @@ writeAuditLog
 
 - ChangeSet 必须关联任务；
 - ChangeSet 必须关联上下文快照；
+- ChangeSet 是 Task development 的不可变代码/Git/CI 证据，提交不创建 ReviewRound 或 review 工作；
+- Task development ReviewRound 是唯一代码审核，终态结论投影到当前 ChangeSet `status/review_status`；
 - 如果基于过期上下文，需要标记 stale 或要求确认。
 
 ## 9. Test 模块
@@ -288,7 +290,12 @@ writeAuditLog
 
 职责：
 
-- 基于设计文档生成任务拆分建议（by_api / by_data / by_layer 等策略，`POST /design-docs/{designId}/suggest-split`）；
+- 在 Requirement design 当前批准、split 执行工作已领取后，基于 DesignDoc 结构化 impact 或关联有效 Contract
+  生成开发 Task 草案（`POST /design-docs/{designId}/suggest-split`）；Feature 只是设计产物，一个 Task 可覆盖
+  多个 Feature；
+- 每个草案包含 goal、boundary、completionCriteria、testRequirements、ImpactArea 和依赖提示；测试要求归入
+  该 Task 唯一测试节点，不创建独立测试 Task；无结构化设计或有效 Contract 时返回
+  `409 WORKFLOW_STAGE_EVIDENCE_INCOMPLETE`，不生成 `src/*` 占位草案；
 - 任务复杂度评估与优先级排序（assess-complexity、prioritize）；
 - 任务依赖分析、拆分质量检查与任务模板、智能任务推荐。
 

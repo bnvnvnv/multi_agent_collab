@@ -9,8 +9,8 @@ describe('场景 4：版本冲突', () => {
   it('两个 Agent 基于同一版本更新：后写者收到 VERSION_CONFLICT，数据未被覆盖', async () => {
     const ctx = await newProject('s4');
     const requirement = await createRequirement(ctx, '版本冲突需求');
-    const feature = await createFeature(ctx, [requirement.id], '版本冲突功能点');
     await approveRequirement(ctx, requirement.id);
+    const feature = await createFeature(ctx, [requirement.id], '版本冲突功能点');
     const design = await prepareMinimalFeatureDesign(ctx, feature.id, '版本冲突场景');
     const task = await createTask(ctx, [feature.id], design.taskLinks);
 

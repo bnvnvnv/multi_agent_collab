@@ -7,7 +7,7 @@
 | `backup.sh` | 从 PostgreSQL 一致性快照生成 custom archive 和 Manifest，支持 age 加密、S3 上传与保留期清理 |
 | `verify-backup.sh` | 在恢复前校验 Manifest、归档文件名、大小、双层 SHA-256 和 custom archive 结构 |
 | `restore.sh` | 恢复到新数据库；覆盖已有库或 live `collab` 必须显式通过危险操作门禁 |
-| `restore-drill.sh` | 恢复到随机临时库，校验 19 张关键表、迁移 head、文档版本链和关键业务关联后自动清理 |
+| `restore-drill.sh` | 恢复到随机临时库；Manifest v3 校验 23 张关键表和六阶段事实链，历史 v2 按原 19 表兼容恢复，完成后自动清理 |
 | `test-backup-restore.sh` | 创建非空隔离数据集，执行备份、恢复、篡改拒绝、危险恢复门禁和临时库清理的完整演练 |
 | `check-docs-metadata.mjs` | 确定性校验或生成文档包 manifest 与 SHA-256 清单，并覆盖仓库根 `AGENTS.md` 单一真源 |
 

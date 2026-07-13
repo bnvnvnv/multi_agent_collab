@@ -68,7 +68,7 @@ const ORANGE = new Set(['blocked', 'context_stale', 'conflict', 'lease_expired',
 
 /** 灰色：草稿 / 归档 / 终止类 */
 const GRAY = new Set([
-  'draft', 'created', 'archived', 'deprecated', 'pending', 'superseded',
+  'available', 'draft', 'created', 'archived', 'deprecated', 'pending', 'superseded',
   'wont_fix', 'duplicate', 'invalid', 'skipped', 'offline',
 ]);
 
@@ -78,7 +78,7 @@ const YELLOW = new Set([
   'design_reviewing', 'task_splitting', 'ready_for_dev', 'developing',
   'verifying', 'ready', 'claimed', 'in_progress', 'changeset_submitted',
   'ci_running', 'code_reviewing', 'testing', 'reviewing', 'change_pending',
-  'submitted', 'commented', 'fixing', 'analyzing', 'implementing', 'active', 'online',
+  'submitted', 'pending_review', 'commented', 'fixing', 'analyzing', 'implementing', 'active', 'online',
 ]);
 
 /** 紫色：跨需求引用标记（不参与聚合） */
@@ -114,13 +114,13 @@ export function aggregatedTone(agg: string | undefined | null, fallback: string)
 
 /** 语义状态 → 中文文案（颜色不能是唯一信息，必须同时显示文本状态） */
 const STATUS_LABELS: Record<string, string> = {
-  draft: '草稿', clarifying: '澄清中', submitted_for_review: '待评审',
+  available: '待领取', draft: '草稿', clarifying: '澄清中', submitted_for_review: '待评审',
   changes_requested: '需修改', ready_for_design: '待设计', designing: '设计中',
   design_reviewing: '设计评审中', design_approved: '设计已批准', task_splitting: '任务拆分中',
   ready_for_dev: '待开发', developing: '开发中', verifying: '验证中',
   done: '已完成', problem: '有问题', blocked: '被阻塞', archived: '已归档',
   deprecated: '已废弃', ready: '就绪', claimed: '已认领', in_progress: '进行中',
-  changeset_submitted: '已提交变更', ci_running: 'CI 运行中', code_reviewing: '代码评审中',
+  changeset_submitted: '已提交变更', ci_running: 'CI 运行中', code_reviewing: '代码编写审核中',
   testing: '测试中', test_failed: '测试失败', review_failed: '评审未通过',
   passed: '已通过', context_stale: '上下文过期', approved: '已批准', frozen: '已冻结',
   reviewing: '评审中', change_pending: '变更待处理', created: '已创建', submitted: '已提交',
@@ -131,7 +131,7 @@ const STATUS_LABELS: Record<string, string> = {
   analyzing: '分析中', accepted: '已接受', implementing: '实施中', implemented: '已实施',
   conflict: '冲突', danger: '异常', cross_requirement: '跨需求', active: '活跃',
   lease_expired: '租约过期', stale_review: '批准已失效', approval_unknown: '批准有效性未知',
-  online: '在线', offline: '离线',
+  pending_review: '待审核', online: '在线', offline: '离线',
 };
 
 export function statusLabel(status: string | undefined | null): string {
@@ -194,7 +194,7 @@ const EVENT_TYPE_LABELS: Record<string, string> = {
   'design.submitted_for_review': '设计提交评审', 'design.approved': '设计评审通过',
   'design.frozen': '设计已冻结',
   'task.created': '任务已创建', 'task.updated': '任务已更新',
-  'task.submitted_for_review': '任务提交评审', 'task.approved': '任务评审通过',
+  'task.submitted_for_review': '历史任务契约提交评审', 'task.approved': '开发任务已就绪',
   'task.claimed': '任务已认领', 'task.started': '任务开始开发',
   'task.released': '任务已释放', 'task.reopened': '任务已重开',
   'task.blocked': '任务被阻塞', 'task.unblocked': '任务解除阻塞',

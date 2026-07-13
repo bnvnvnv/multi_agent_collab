@@ -4,7 +4,10 @@
 
 ## 1. 原则
 
-状态必须由服务端根据动作和证据计算。禁止客户端直接设置核心状态为 done、approved、frozen 等终态。所有状态取值使用 canonical 枚举（真源：`02_architecture/04_STATUS_MACHINES.md` v0.3）。
+状态必须由服务端根据动作和证据计算。禁止客户端直接设置核心状态为 done、approved、frozen 等终态。
+所有 canonical 状态取值使用 `02_architecture/04_STATUS_MACHINES.md` v0.4；主画布下游节点只由前序阶段
+`effectiveStatus=approved && isCurrent=true` 首次派生，Requirement/Feature/Task 聚合状态、历史事实和
+active assignment 均不得绕过该 Gate。
 
 ## 2. 需求状态计算
 
@@ -33,7 +36,7 @@ else if requirement review approved:
     requirement.status = ready_for_design
 else if requirement review returned changes_requested:
     requirement.status = changes_requested      # 评审打回，修改后重新 submit-review
-else if requirement submitted via POST /requirements/{id}/submit-review:
+else if requirement analysis submitted via POST /requirements/{id}/stages/analysis/submit-review:
     requirement.status = submitted_for_review
 else if open clarification questions exist:
     requirement.status = clarifying             # 存在未答复的澄清问题
@@ -44,7 +47,7 @@ else:
 产生条件说明：
 
 - clarifying：需求存在未答复的澄清问题（评审人或澄清 Agent 创建）时进入；答复完毕回到 draft 或直接 submit-review；
-- submitted_for_review：显式调用 `POST /requirements/{id}/submit-review`；
+- submitted_for_review：领取需求分析工作后显式调用 `POST /requirements/{id}/stages/analysis/submit-review`；
 - changes_requested：需求评审结论为 changes_requested，修改后可再次 submit-review；
 - verifying：所有关联任务均处于 passed（测试与评审全部通过），仅剩验收确认。
 
@@ -83,34 +86,36 @@ else:
 
 ### 3.1 主画布阶段投影状态
 
-Canonical Feature/Task 状态与主画布阶段状态是不同口径。对可见的 `feature`、`development`、
-`verification`、`acceptance` 四个 Feature Stage，服务端按本阶段 Evidence Gate 与 Review Summary 计算：
+Canonical Requirement/Feature/Task 状态与主画布阶段状态是不同口径。主画布固定使用 Requirement 的
+`analysis/design/split` 和逐 Task 的 `development/verification/acceptance`，服务端按本阶段 Evidence Gate、
+Review Summary 与前序 Gate 计算：
 
 ```text
-if review.effectiveStatus == approved and review.isCurrent == true:
-    canvas stage status = done
+if predecessor was never approved:
+    canvas stage is not materialized
+else if review.effectiveStatus == approved and review.isCurrent == true:
+    canvas review status = approved
 else if review.effectiveStatus == stale:
-    canvas stage status = context_stale
+    retain materialized node; canvas blocker = context_stale
 else if review.effectiveStatus in [changes_requested, rejected]:
-    canvas stage status = review.effectiveStatus
+    canvas review status = changes_requested
 else if review.latestStatus == open:
-    canvas stage status = reviewing
-else if this stage evidence gate is complete:
-    canvas stage status = ready
+    canvas review status = pending_review
 else:
-    canvas stage status = status derived from this stage evidence only
+    canvas review status = available
 ```
 
 - `latestStatus=approved` 只是历史记录，不能替代 `effectiveStatus=approved && isCurrent=true`；
-- `ready` 表示证据齐全、等待提交或完成独立评审，不是完成态，不能使用 green/celebrate；
+- `available` 表示画布阶段可领取，不是完成态，不能使用 green/celebrate；Task/evidence 的 canonical `ready`
+  只用于内部工作流，active assignment 另由 worker busy 表达；
 - `context_stale`、`changes_requested` 和 `rejected` 均 fail closed，并在原节点展示失效或打回原因；
 - 某阶段不得读取后续阶段或上层 canonical 状态来推导自身完成。Task done、测试 passed、acceptance
-  approved 等下游事实不能把尚无当前有效批准的 Feature/development/verification 节点回染为完成；
+  approved 等下游事实不能把尚无当前有效批准的 analysis/design/split/development/verification 节点回染为完成；
 - `aggregatedStatus` 必须由上述阶段状态映射，不能再叠加下游 Task/ChangeSet 的历史绿色状态覆盖 Review 真值。
 
 ## 4. Revision、Review Round 与冻结规则
 
-- Requirement、DesignDoc、Contract、Task 的 `submit-review` 为当前不可变 Revision 创建唯一 open Review Round，并在响应中返回 `reviewRound`；
+- Requirement、DesignDoc、Contract 及 Requirement/Task 阶段的 `submit-review` 为当前不可变 Revision 创建唯一 open Review Round，并在响应中返回 `reviewRound`；
 - 评审结论统一通过 `POST /reviews` 提交，`reviewRoundId` 是权威目标；四类 direct approve 命令不存在；
 - `commented` 只追加意见，Review Round 保持 open；approved / changes_requested / rejected 关闭轮次并推进状态；
 - DesignDoc 评审 approved 后可调用 `POST /design-docs/{id}/freeze`；freeze 沿用已评审 Revision，不新增 Revision；
@@ -120,7 +125,7 @@ else:
 
 ## 5. 任务 Ready 检查
 
-任务进入 ready 前必须满足：
+TaskContract 完整性在 Requirement split Revision 的证据门禁中统一检查。任务进入 ready 前必须满足：
 
 - 有 goal；
 - 有 boundary.inScope；
@@ -133,9 +138,10 @@ else:
 - 依赖关系合法；
 - 所有任务 Contract 链接绑定当前 frozen Contract 的 active Baseline；
 - 当前任务不可变 Revision 存在；
-- 任务评审 approved。
+- 所属全部 Requirement 的 split Review 当前有效批准。
 
-`GET /tasks/{id}/gates` 的 `review` 裁决公开上述逐项检查；submit-review 在事务内使用同一 Gate 重新判断。
+split 提交时在不可变快照中检查上述 TaskContract 事实；批准事务锁定关联 Task，并仅在全部父 Requirement
+split 当前有效时把 `draft/changes_requested` 原子更新为 `ready`。不存在逐 Task 契约批准门槛。
 
 ## 6. 任务 Claim 检查
 
@@ -177,24 +183,28 @@ claimed 之后由 Agent 显式调用 `POST /tasks/{id}/start` 触发 claimed→i
 成功后：
 
 - 新 ChangeSet 以 created 落库并置为 submitted，同任务旧的未定稿 ChangeSet 置为 superseded；
-- 新 ChangeSet 为自身创建 Review Round；代码评审必须使用该轮次 id；
+- 不为 ChangeSet 创建 ReviewRound 或 review 工作项，提交响应不含 `reviewRound`；
 - 任务状态更新为 changeset_submitted；
 - 如果需要 CI，任务进入 ci_running（ChangeSet 进入 ci_running）；
 - 写 timeline。
 
-## 8. 测试与评审并行及展示状态推导
+ChangeSet、可信 Git Verification 和 CI 只是 Task development Revision 的领域证据。证据门满足后，执行者调用
+`POST /tasks/{id}/stages/development/submit-review` 创建唯一代码审核轮次。
 
-ChangeSet 通过 CI 后，代码评审（code_reviewing）与测试（testing）并行进行。任务对外展示状态由服务端按以下优先级推导：
+## 8. Development 审核、测试顺序及展示状态推导
+
+Task development 当前批准后才能首次派生 verification 测试节点，代码审核和测试不并行：
 
 ```text
-if any required test failed:        display = test_failed
-else if review changes_requested/rejected: display = review_failed
-else if review not approved yet:    display = code_reviewing
-else if required tests not all passed:     display = testing
-else:                               display = passed
+if development changes_requested/rejected: display = review_failed
+else if development not currently approved: display = code_reviewing
+else if any required test failed:            display = test_failed
+else if verification not currently approved: display = testing
+else:                                         display = passed
 ```
 
-`passed` 之后由 `POST /tasks/{id}/complete` 裁决进入 done。
+`passed` 表示底层交付证据已就绪；Task acceptance 当前 Revision 经独立 reviewer 批准时，服务端在批准
+事务内重算完成门禁并原子进入 done。`POST /tasks/{id}/complete` 仅保留为旧客户端兼容接口，不是主流程步骤。
 
 ### 8.1 测试结果规则
 
@@ -211,12 +221,6 @@ Required TestCase 必须全部有最新 passed TestRun。
 
 每条 Review 必须绑定 open `reviewRoundId`，Review Round 已绑定 target id、不可变 Revision id/number、轮次和提交人。兼容 target 字段如同时提供必须与轮次一致。
 
-Review target 为 ChangeSet：
-
-- approved：ChangeSet reviewStatus=approved；
-- changes_requested/rejected：生成 Issue，任务展示状态 review_failed；
-- commented：不改变状态。
-
 Review target 为 Requirement/Design/Contract/Task：
 
 - approved：允许进入下一阶段；若本轮固化了较旧负面 Review Issue，同时以当前不可变 Revision 和
@@ -226,6 +230,16 @@ Review target 为 Requirement/Design/Contract/Task：
 - 打回后必须创建更高版本的不可变 Revision 才能重提；ReviewRound 返回
   remediationIssueIds/remediationIssueCount，负面新轮不得关闭旧 Issue。
 
+Task `development` ReviewRound 是当前 ChangeSet 的唯一代码审核目标：
+
+- submitted/open：ReviewRound 绑定 Task development Revision，snapshot 固化当前 ChangeSet、Git Verification
+  和 CI；ChangeSet `reviewStatus` 仍为 `pending`，但不存在 ChangeSet ReviewRound；
+- approved：阶段当前批准，并把当前 ChangeSet `status/reviewStatus` 投影为 `approved`；
+- changes_requested/rejected：在原 Task development 节点生成 Issue，把 ChangeSet 投影为
+  `changes_requested`，由新的执行 Agent 领取原节点整改并提交新 ChangeSet；
+- 不允许创建新的 `target_type=changeset` ReviewRound。迁移前已关闭记录仅供审计，旧 open 轮次由
+  `044_retire_changeset_reviews.sql` 关闭且其活跃 review assignment 被释放。
+
 禁止评审自己提交的对象（SELF_REVIEW_FORBIDDEN）。
 
 ## 9.1 失败恢复与异常状态规则
@@ -234,14 +248,14 @@ Review target 为 Requirement/Design/Contract/Task：
 - blocked / context_stale：进入时服务端把当前状态存入 `previous_status`；阻塞解除或上下文刷新确认后，恢复为 `previous_status` 并清空该字段；
 - done →（reopen）→ ready：`POST /tasks/{id}/reopen` 将已完成任务重新打开为 ready，原租约与 assignee 清空，必须重新 claim 才能继续开发。
 
-## 10. 任务 Complete 检查
+## 10. Task Acceptance 批准检查
 
-完成任务必须满足（complete 裁决条件）：
+批准 Task acceptance 并完成任务必须满足：
 
 ```text
 has valid changeset
-latest changeset reviewStatus == approved
-latest changeset Review Round == approved and bound revision == changeset id
+Task development ReviewRound is current and approved
+latest changeset reviewStatus == approved (projection of that development decision)
 all required test cases have passed latest test run on latest changeset
 all critical/high issues linked to task are closed
 no critical conflict
@@ -250,7 +264,8 @@ all depends_on tasks done
 all linked contract baselines remain active/current
 ```
 
-`GET /tasks/{id}/gates` 的 `completion` 裁决返回相同检查的 `passed/checks/missingConditions`；complete 命令仍在事务内重新计算。
+`GET /tasks/{id}/gates` 的 `completion` 裁决返回相同检查的 `passed/checks/missingConditions`；acceptance
+提交与独立批准仍会在事务内重新计算，查询结果不是放行凭证。
 
 否则返回：
 
@@ -262,6 +277,8 @@ all linked contract baselines remain active/current
   }
 }
 ```
+
+兼容缺失条件名 `code_review_approved` 指 Task development 当前有效批准，不表示存在独立 ChangeSet ReviewRound。
 
 ## 11. Issue 状态规则
 
@@ -328,10 +345,10 @@ Issue 主链路：open → fixing → resolved → verified → closed。
 |---|---|---|---|
 | draft | 澄清问题被创建 | 存在未答复澄清问题 | clarifying |
 | clarifying | 澄清问题全部答复 | 无未答复问题 | draft |
-| draft/clarifying | POST /requirements/{id}/submit-review | 有验收标准 | submitted_for_review |
+| draft/clarifying | POST /requirements/{id}/stages/analysis/submit-review | 有验收标准且提交 Principal 持有精确的 analysis 执行占用 | submitted_for_review |
 | submitted_for_review | POST /reviews（当前 reviewRoundId，approved） | 禁止自评 | ready_for_design |
 | submitted_for_review | POST /reviews（当前 reviewRoundId，changes_requested/rejected） | — | changes_requested |
-| changes_requested | POST /requirements/{id}/submit-review | 已按意见修改 | submitted_for_review |
+| changes_requested | POST /requirements/{id}/stages/analysis/submit-review | 已按意见修改并重新领取 analysis 执行占用 | submitted_for_review |
 | ready_for_design | 服务端计算（设计创建/评审中） | 关联设计在 draft/评审中 | designing |
 | designing | 服务端计算 | 设计 approved/frozen 且任务 ready | ready_for_dev |
 | ready_for_dev | 服务端计算 | 任一任务进入开发链路 | developing |
@@ -387,26 +404,39 @@ Issue 主链路：open → fixing → resolved → verified → closed。
 
 | 当前状态 | 触发命令/事件 | 前置条件 | 目标状态 |
 |---|---|---|---|
-| draft | POST /tasks/{id}/submit-review | 有 goal/boundary/impactAreas/completionCriteria，且含非 read 的有效 path 范围 | submitted_for_review |
-| submitted_for_review | POST /reviews（当前 reviewRoundId，approved） | 禁止自评 | ready |
-| submitted_for_review | POST /reviews（当前 reviewRoundId，changes_requested/rejected） | — | changes_requested |
-| changes_requested | POST /tasks/{id}/submit-review | 已修改 | submitted_for_review |
+| draft/changes_requested | 所属全部 Requirement split 当前有效批准 | split Revision 含完整 TaskContract 且 split Review 当前批准 | ready |
+| changes_requested | 在原 Requirement split 节点整改任务契约 | 生成新 Task Revision，随后重提 split | draft |
+| submitted_for_review | POST /reviews（历史 open Task ReviewRound） | 仅迁移兼容 | ready/changes_requested |
 | ready | POST /tasks/{id}/claim | 无有效租约、依赖 done、无 critical/high open Issue | claimed |
 | claimed | POST /tasks/{id}/start | 租约有效 | in_progress |
 | claimed/in_progress | POST /tasks/{id}/release | 持有租约 | ready |
 | in_progress | POST /tasks/{id}/changesets | contextSnapshot 有效 | changeset_submitted |
 | changeset_submitted | CI 触发 | 需要 CI | ci_running |
-| ci_running | CI 通过 | — | code_reviewing‖testing（并行，展示状态推导） |
+| changeset_submitted/ci_running | development Evidence Gate 满足并提交 Task development ReviewRound | Git verified，CI（如要求）passed | code_reviewing |
 | ci_running | CI 失败 | — | in_progress（ChangeSet=ci_failed，生成 Issue） |
-| code_reviewing/testing | required test failed | — | test_failed |
-| code_reviewing/testing | review changes_requested/rejected | — | review_failed |
+| code_reviewing | Task development approved | 当前有效独立批准 | testing（ChangeSet 投影 approved） |
+| code_reviewing | Task development changes_requested/rejected | — | review_failed（原开发节点重开） |
+| testing | required test failed | — | test_failed |
 | test_failed/review_failed | 修复后继续开发 | 保留租约 | in_progress（新 ChangeSet 置旧 superseded） |
-| code_reviewing/testing | 评审 approved 且 required tests 全 passed | — | passed |
-| passed | POST /tasks/{id}/complete | TestRun 全 passed + Review approved + Issue 均可信关闭或已授权风险接受 | done |
+| testing | required tests 全 passed且 Task verification 当前批准 | — | passed |
+| passed | POST /reviews 批准当前 Task acceptance ReviewRound | Completion Gate 通过且评审人独立 | done |
 | done | POST /tasks/{id}/reopen | — | ready（需重新 claim） |
 | 任意活动态 | 阻塞事件 | 存 previous_status | blocked |
 | 任意活动态 | 上下文过期 | 存 previous_status | context_stale |
 | blocked/context_stale | 阻塞解除/上下文刷新确认 | — | 恢复 previous_status |
+
+`submitted_for_review` 与 `changes_requested` 保留在 canonical 枚举中以兼容存量数据；新请求不能创建无 stage
+Task ReviewRound，也不能把独立 TaskContract Review 当作进入 `ready` 的门禁。
+
+Task 租约在 `claimed/in_progress/changeset_submitted/ci_running/code_reviewing/test_failed/review_failed` 过期时，
+服务端必须保留当前 ChangeSet 和原状态到 `previous_status`，清空持有人并把原开发节点恢复为 `ready`；新
+Agent 领取后可以基于现有 ChangeSet 提交 canonical development ReviewRound。development 提交评审时任务
+原子进入 `code_reviewing`、释放开发租约并清空 assignee，避免 Agent 死亡后留下不可领取的审核中任务。
+
+`done` Task 以及 `done/archived` Requirement 不进入 Agent 工作池，也不能直接重新提交任一阶段；必须先走
+显式 reopen。Migration 044 对尚未完成且仍依赖旧 ChangeSet Review 的交付状态执行一次原节点重排：保留
+ChangeSet/TestRun，清除旧 ChangeSet 审核投影并回到 `ready`，要求在新 development 节点重新完成对抗评审；
+历史终态只作为只读完成投影保留，不伪造新的 ReviewRound。
 
 ### 14.6 ChangeSet
 
@@ -415,10 +445,12 @@ Issue 主链路：open → fixing → resolved → verified → closed。
 | created | 提交完成 | 校验通过 | submitted |
 | submitted | CI 触发 | — | ci_running |
 | ci_running | CI 通过/失败 | — | ci_passed / ci_failed |
-| ci_passed | 评审开始 | — | code_reviewing |
-| code_reviewing | 评审 approved | — | approved |
-| code_reviewing | 评审 changes_requested | — | changes_requested |
+| submitted/ci_passed | Task development approved | — | approved |
+| submitted/ci_passed | Task development changes_requested/rejected | — | changes_requested |
 | 任意非 approved | 同任务新 ChangeSet 提交 | — | superseded |
+
+ChangeSet `code_reviewing` 仅为历史兼容状态；新流程的审核中状态属于 Task development ReviewRound，不回写为
+独立 ChangeSet 审核状态。
 
 ### 14.7 Issue
 

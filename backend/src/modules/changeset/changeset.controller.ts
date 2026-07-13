@@ -26,11 +26,9 @@ import {
 } from '../conflict/conflict.controller.js';
 import { escalateAndBlockTask, ESCALATION_LIMIT } from '../issue/escalation.js';
 import {
-  assertFeaturesStageEntryAllowed,
-  latestApprovedFeatureStage,
-  type FeatureReviewStage,
-} from '../review/feature-stage-review.js';
-import { openReviewRound, toReviewRound } from '../review/review-rounds.js';
+  evaluateWorkflowStageEntryGate,
+  latestApprovedWorkflowStage,
+} from '../review/workflow-stage-review.js';
 import { enqueueRunnerJobsForVerifiedChangeset } from '../runner/runner-jobs.js';
 import { evaluateTaskCompletionGate } from '../task/task-gates.js';
 import { getActiveChangeset, recomputeDeliveryStatus } from './delivery-status.js';
@@ -52,37 +50,21 @@ async function loadTask(db: pg.Pool | pg.PoolClient, id: string, forUpdate = fal
   return row;
 }
 
-async function taskFeatureIds(db: pg.Pool | pg.PoolClient, taskId: string): Promise<string[]> {
-  return (
-    await db.query(
-      `SELECT feature_id FROM feature_tasks
-        WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
-      [taskId],
-    )
-  ).rows.map((row) => row.feature_id as string);
-}
-
-async function assertTaskFeatureStageApproved(
+async function assertTaskDevelopmentEntryAllowed(
   db: pg.Pool | pg.PoolClient,
   taskId: string,
-  stage: FeatureReviewStage,
 ): Promise<void> {
-  const featureIds = await taskFeatureIds(db, taskId);
-  if (featureIds.length === 0) {
-    throw Errors.validation('交付工作项必须关联至少一个功能点', { taskId, stage });
+  const gate = await evaluateWorkflowStageEntryGate(db, 'task', taskId, 'development');
+  if (!gate.allowed) {
+    throw Errors.conflict('WORKFLOW_STAGE_GATE_BLOCKED', '任务拆分阶段尚未通过当前有效评审', gate as unknown as Record<string, unknown>);
   }
-  const approvals = await Promise.all(
-    featureIds.map(async (featureId) => ({
-      featureId,
-      approval: await latestApprovedFeatureStage(db, featureId, stage),
-    })),
-  );
-  const blocked = approvals.filter((item) => !item.approval).map((item) => item.featureId);
-  if (blocked.length > 0) {
-    throw Errors.conflict('FEATURE_STAGE_GATE_BLOCKED', '关联功能点尚未通过当前有效的阶段评审', {
+}
+
+async function assertTaskAcceptanceApproved(db: pg.Pool | pg.PoolClient, taskId: string): Promise<void> {
+  if (!(await latestApprovedWorkflowStage(db, 'task', taskId, 'acceptance'))) {
+    throw Errors.conflict('WORKFLOW_STAGE_GATE_BLOCKED', '任务验收阶段尚未通过当前有效评审', {
       taskId,
-      stage,
-      featureIds: blocked,
+      stage: 'acceptance',
     });
   }
 }
@@ -125,7 +107,7 @@ async function assertCanCompleteTask(
 
   const role = await acceptanceAssignmentRole(client, auth, task.project_id as string);
   if (!role) {
-    throw Errors.forbidden('只有未绑定 Account reviewer 或绑定的 acceptor/reviewer Agent 可以执行完整验收', {
+    throw Errors.forbidden('只有未绑定 Account reviewer 或绑定的 acceptor/reviewer Agent 可以执行验收', {
       taskId: task.id as string,
       agentId: auth.agentId,
     });
@@ -153,7 +135,7 @@ async function assertCanCompleteTask(
     )
   ).rows[0];
   if (!assignment) {
-    throw Errors.forbidden('必须先领取当前 ChangeSet 的完整验收工作，且占用 Principal 必须精确匹配', {
+    throw Errors.forbidden('必须先领取当前 ChangeSet 的验收工作，且占用 Principal 必须精确匹配', {
       taskId: task.id as string,
       changesetId: changeset.id as string,
       role,
@@ -220,7 +202,7 @@ async function preflightGitSubmission(
   const task = await loadTask(pool, taskId);
   await assertProjectRole(pool, auth, task.project_id, 'write');
   await assertProjectCapability(pool, auth, task.project_id, 'changeset:create');
-  await assertFeaturesStageEntryAllowed(pool, await taskFeatureIds(pool, task.id as string), 'development');
+  await assertTaskDevelopmentEntryAllowed(pool, task.id as string);
   const lease = (
     await pool.query(
       `SELECT * FROM task_leases
@@ -452,9 +434,7 @@ changesetRouter.post(
         }
         await assertProjectRole(client, req.auth, task.project_id, 'write');
         await assertProjectCapability(client, req.auth, task.project_id, 'changeset:create');
-        await assertFeaturesStageEntryAllowed(
-          client, await taskFeatureIds(client, task.id as string), 'development',
-        );
+        await assertTaskDevelopmentEntryAllowed(client, task.id as string);
         // 仅租约持有者可提交
         const lease = await getActiveLease(client, task.id);
         if (!lease) throw Errors.leaseExpired(task.id);
@@ -641,12 +621,6 @@ changesetRouter.post(
             ).rows[0],
           );
         }
-        const reviewRound = await openReviewRound(client, req.auth, {
-          projectId: task.project_id,
-          targetType: 'changeset',
-          targetId: cs.id,
-          revisionNumber: 1,
-        });
         await enqueueRunnerJobsForVerifiedChangeset(client, req.auth, cs.id);
         // 超范围 override 放行：写 warning + out_of_scope 冲突 + timeline（08 §10 原告警行为）
         const undeclaredAreas = await checkOutOfScopeAreas(client, req.auth, task, cs.id, body.changedAreas);
@@ -664,7 +638,7 @@ changesetRouter.post(
             headCommitSha: trustedGit.head_commit_sha,
             diffHash: trustedGit.diff_hash,
             undeclaredAreas,
-            reviewRoundId: reviewRound.id,
+            reviewTarget: { type: 'task', id: task.id, stage: 'development' },
           },
         });
         await writeTimeline(client, req.auth, {
@@ -697,7 +671,6 @@ changesetRouter.post(
         }
         return {
           ...toChangeSet(cs, commits, trustedGit),
-          reviewRound: toReviewRound(reviewRound),
           taskStatus: updatedTask.status,
           escalationIssueId,
           warnings: undeclaredAreas.length
@@ -768,6 +741,14 @@ changesetRouter.post(
       await assertProjectRole(client, req.auth, task.project_id, 'write');
       await assertProjectCapability(client, req.auth, task.project_id, 'task:complete');
       const acceptanceAssignment = await assertCanCompleteTask(client, task, req.auth);
+      if (task.status === 'done') {
+        await assertTaskAcceptanceApproved(client, task.id as string);
+        return {
+          id: task.id, projectId: task.project_id, title: task.title,
+          status: task.status, previousStatus: task.previous_status ?? null,
+          version: task.version, updatedAt: task.updated_at,
+        };
+      }
       // 先按最新证据重算展示状态，再做 complete 裁决（07 §10 / §11）
       task = await recomputeDeliveryStatus(client, req.auth, task.id);
       const gate = await evaluateTaskCompletionGate(client, task.id);
@@ -778,8 +759,8 @@ changesetRouter.post(
           currentStatus: task.status,
         });
       }
-      // 交付证据完整后，最终完成仍必须绑定当前有效的 Feature acceptance 批准。
-      await assertTaskFeatureStageApproved(client, task.id as string, 'acceptance');
+      // 交付证据完整后，最终完成必须绑定该 Task 当前有效的验收批准。
+      await assertTaskAcceptanceApproved(client, task.id as string);
       const cs = await getActiveChangeset(client, task.id);
       if (!cs) throw Errors.invalidState('任务没有活跃 ChangeSet');
       const target = assertTransition('task', task.status as string, 'complete');

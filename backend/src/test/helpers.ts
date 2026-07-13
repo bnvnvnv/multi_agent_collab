@@ -1,5 +1,6 @@
 import request from 'supertest';
 import type { Express } from 'express';
+import { getPool } from '../database/db.js';
 import { DEV_AUTH } from './setup.js';
 import { getGitTestFixture } from './git-fixture.js';
 
@@ -12,8 +13,6 @@ export interface Actor {
   accountId: string;
   auth: { Authorization: string };
 }
-
-export type FeatureReviewStage = 'feature' | 'design' | 'development' | 'verification' | 'acceptance';
 
 const independentStageReviewers = new WeakMap<Express, Map<string, Promise<Actor>>>();
 let independentStageReviewerSequence = 0;
@@ -73,45 +72,47 @@ export async function submitReviewDecision(
   return res.body;
 }
 
-/** 提交功能点可视阶段的不可变证据快照并开启 ReviewRound。 */
-export async function submitFeatureStageReview(
+export type WorkflowScopeType = 'requirement' | 'task';
+export type WorkflowStage = 'analysis' | 'design' | 'split' | 'development' | 'verification' | 'acceptance';
+
+export async function submitWorkflowStageReview(
   app: Express,
-  featureId: string,
-  stage: FeatureReviewStage,
-  submitter: Actor | null = null,
+  scopeType: WorkflowScopeType,
+  scopeId: string,
+  stage: WorkflowStage,
+  actor: Actor | null = null,
 ) {
-  const res = await request(app)
-    .post(`/api/v1/features/${featureId}/stages/${stage}/submit-review`)
-    .set(submitter ? submitter.auth : DEV_AUTH)
+  const resource = scopeType === 'requirement' ? 'requirements' : 'tasks';
+  const submitted = await request(app)
+    .post(`/api/v1/${resource}/${scopeId}/stages/${stage}/submit-review`)
+    .set(actor ? actor.auth : DEV_AUTH)
     .send({});
-  if (res.status !== 201) throw new Error(`功能点 ${stage} 阶段提交评审失败: ${JSON.stringify(res.body)}`);
-  return res.body;
+  if (submitted.status !== 201) {
+    throw new Error(`${scopeType} ${stage} 阶段提交评审失败: ${JSON.stringify(submitted.body)}`);
+  }
+  return submitted.body;
 }
 
-/** 提交并批准功能点阶段；reviewer 必须独立于提交者和该阶段关键证据贡献者。 */
-export async function approveFeatureStage(
+export async function approveWorkflowStage(
   app: Express,
   reviewer: Actor,
-  featureId: string,
-  stage: FeatureReviewStage,
+  scopeType: WorkflowScopeType,
+  scopeId: string,
+  stage: WorkflowStage,
   submitter: Actor | null = null,
 ) {
-  const submitted = await submitFeatureStageReview(app, featureId, stage, submitter);
-  const decision = await submitReviewDecision(app, reviewer, submitted.reviewRound.id);
-  const summary = await request(app)
-    .get(`/api/v1/features/${featureId}/stages/${stage}/review-summary`)
-    .set(reviewer.auth);
-  if (summary.status !== 200) throw new Error(`读取功能点 ${stage} 阶段评审结果失败: ${JSON.stringify(summary.body)}`);
-  if (summary.body.review?.effectiveStatus !== 'approved' || summary.body.review?.isCurrent !== true) {
-    throw new Error(`功能点 ${stage} 阶段评审未形成当前有效批准: ${JSON.stringify(summary.body)}`);
-  }
-  return { ...submitted, decision, summary: summary.body };
+  const submitted = await submitWorkflowStageReview(app, scopeType, scopeId, stage, submitter);
+  await submitReviewDecision(app, reviewer, submitted.reviewRound.id, 'approved');
+  return submitted;
 }
 
-/** 需求 submit-review + ReviewRound approved → ready_for_design。 */
+/** 需求分析 stage submit-review + ReviewRound approved → ready_for_design。 */
 export async function approveRequirement(app: Express, reviewer: Actor, requirementId: string) {
-  const submitted = await request(app).post(`/api/v1/requirements/${requirementId}/submit-review`).set(DEV_AUTH);
-  if (submitted.status !== 200) throw new Error(`需求提交评审失败: ${JSON.stringify(submitted.body)}`);
+  const submitted = await request(app)
+    .post(`/api/v1/requirements/${requirementId}/stages/analysis/submit-review`)
+    .set(DEV_AUTH)
+    .send({});
+  if (submitted.status !== 201) throw new Error(`需求分析提交评审失败: ${JSON.stringify(submitted.body)}`);
   await submitReviewDecision(app, reviewer, submitted.body.reviewRound.id);
   const approved = await request(app).get(`/api/v1/requirements/${requirementId}`).set(DEV_AUTH);
   if (approved.status !== 200) throw new Error(`读取已批准需求失败: ${JSON.stringify(approved.body)}`);
@@ -122,7 +123,13 @@ export async function createFeature(app: Express, projectId: string, requirement
   const res = await request(app)
     .post('/api/v1/features')
     .set(DEV_AUTH)
-    .send({ projectId, title, requirementIds, markdown: `## ${title}` });
+    .send({
+      projectId,
+      title,
+      requirementIds,
+      markdown: `## ${title}`,
+      acceptanceCriteriaIds: [`${title}-AC-1`],
+    });
   if (res.status !== 201) throw new Error(`创建功能点失败: ${JSON.stringify(res.body)}`);
   return res.body;
 }
@@ -202,8 +209,8 @@ async function independentStageReviewer(app: Express, projectId: string, evidenc
 }
 
 /**
- * 准备可创建开发工作项的完整上游事实链：
- * 需求批准 → 功能点评审 → DesignDoc/Contract 评审冻结 → 设计阶段评审。
+ * 准备可创建开发任务的完整上游事实链：
+ * 需求分析批准 → Feature/DesignDoc/Contract 设计产物 → 需求设计批准。
  *
  * evidenceReviewer 会冻结 Contract baseline，因此设计阶段由另一个账户批准。
  */
@@ -216,7 +223,6 @@ export async function prepareFeatureDesignApproved(
   const requirement = await createRequirement(app, projectId, `${title}-需求`);
   await approveRequirement(app, evidenceReviewer, requirement.id);
   const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
-  await approveFeatureStage(app, evidenceReviewer, feature.id, 'feature');
 
   const design = await createDesignDoc(app, projectId, [feature.id], `${title}-设计`);
   const contract = await createContract(app, projectId, design.id, `${title}-契约`);
@@ -225,10 +231,11 @@ export async function prepareFeatureDesignApproved(
   const frozenContract = await freezeContract(app, evidenceReviewer, contract.id);
 
   const designStageReviewer = await independentStageReviewer(app, projectId, evidenceReviewer);
-  const designStageReview = await approveFeatureStage(
+  const requirementDesignReview = await approveWorkflowStage(
     app,
     designStageReviewer,
-    feature.id,
+    'requirement',
+    requirement.id,
     'design',
   );
   return {
@@ -239,7 +246,7 @@ export async function prepareFeatureDesignApproved(
     frozenDesign,
     frozenContract,
     designStageReviewer,
-    designStageReview,
+    requirementDesignReview,
   };
 }
 
@@ -274,23 +281,83 @@ export async function createTask(
   featureIds: string[],
   overrides: Record<string, unknown> = {},
 ) {
-  const res = await request(app).post('/api/v1/tasks').set(DEV_AUTH).send(taskPayload(projectId, featureIds, overrides));
+  let effectiveOverrides = overrides;
+  if (!Array.isArray(overrides.contractLinks)) {
+    const baselines = (
+      await getPool().query(
+        `SELECT DISTINCT contract.active_baseline_id AS baseline_id
+           FROM feature_design_docs feature_design
+           JOIN contracts contract
+             ON contract.design_doc_id = feature_design.design_doc_id
+            AND contract.deleted_at IS NULL AND contract.status = 'frozen'
+           JOIN contract_baselines baseline
+             ON baseline.id = contract.active_baseline_id AND baseline.status = 'active'
+          WHERE feature_design.feature_id = ANY($1::uuid[]) AND feature_design.deleted_at IS NULL
+          ORDER BY contract.active_baseline_id`,
+        [featureIds],
+      )
+    ).rows;
+    if (baselines.length > 0) {
+      effectiveOverrides = {
+        ...overrides,
+        contractLinks: baselines.map((row: Record<string, unknown>) => ({
+          contractBaselineId: row.baseline_id,
+          relationType: 'implements',
+        })),
+      };
+    }
+  }
+  const res = await request(app)
+    .post('/api/v1/tasks')
+    .set(DEV_AUTH)
+    .send(taskPayload(projectId, featureIds, effectiveOverrides));
   if (res.status !== 201) throw new Error(`创建任务失败: ${JSON.stringify(res.body)}`);
   return res.body;
 }
 
-/** 任务 submit-review + ReviewRound approved → ready。 */
+/** Requirement 的单个任务拆分节点批准后，批量释放其中所有 draft Task。 */
 export async function approveTask(app: Express, reviewer: Actor, taskId: string) {
-  const submitted = await request(app).post(`/api/v1/tasks/${taskId}/submit-review`).set(DEV_AUTH);
-  if (submitted.status !== 200) throw new Error(`任务提交评审失败: ${JSON.stringify(submitted.body)}`);
-  await submitReviewDecision(app, reviewer, submitted.body.reviewRound.id);
-  const approved = await request(app).get(`/api/v1/tasks/${taskId}`).set(DEV_AUTH);
-  if (approved.status !== 200) throw new Error(`读取已批准任务失败: ${JSON.stringify(approved.body)}`);
-  return approved.body;
+  const task = await request(app).get(`/api/v1/tasks/${taskId}`).set(DEV_AUTH);
+  if (task.status !== 200) throw new Error(`读取待拆分任务失败: ${JSON.stringify(task.body)}`);
+  const requirementIds = (
+    await getPool().query(
+      `SELECT requirement_id FROM task_requirements WHERE task_id = $1 AND deleted_at IS NULL
+       UNION
+       SELECT requirement_feature.requirement_id
+         FROM feature_tasks feature_task
+         JOIN requirement_features requirement_feature
+           ON requirement_feature.feature_id = feature_task.feature_id
+          AND requirement_feature.deleted_at IS NULL
+        WHERE feature_task.task_id = $1 AND feature_task.deleted_at IS NULL
+       ORDER BY requirement_id`,
+      [taskId],
+    )
+  ).rows.map((row: Record<string, unknown>) => row.requirement_id as string);
+  const splitReviewer = await independentStageReviewer(app, task.body.projectId as string, reviewer);
+  for (const requirementId of requirementIds) {
+    await approveWorkflowStage(app, splitReviewer, 'requirement', requirementId, 'split');
+  }
+  const ready = await request(app).get(`/api/v1/tasks/${taskId}`).set(DEV_AUTH);
+  if (ready.status !== 200) throw new Error(`读取任务拆分批准结果失败: ${JSON.stringify(ready.body)}`);
+  return ready.body;
+}
+
+/** 批准 Task 的代码编写/测试/验收节点；Reviewer 与证据贡献者使用独立账户。 */
+export async function approveTaskWorkflowStage(
+  app: Express,
+  evidenceReviewer: Actor,
+  taskId: string,
+  stage: Extract<WorkflowStage, 'development' | 'verification' | 'acceptance'>,
+  submitter: Actor | null = null,
+) {
+  const task = await request(app).get(`/api/v1/tasks/${taskId}`).set(DEV_AUTH);
+  if (task.status !== 200) throw new Error(`读取阶段任务失败: ${JSON.stringify(task.body)}`);
+  const reviewer = await independentStageReviewer(app, task.body.projectId as string, evidenceReviewer);
+  return approveWorkflowStage(app, reviewer, 'task', taskId, stage, submitter);
 }
 
 /**
- * Phase 4 交付链路工具：完整设计前置链路→任务评审通过→claim→start，
+ * Phase 4 交付链路工具：完整设计前置链路→Requirement split 批准释放任务→claim→start，
  * 返回 in_progress 的任务与领取时生成的 contextSnapshotId（提交 ChangeSet 必需）。
  */
 export async function prepareInProgressTask(

@@ -1,28 +1,35 @@
-/** 场景 1：正常开发完成 —— 需求到任务完成的完整闭环（03_E2E_SCENARIOS §1）。 */
+/** 场景 1：正常开发完成 —— 六阶段需求到任务完成闭环（03_E2E_SCENARIOS §1）。 */
 import { describe, it, expect } from 'vitest';
 import {
   newProject, call, ok, createRequirement, approveRequirement, createFeature,
   createDesignDoc, approveDesignDoc, freezeDesignDoc, createContract, freezeContract,
-  createTask, approveTask, claimAndStart, submitChangeset, createTestCase,
-  submitTestRun, submitReview, approveFeatureStage, claimTaskTestWork,
-  completeWorkAssignment, completeTaskThroughAcceptance, timeline, timelineTypes,
+  approveRequirementStage, createTask, approveTask, claimAndStart, submitChangeset,
+  createTestCase, submitTestRun, approveTaskDevelopment,
+  claimTaskTestWork, approveClaimedTaskVerification, completeTaskThroughAcceptance,
+  timeline, timelineTypes,
 } from '../api.js';
 
 describe('场景 1：正常开发完成', () => {
-  it('需求 → 契约 → 任务 → ChangeSet → 测试 → 评审 → done，画布节点绿色', async () => {
-    // 1-2. 项目 + 仓库 order-service
+  it('需求分析 → 需求设计 → 任务拆分 → 代码编写 → 测试 → 验收 → done', async () => {
     const ctx = await newProject('s1');
 
-    // 3. 需求
     const requirement = await createRequirement(ctx, '订单支付支持优惠券抵扣');
     expect(requirement.version).toBe(1);
+    const initialCanvas = ok(
+      await call('GET', `/canvas?projectId=${ctx.projectId}&requirementId=${requirement.id}`, { actor: ctx.dev }),
+      200,
+      '初始需求画布',
+    );
+    expect(initialCanvas.nodes).toHaveLength(1);
+    expect(initialCanvas.nodes[0]).toMatchObject({
+      entityType: 'requirement_analysis_phase',
+      entityId: requirement.id,
+    });
+
     await approveRequirement(ctx, requirement.id);
 
-    // 4. 功能点
+    // Feature 是需求设计阶段的版本化产物，不是主画布节点。
     const feature = await createFeature(ctx, [requirement.id], '支付接口支持 couponId');
-    await approveFeatureStage(ctx, feature.id, 'feature');
-
-    // 5-7. 设计文档 + API Contract + Data Contract
     const design = await createDesignDoc(ctx, [feature.id], '支付优惠券设计');
     const apiContract = await createContract(ctx, design.id, 'api', 'POST /pay', {
       method: 'POST', path: '/pay', request: { couponId: 'string' },
@@ -32,15 +39,12 @@ describe('场景 1：正常开发完成', () => {
     });
     await approveDesignDoc(ctx, design.id);
     const frozenDesign = await freezeDesignDoc(ctx, design.id);
-
-    // 8. 冻结 Contract
     const frozenApi = await freezeContract(ctx, apiContract.id);
-    expect(frozenApi.status).toBe('frozen');
     const frozenData = await freezeContract(ctx, dataContract.id);
+    expect(frozenApi.status).toBe('frozen');
     expect(frozenData.status).toBe('frozen');
-    await approveFeatureStage(ctx, feature.id, 'design');
+    await approveRequirementStage(ctx, requirement.id, 'design');
 
-    // 9-10. 任务契约 → 评审 approved（ready）
     const task = await createTask(ctx, [feature.id], {
       title: '改造订单支付接口',
       requirementIds: [requirement.id],
@@ -50,85 +54,120 @@ describe('场景 1：正常开发完成', () => {
         { contractBaselineId: frozenData.baseline.id },
       ],
     });
+    expect(task.status).toBe('draft');
+    const beforeSplitApproval = ok(
+      await call('GET', `/canvas?projectId=${ctx.projectId}&requirementId=${requirement.id}`, { actor: ctx.dev }),
+      200,
+      '拆分待评审画布',
+    );
+    expect(beforeSplitApproval.nodes).toHaveLength(3);
+    expect(new Set(beforeSplitApproval.nodes.map((node: any) => node.entityType))).toEqual(new Set([
+      'requirement_analysis_phase', 'requirement_design_phase', 'task_split_phase',
+    ]));
+
     const readyTask = await approveTask(ctx, task.id);
     expect(readyTask.status).toBe('ready');
-
-    // 11. Agent 领取任务（生成租约 + ContextSnapshot）
     const { leaseId, contextSnapshotId } = await claimAndStart(ctx, task.id);
     expect(leaseId).toBeTruthy();
-    expect(contextSnapshotId).toBeTruthy();
 
-    // 12. Context Package：完整上下文 + contextSnapshotId
-    const pkg = ok(await call('GET', `/agent/tasks/${task.id}/context-package`, { actor: ctx.dev }), 200, 'Context Package');
-    expect(pkg.contextSnapshotId).toBeTruthy();
+    const pkg = ok(
+      await call('GET', `/agent/tasks/${task.id}/context-package`, { actor: ctx.dev }),
+      200,
+      'Context Package',
+    );
+    expect(pkg.contextSnapshotId).toBe(contextSnapshotId);
     expect(pkg.task.id).toBe(task.id);
-    expect(pkg.requirements.map((r: any) => r.id)).toContain(requirement.id);
-    expect(pkg.features.map((f: any) => f.id)).toContain(feature.id);
-    expect(pkg.contracts.map((c: any) => c.id)).toEqual(expect.arrayContaining([apiContract.id, dataContract.id]));
+    expect(pkg.requirements.map((item: any) => item.id)).toContain(requirement.id);
+    expect(pkg.features.map((item: any) => item.id)).toContain(feature.id);
+    expect(pkg.contracts.map((item: any) => item.id)).toEqual(
+      expect.arrayContaining([apiContract.id, dataContract.id]),
+    );
 
-    // 13. 提交 ChangeSet + commit
-    const cs = await submitChangeset(ctx, task.id, contextSnapshotId);
-    expect(cs.commits.length).toBeGreaterThan(0);
-    expect(cs.gitVerification).toMatchObject({
+    const changeset = await submitChangeset(ctx, task.id, contextSnapshotId);
+    expect(changeset.commits.length).toBeGreaterThan(0);
+    expect(changeset.gitVerification).toMatchObject({
       status: 'verified',
       headCommitSha: ctx.git.headCommitSha,
     });
-    expect(cs.changedFiles).toEqual([ctx.git.changedFile]);
+    expect(changeset.changedFiles).toEqual([ctx.git.changedFile]);
+    await approveTaskDevelopment(ctx, task.id);
 
-    // 14. 独立 Reviewer 先批准代码变更，再收口“编码实现”阶段。
-    const review = await submitReview(ctx, cs.reviewRound.id, 'approved', '实现正确');
-    expect(review.status).toBe('approved');
-    await approveFeatureStage(ctx, feature.id, 'development');
-
-    // 15-16. 测试 Agent 领取 Task 测试工作，提交用例/执行后显式完成回执。
+    // 一个测试节点聚合多个 TestCase，而不是每条用例派生节点。
     const testAssignment = await claimTaskTestWork(ctx, task.id);
-    const testCase = await createTestCase(ctx, task.id);
-    const run = await submitTestRun(ctx, task.id, {
-      testCaseId: testCase.id, changesetId: cs.id, status: 'passed', actualResult: 'payAmount 已抵扣',
-    });
-    expect(run.status).toBe('passed');
-    const testReceipt = await completeWorkAssignment(ctx.tester, testAssignment.claim.assignmentId);
-    expect(testReceipt.status).toBe('completed');
+    const testCases = await Promise.all([
+      createTestCase(ctx, task.id, { title: '优惠券支付成功' }),
+      createTestCase(ctx, task.id, {
+        title: '过期优惠券被拒绝',
+        steps: ['创建过期优惠券', '带 couponId 发起支付'],
+        expectedResult: '返回优惠券过期错误',
+      }),
+    ]);
+    for (const testCase of testCases) {
+      const run = await submitTestRun(ctx, task.id, {
+        testCaseId: testCase.id,
+        changesetId: changeset.id,
+        status: 'passed',
+        actualResult: `${testCase.title} 通过`,
+      });
+      expect(run.status).toBe('passed');
+    }
+    await approveClaimedTaskVerification(ctx, task.id, testAssignment);
 
-    // 17-20. verification / acceptance 各自唯一阶段评审通过后，领取 task_complete 再完成并回执。
-    const delivery = await completeTaskThroughAcceptance(ctx, feature.id, task.id);
-    const done = delivery.task;
-    expect(done.status).toBe('done');
-    expect(delivery.claimed.item.extra.assignmentKind).toBe('task_complete');
-    expect(delivery.receipt).toMatchObject({ status: 'completed', outcome: { status: 'done' } });
+    const delivery = await completeTaskThroughAcceptance(ctx, task.id);
+    expect(delivery.task.status).toBe('done');
+    expect(delivery.claimed.item.extra.assignmentKind).toBe('task_acceptance');
 
-    // 19. 需求 done（或 progressing to done）
     const reqAfter = ok(await call('GET', `/requirements/${requirement.id}`, { actor: ctx.dev }));
-    expect(['done', 'verifying']).toContain(reqAfter.status);
+    expect(reqAfter.status).toBe('done');
 
-    // 期望：关键步骤都有 Timeline
-    const tl = timelineTypes(await timeline(ctx));
-    for (const evt of [
+    const events = timelineTypes(await timeline(ctx));
+    for (const eventType of [
       'requirement.created', 'requirement.approved', 'feature.created', 'design.created',
       'contract.created', 'contract.frozen', 'task.created', 'task.approved', 'task.claimed',
       'task.started', 'changeset.submitted', 'test_run.passed', 'review.approved', 'task.completed',
     ]) {
-      expect(tl, `缺少时间线事件 ${evt}`).toContain(evt);
+      expect(events, `缺少时间线事件 ${eventType}`).toContain(eventType);
     }
 
-    // 单功能点严格为：需求与方案 -> 功能点 -> 编码 -> 测试 -> 验收。
     const canvas = ok(
       await call('GET', `/canvas?projectId=${ctx.projectId}&requirementId=${requirement.id}`, { actor: ctx.dev }),
-      200, '需求画布',
+      200,
+      '完成态需求画布',
+    );
+    expect(canvas.nodes).toHaveLength(6); // 3 + 3N, N=1
+    expect(canvas.edges.filter((edge: any) => edge.relationType === 'workflow_next')).toHaveLength(5);
+    expect(canvas.nodes.some((node: any) => node.entityType === 'feature')).toBe(false);
+    expect(canvas.nodes.some((node: any) => node.entityType === 'test_case')).toBe(false);
+    for (const entityType of ['task', 'verification_phase', 'acceptance_phase']) {
+      expect(canvas.nodes).toContainEqual(expect.objectContaining({ entityType, entityId: task.id }));
+    }
+    const testNode = canvas.nodes.find(
+      (node: any) => node.entityType === 'verification_phase' && node.entityId === task.id,
+    );
+    expect(testNode.workflow.metrics).toContainEqual(
+      expect.objectContaining({ key: 'testCases', value: 2 }),
     );
     const acceptanceNode = canvas.nodes.find(
-      (n: any) => n.entityType === 'acceptance_phase' && n.entityId === feature.id,
+      (node: any) => node.entityType === 'acceptance_phase' && node.entityId === task.id,
     );
-    expect(acceptanceNode).toBeTruthy();
     expect(acceptanceNode.aggregatedStatus).toBe('green');
-    expect(acceptanceNode.workflow.detailTarget).toMatchObject({ entityType: 'feature', entityId: feature.id });
-    expect(canvas.nodes.some((n: any) => n.entityType === 'task')).toBe(false);
-    expect(canvas.nodes.some((n: any) => n.entityType === 'design_phase')).toBe(false);
-    expect(canvas.nodes).toHaveLength(5);
-    expect(canvas.edges.filter((e: any) => e.relationType === 'workflow_next')).toHaveLength(4);
-    const reqNode = canvas.nodes.find(
-      (n: any) => n.entityType === 'requirement' && n.entityId === requirement.id,
-    );
-    expect(reqNode.aggregatedStatus).toBe('green');
+    expect(acceptanceNode.workflow.detailTarget).toMatchObject({ entityType: 'task', entityId: task.id });
+
+    const nodeId = (entityType: string, entityId: string) => canvas.nodes.find(
+      (node: any) => node.entityType === entityType && node.entityId === entityId,
+    )?.id;
+    for (const [sourceType, sourceId, targetType, targetId] of [
+      ['requirement_analysis_phase', requirement.id, 'requirement_design_phase', requirement.id],
+      ['requirement_design_phase', requirement.id, 'task_split_phase', requirement.id],
+      ['task_split_phase', requirement.id, 'task', task.id],
+      ['task', task.id, 'verification_phase', task.id],
+      ['verification_phase', task.id, 'acceptance_phase', task.id],
+    ]) {
+      expect(canvas.edges).toContainEqual(expect.objectContaining({
+        sourceNodeId: nodeId(sourceType, sourceId),
+        targetNodeId: nodeId(targetType, targetId),
+        relationType: 'workflow_next',
+      }));
+    }
   });
 });

@@ -1,7 +1,7 @@
 # 前端组件拆分
 
-版本：v0.6
-日期：2026-07-12
+版本：v0.7
+日期：2026-07-13
 
 ## 1. 推荐目录
 
@@ -41,16 +41,16 @@ frontend/
 职责：
 
 - 加载画布数据；
-- 渲染固定的“需求与方案设计 -> 功能点 -> 编码实现 -> 测试用例 -> 完整验收”投影；
-- 对 N 个 Feature 保持 `1 + 4N` 个可见节点和 `4N` 条 `workflow_next`，每个 Feature 与编码、测试、
-  验收节点一对一；
+- 渲染固定的“需求分析 -> 需求设计 -> 任务拆分 -> N 个 Task 分支（代码编写 -> 测试 -> 验收）”投影；
+- 对 split 当前批准后派生的 N 个 Task 保持 `3 + 3N` 个可见节点和 `2 + 3N` 条 `workflow_next`；Feature
+  只进入需求设计摘要；
 - 管理缩放、拖动、选择；
 - 处理实时事件和有界节点窗口；
-- 新增 Feature 时只应用服务端返回的未锁定节点自动坐标，保持 viewport 和用户锁定坐标；节点拖拽与
+- 新 Task 分支首次派生时只应用服务端返回的未锁定节点自动坐标，保持 viewport 和用户锁定坐标；节点拖拽与
   保存布局通过 API 建立位置锁；
 - synthetic 阶段节点的点击、双击和键盘操作统一解析服务端 `detailTarget`。
-- 鼠标单击与 Enter/Space 调用同一个 activation handler；两条路径同时更新选中节点、阶段轨道和 Drawer，
-  Feature 激活后都保留“Requirement 根 + Feature 四节点”的完整分支高亮。
+- 鼠标单击与 Enter/Space 调用同一个 activation handler；两条路径同时更新选中节点、六阶段轨道和 Drawer；
+  Task 激活后沿 `workflow_next` 保留 Requirement 公共链和该 Task 的开发/测试/验收，不扩散到兄弟 Task。
 
 Props：
 
@@ -65,12 +65,12 @@ type CanvasWorkspaceProps = {
 
 职责：
 
-- 渲染业务主流程阶段，而不是逐个渲染 TaskContract、TestCase、Review 或 Issue；
+- 渲染六个业务主流程阶段，其中代码编写节点使用真实 Task，Feature/TestCase/Review/Issue 不单独铺开；
 - 显示阶段名称、状态、评审轮次、证据计数和问题摘要；
-- 在“需求与方案设计”根节点展示 Requirement Review 与各 Feature design Gate 的可区分摘要，不渲染
-  `design_phase`；编码节点展示所属 Feature 的方案前置 Gate；
-- 功能点、编码、测试和验收只有 `effectiveStatus=approved && isCurrent=true` 才渲染完成态；`ready`、
-  `reviewing`、stale 和打回各自保留非完成表达，不消费下游状态改写颜色；
+- 需求设计节点展示 DesignDoc/Contract/Feature 产物，任务拆分节点展示 Task/Feature 覆盖和验收标准；
+- 四态审核文案固定为待领取、待审核、审核通过、审核不通过；active execution 由 busy 工位正交表达；
+- 只有 `effectiveStatus=approved && isCurrent=true` 才渲染审核通过；stale/blocked 保留已派生节点，不消费
+  下游状态改写颜色；
 - 渲染一至三个 `OfficeWorkstation`；
 - 打回、测试失败和返工只更新原节点表达，不生成额外节点。
 
@@ -91,12 +91,11 @@ type CanvasWorkspaceProps = {
 - 根据选中节点加载详情；
 - 渲染完整 Markdown（画布节点只显示摘要）；
 - 显示时间线、评审、测试和 Issue；
-- Requirement 模式渲染逐 Feature design Gate，并以真实 Feature + design Stage 打开评审；
-- Requirement 由侧栏或 reload 深链进入且未携带 Gate props 时，按与 CanvasWorkspace 相同的 query key
-  条件加载单需求 Canvas，并从匹配的 Requirement root hydration `designGates`；必须提供加载、错误和重试态；
-- Feature 阶段模式分页加载该 Feature 的全部 Agent 工作项和聚合证据，不选择首个 Task；显示“已加载
-  X / 共 Y”和 loading/error/retry/load-more，跨页按 ID 去重。未加载完不得把当前页作为全量 Gate 输入；
-  用户明确选择工作项后才下钻 Task 证据页；
+- Requirement 模式按 `workflowPhase` 渲染需求分析、需求设计或任务拆分 Revision；需求设计展示 Feature
+  产物，任务拆分展示 Task 覆盖；
+- Task 模式按 `workflowPhase` 渲染开发、测试或验收证据，三个节点必须打开服务端指定的同一真实 Task；
+- 分页列表显示“已加载 X / 共 Y”和 loading/error/retry/load-more，跨页按 ID 去重，未加载完不得本地
+  推导 Gate；
 - 显示版本历史/提交记录区块（数据来自 GET /timeline，按对象过滤）；
 - 提供操作按钮。
 
@@ -104,11 +103,10 @@ Props：
 
 ```ts
 type DetailDrawerProps = {
-  entityType: string          // requirement | feature | task | issue | ...；不得传 synthetic phase type
+  entityType: string          // requirement | task | issue | ...；不得传 synthetic phase type
   entityId: string
-  featureId?: string          // Feature 阶段评审目标
-  reviewStage?: 'feature' | 'design' | 'development' | 'verification' | 'acceptance'
-  designGates?: DesignGateSummary[] // 仅 Requirement 聚合根节点
+  workflowPhase?: 'analysis' | 'design' | 'split' | 'development' | 'verification' | 'acceptance'
+  taskId?: string             // 开发、测试、验收节点的真实 Task
   initialMode?: 'view' | 'edit'  // 画布节点双击时传 'edit'
   onClose: () => void
 }
@@ -117,9 +115,8 @@ type DetailDrawerProps = {
 数据流：
 
 - 按 entityType + entityId 拉取详情与时间线（React Query）；
-- Requirement Gate hydration 只读取 Canvas 投影并复用 React Query 缓存，不建立第二份客户端事实源；
-- Feature 聚合模式调用按 `featureId` 过滤且带 `page/pageSize` 的 Task 列表，必须处理跨页返回项、总数、
-  是否还有下一页、加载、错误和重试状态；
+- Requirement/Task 阶段 hydration 只读取 Canvas 投影并复用 React Query 缓存，不建立第二份客户端事实源；
+- Feature 覆盖和 Task 证据分页必须处理总数、hasMore、加载、错误、重试与跨页去重；
 - 订阅 SSE 事件，收到相关对象事件后失效对应 query；
 - 编辑态委托给内部的 MarkdownEditor。
 
@@ -246,19 +243,20 @@ submitReview
 getWorkQueue
 claimNextWork
 completeWorkAssignment
-completeTask
 ```
 
-`WorkItem.extra.assignmentKind` 必须定义为精确联合类型：
+主流程 WorkItem 的结构化目标必须定义为判别联合：
 
-```text
-task_test | verification_stage_close | acceptance_stage_close | task_complete
+```ts
+type WorkflowWorkTarget =
+  | { scopeType: 'requirement'; scopeId: string; stage: 'analysis' | 'design' | 'split' }
+  | { scopeType: 'task'; scopeId: string; stage: 'development' | 'verification' | 'acceptance' };
 ```
 
-WorkPool 卡片和领取 Modal 按该字段分派命令：两个 Task 类型链接 Task Context/Gate，两个 stage_close
-链接 Feature Stage Gate/Summary。完成 stage_close assignment 后只显示等待独立评审；不得直接调用
-`completeTask`。只有 acceptance current/approved 后返回的 `task_complete` 才按
-`completeTask → completeWorkAssignment` 执行。
+WorkPool 卡片和领取 Modal 按真实 scope/stage 分派命令：Requirement 三阶段链接 Requirement
+Gate/Summary，Task 三阶段链接同一 Task Context/Gate。完成执行 assignment 后只显示等待独立评审；不得
+把回执当成批准。Task acceptance current/approved 后服务端已原子完成 Task，前端不得再展示或调用
+`completeTask` 主流程动作。
 
 ## 5. 错误处理
 

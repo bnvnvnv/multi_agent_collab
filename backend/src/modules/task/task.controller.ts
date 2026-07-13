@@ -12,9 +12,8 @@ import { parseRepositoryPathScope } from '../../common/path-scope.js';
 import { assertTransition, RESTORE_PREVIOUS } from '../../common/state-machine.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { detectConflicts } from '../conflict/conflict.controller.js';
-import { openReviewRound, toReviewRound } from '../review/review-rounds.js';
-import { assertFeaturesStageEntryAllowed } from '../review/feature-stage-review.js';
-import { evaluateTaskClaimGate, evaluateTaskCompletionGate, evaluateTaskReviewGate } from './task-gates.js';
+import { latestApprovedWorkflowStage, type WorkflowReviewStage } from '../review/workflow-stage-review.js';
+import { evaluateTaskClaimGate, evaluateTaskCompletionGate } from './task-gates.js';
 
 export const taskRouter = Router();
 
@@ -41,6 +40,20 @@ const impactAreaSchema = z
     }
   });
 const dependencyTypeEnum = z.enum(['blocks', 'prefers', 'shares_resource', 'data_flow']);
+const contractLinkSchema = z.object({
+  contractBaselineId: z.string().uuid(),
+  relationType: z.string().min(1).default('implements'),
+});
+
+type ContractLinkInput = z.infer<typeof contractLinkSchema>;
+
+interface ValidatedTaskRelations {
+  featureIds: string[];
+  requirementIds: string[];
+  designDocIds: string[];
+  contractLinks: Array<ContractLinkInput & { contractId: string; designDocId: string }>;
+  linkedRequirementIds: string[];
+}
 
 async function loadTask(db: pg.Pool | pg.PoolClient, id: string, forUpdate = false) {
   const row = (
@@ -50,14 +63,275 @@ async function loadTask(db: pg.Pool | pg.PoolClient, id: string, forUpdate = fal
   return row;
 }
 
-async function taskFeatureIds(db: pg.Pool | pg.PoolClient, taskId: string): Promise<string[]> {
+async function taskRequirementIds(db: pg.Pool | pg.PoolClient, taskId: string): Promise<string[]> {
   return (
     await db.query(
-      `SELECT feature_id FROM feature_tasks
-        WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
+      `SELECT requirement_id FROM task_requirements
+        WHERE task_id = $1 AND deleted_at IS NULL
+       UNION
+       SELECT requirement_feature.requirement_id
+         FROM feature_tasks feature_task
+         JOIN requirement_features requirement_feature
+           ON requirement_feature.feature_id = feature_task.feature_id
+          AND requirement_feature.deleted_at IS NULL
+        WHERE feature_task.task_id = $1 AND feature_task.deleted_at IS NULL
+       ORDER BY requirement_id`,
       [taskId],
     )
-  ).rows.map((row) => row.feature_id as string);
+  ).rows.map((row) => row.requirement_id as string);
+}
+
+async function assertRequirementsStageApproved(
+  db: pg.Pool | pg.PoolClient,
+  requirementIds: string[],
+  stage: Extract<WorkflowReviewStage, 'design' | 'split'>,
+): Promise<void> {
+  const ids = [...new Set(requirementIds)];
+  const approvals: Array<{ requirementId: string; approval: unknown }> = [];
+  for (const requirementId of ids) {
+    approvals.push({
+      requirementId,
+      approval: await latestApprovedWorkflowStage(db, 'requirement', requirementId, stage),
+    });
+  }
+  const blockedRequirementIds = approvals.filter(({ approval }) => !approval).map(({ requirementId }) => requirementId);
+  if (ids.length === 0 || blockedRequirementIds.length > 0) {
+    throw Errors.conflict('WORKFLOW_STAGE_GATE_BLOCKED', `需求${stage === 'design' ? '设计' : '任务拆分'}阶段尚未通过当前有效评审`, {
+      stage,
+      requirementIds: ids,
+      blockedRequirementIds,
+    });
+  }
+}
+
+async function assertTaskRequirementStageApproved(
+  db: pg.Pool | pg.PoolClient,
+  taskId: string,
+  stage: Extract<WorkflowReviewStage, 'design' | 'split'>,
+): Promise<void> {
+  await assertRequirementsStageApproved(db, await taskRequirementIds(db, taskId), stage);
+}
+
+function uniqueIds(ids: string[]): string[] {
+  return [...new Set(ids)];
+}
+
+/**
+ * Task 上游引用必须来自同一条需求设计链。Draft 可以暂时缺少可选引用，但已经声明的
+ * Requirement、DesignDoc 和 Contract Baseline 不得与所选 Feature 相互矛盾。
+ */
+async function validateTaskRelations(
+  client: pg.PoolClient,
+  projectId: string,
+  input: {
+    featureIds: string[];
+    requirementIds: string[];
+    designDocIds: string[];
+    contractLinks: ContractLinkInput[];
+  },
+): Promise<ValidatedTaskRelations> {
+  const featureIds = uniqueIds(input.featureIds);
+  const requirementIds = uniqueIds(input.requirementIds);
+  const designDocIds = uniqueIds(input.designDocIds);
+  const contractLinksByBaseline = new Map(
+    input.contractLinks.map((link) => [link.contractBaselineId, link]),
+  );
+  const contractLinks = [...contractLinksByBaseline.values()];
+
+  if (featureIds.length === 0) {
+    throw Errors.validation('任务至少需要关联一个功能点', { field: 'featureIds' });
+  }
+
+  const checkProjectIds = async (table: 'features' | 'requirements' | 'design_docs', ids: string[], label: string) => {
+    if (ids.length === 0) return;
+    const rows = await client.query(
+      `SELECT id FROM ${table} WHERE project_id = $1 AND deleted_at IS NULL AND id = ANY($2::uuid[])`,
+      [projectId, ids],
+    );
+    if (rows.rows.length !== ids.length) {
+      throw Errors.notFound(`${label}（部分 id 不属于该项目或已删除）`);
+    }
+  };
+  await checkProjectIds('features', featureIds, '功能点');
+  await checkProjectIds('requirements', requirementIds, '需求');
+  await checkProjectIds('design_docs', designDocIds, '设计文档');
+
+  const featureRequirementRows = (
+    await client.query(
+      `SELECT feature_id, requirement_id FROM requirement_features
+        WHERE feature_id = ANY($1::uuid[]) AND deleted_at IS NULL
+        ORDER BY feature_id, requirement_id`,
+      [featureIds],
+    )
+  ).rows;
+  const linkedRequirementIds = uniqueIds(
+    featureRequirementRows.map((row) => row.requirement_id as string),
+  );
+  if (requirementIds.length > 0) {
+    const selectedRequirements = new Set(requirementIds);
+    const matchedRequirements = new Set<string>();
+    const matchedFeatures = new Set<string>();
+    for (const row of featureRequirementRows) {
+      if (!selectedRequirements.has(row.requirement_id as string)) continue;
+      matchedRequirements.add(row.requirement_id as string);
+      matchedFeatures.add(row.feature_id as string);
+    }
+    const unmatchedRequirementIds = requirementIds.filter((id) => !matchedRequirements.has(id));
+    const unmatchedFeatureIds = featureIds.filter((id) => !matchedFeatures.has(id));
+    if (unmatchedRequirementIds.length > 0 || unmatchedFeatureIds.length > 0) {
+      throw Errors.validation('任务的 Requirement 与 Feature 关联不一致', {
+        unmatchedRequirementIds,
+        unmatchedFeatureIds,
+      });
+    }
+  }
+
+  const featureDesignRows = (
+    await client.query(
+      `SELECT feature_id, design_doc_id FROM feature_design_docs
+        WHERE feature_id = ANY($1::uuid[]) AND deleted_at IS NULL
+        ORDER BY feature_id, design_doc_id`,
+      [featureIds],
+    )
+  ).rows;
+  const linkedDesignDocIds = new Set(featureDesignRows.map((row) => row.design_doc_id as string));
+  if (designDocIds.length > 0) {
+    const selectedDesigns = new Set(designDocIds);
+    const matchedFeatures = new Set(
+      featureDesignRows
+        .filter((row) => selectedDesigns.has(row.design_doc_id as string))
+        .map((row) => row.feature_id as string),
+    );
+    const unmatchedDesignDocIds = designDocIds.filter((id) => !linkedDesignDocIds.has(id));
+    const unmatchedFeatureIds = featureIds.filter((id) => !matchedFeatures.has(id));
+    if (unmatchedDesignDocIds.length > 0 || unmatchedFeatureIds.length > 0) {
+      throw Errors.validation('任务的 DesignDoc 与 Feature 关联不一致', {
+        unmatchedDesignDocIds,
+        unmatchedFeatureIds,
+      });
+    }
+  }
+
+  const baselineIds = contractLinks.map((link) => link.contractBaselineId);
+  const baselines = baselineIds.length === 0
+    ? []
+    : (
+        await client.query(
+          `SELECT baseline.id AS baseline_id, baseline.contract_id, contract.design_doc_id
+             FROM contract_baselines baseline
+             JOIN contracts contract ON contract.id = baseline.contract_id AND contract.deleted_at IS NULL
+            WHERE baseline.id = ANY($1::uuid[]) AND contract.project_id = $2
+              AND baseline.status = 'active' AND contract.status = 'frozen'
+              AND contract.active_baseline_id = baseline.id`,
+          [baselineIds, projectId],
+        )
+      ).rows;
+  const baselinesById = new Map(baselines.map((row) => [row.baseline_id as string, row]));
+  const invalidBaselineIds = baselineIds.filter((id) => !baselinesById.has(id));
+  if (invalidBaselineIds.length > 0) {
+    throw Errors.validation('任务只能绑定同项目 Contract 的当前冻结 Baseline', {
+      contractBaselineIds: invalidBaselineIds,
+    });
+  }
+
+  const selectedDesigns = new Set(designDocIds);
+  const inconsistentContractLinks = baselines
+    .filter((baseline) => (
+      !linkedDesignDocIds.has(baseline.design_doc_id as string)
+      || (selectedDesigns.size > 0 && !selectedDesigns.has(baseline.design_doc_id as string))
+    ))
+    .map((baseline) => ({
+      contractBaselineId: baseline.baseline_id,
+      contractId: baseline.contract_id,
+      designDocId: baseline.design_doc_id,
+    }));
+  if (inconsistentContractLinks.length > 0) {
+    throw Errors.validation('任务的 Contract Baseline 与 Feature/DesignDoc 关联不一致', {
+      contractLinks: inconsistentContractLinks,
+    });
+  }
+
+  return {
+    featureIds,
+    requirementIds,
+    designDocIds,
+    contractLinks: contractLinks.map((link) => {
+      const baseline = baselinesById.get(link.contractBaselineId)!;
+      return {
+        ...link,
+        contractId: baseline.contract_id as string,
+        designDocId: baseline.design_doc_id as string,
+      };
+    }),
+    linkedRequirementIds,
+  };
+}
+
+async function replaceTaskRelations(
+  client: pg.PoolClient,
+  taskId: string,
+  relations: ValidatedTaskRelations,
+  replace: {
+    features: boolean;
+    requirements: boolean;
+    designDocs: boolean;
+    contracts: boolean;
+  },
+): Promise<void> {
+  if (replace.features) {
+    await client.query(
+      `UPDATE feature_tasks SET deleted_at = now() WHERE task_id = $1 AND deleted_at IS NULL`,
+      [taskId],
+    );
+    for (const featureId of relations.featureIds) {
+      await client.query(
+        `INSERT INTO feature_tasks (feature_id, task_id) VALUES ($1,$2)
+         ON CONFLICT (feature_id, task_id) DO UPDATE SET deleted_at = NULL`,
+        [featureId, taskId],
+      );
+    }
+  }
+  if (replace.requirements) {
+    await client.query(
+      `UPDATE task_requirements SET deleted_at = now() WHERE task_id = $1 AND deleted_at IS NULL`,
+      [taskId],
+    );
+    for (const requirementId of relations.requirementIds) {
+      await client.query(
+        `INSERT INTO task_requirements (task_id, requirement_id) VALUES ($1,$2)
+         ON CONFLICT (task_id, requirement_id) DO UPDATE SET deleted_at = NULL`,
+        [taskId, requirementId],
+      );
+    }
+  }
+  if (replace.designDocs) {
+    await client.query(
+      `UPDATE task_design_docs SET deleted_at = now() WHERE task_id = $1 AND deleted_at IS NULL`,
+      [taskId],
+    );
+    for (const designDocId of relations.designDocIds) {
+      await client.query(
+        `INSERT INTO task_design_docs (task_id, design_doc_id) VALUES ($1,$2)
+         ON CONFLICT (task_id, design_doc_id) DO UPDATE SET deleted_at = NULL`,
+        [taskId, designDocId],
+      );
+    }
+  }
+  if (replace.contracts) {
+    await client.query(
+      `UPDATE task_contract_links SET deleted_at = now() WHERE task_id = $1 AND deleted_at IS NULL`,
+      [taskId],
+    );
+    for (const link of relations.contractLinks) {
+      await client.query(
+        `INSERT INTO task_contract_links (task_id, contract_id, baseline_id, relation_type)
+         VALUES ($1,$2,$3,$4)
+         ON CONFLICT (task_id, contract_id, baseline_id)
+         DO UPDATE SET relation_type = EXCLUDED.relation_type, deleted_at = NULL`,
+        [taskId, link.contractId, link.contractBaselineId, link.relationType],
+      );
+    }
+  }
 }
 
 export async function writeTaskVersionSnapshot(
@@ -220,7 +494,15 @@ async function getActiveLease(client: pg.PoolClient, taskId: string) {
  * 都要活跃租约、reopen 只认 done）。活跃 ChangeSet 不在此处 supersede——下次提交会自然
  * 替代，且避免虚增打回计数误触发升级。
  */
-const LEASE_RECOVERABLE_STATUSES = ['claimed', 'in_progress', 'test_failed', 'review_failed'];
+const LEASE_RECOVERABLE_STATUSES = [
+  'claimed',
+  'in_progress',
+  'changeset_submitted',
+  'ci_running',
+  'code_reviewing',
+  'test_failed',
+  'review_failed',
+];
 
 export async function sweepExpiredLease(client: pg.PoolClient, auth: AuthContext, taskId: string): Promise<boolean> {
   const expired = (
@@ -252,9 +534,13 @@ export async function sweepExpiredLease(client: pg.PoolClient, auth: AuthContext
   return true;
 }
 
-/** 租约持有者校验：同账户且同 Agent 身份（11_AGENT_IDENTITY：身份与凭证分离）。 */
+/** 租约持有者校验：Account、API Key、Agent Identity 三元组必须完全一致。 */
 function assertLeaseHolder(lease: Record<string, unknown>, auth: AuthContext) {
-  if (lease.account_id !== auth.accountId || (lease.agent_id ?? null) !== (auth.agentId ?? null)) {
+  if (
+    lease.account_id !== auth.accountId
+    || lease.api_key_id !== auth.apiKeyId
+    || (lease.agent_id ?? null) !== (auth.agentId ?? null)
+  ) {
     throw Errors.forbidden('只有租约持有者可以执行该操作', { leaseId: lease.id as string });
   }
 }
@@ -387,14 +673,7 @@ taskRouter.post(
         featureIds: z.array(z.string().uuid()).min(1),
         requirementIds: z.array(z.string().uuid()).default([]),
         designDocIds: z.array(z.string().uuid()).default([]),
-        contractLinks: z
-          .array(
-            z.object({
-              contractBaselineId: z.string().uuid(),
-              relationType: z.string().default('implements'),
-            }),
-          )
-          .default([]),
+        contractLinks: z.array(contractLinkSchema).default([]),
         dependencies: z
           .array(
             z.object({
@@ -426,7 +705,17 @@ taskRouter.post(
         await checkIds('requirements', body.requirementIds, '需求');
         await checkIds('design_docs', body.designDocIds, '设计文档');
         await checkIds('tasks', body.dependencies.map((d) => d.dependsOnTaskId), '依赖任务');
-        await assertFeaturesStageEntryAllowed(client, body.featureIds, 'development');
+        const validatedRelations = await validateTaskRelations(client, body.projectId, {
+          featureIds: body.featureIds,
+          requirementIds: body.requirementIds,
+          designDocIds: body.designDocIds,
+          contractLinks: body.contractLinks,
+        });
+        await assertRequirementsStageApproved(
+          client,
+          [...validatedRelations.requirementIds, ...validatedRelations.linkedRequirementIds],
+          'design',
+        );
 
         const row = (
           await client.query(
@@ -607,18 +896,17 @@ taskRouter.get(
   }),
 );
 
-/** 可解释 Gate：界面、Agent next-actions 与命令端点共享同一裁决实现。 */
+/** 可解释 Gate：界面、Agent next-actions 与领取/完成命令共享同一裁决实现。 */
 taskRouter.get(
   '/tasks/:taskId/gates',
   h(async (req, res) => {
     const row = await loadTask(getPool(), pathParam(req, 'taskId'));
     await assertProjectRole(getPool(), req.auth, row.project_id, 'read');
-    const [review, claim, completion] = await Promise.all([
-      evaluateTaskReviewGate(getPool(), row.id),
+    const [claim, completion] = await Promise.all([
       evaluateTaskClaimGate(getPool(), row.id),
       evaluateTaskCompletionGate(getPool(), row.id),
     ]);
-    res.json({ taskId: row.id, taskStatus: row.status, review, claim, completion });
+    res.json({ taskId: row.id, taskStatus: row.status, claim, completion });
   }),
 );
 
@@ -639,6 +927,10 @@ taskRouter.patch(
           boundary: boundarySchema.optional(),
           completionCriteria: z.array(z.string()).min(1).optional(),
           impactAreas: z.array(impactAreaSchema).min(1).optional(),
+          featureIds: z.array(z.string().uuid()).min(1).optional(),
+          requirementIds: z.array(z.string().uuid()).optional(),
+          designDocIds: z.array(z.string().uuid()).optional(),
+          contractLinks: z.array(contractLinkSchema).optional(),
           testRequirements: z.array(z.string()).optional(),
           deliverables: z.array(z.string()).optional(),
           priority: priorityEnum.optional(),
@@ -653,12 +945,28 @@ taskRouter.patch(
       const row = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       await assertProjectCapability(client, req.auth, row.project_id, 'task:update');
-      await assertFeaturesStageEntryAllowed(client, await taskFeatureIds(client, row.id), 'development');
       if (!EDITABLE_STATUSES.includes(row.status)) {
         throw Errors.invalidState(`任务当前状态为 ${row.status}，不允许编辑任务契约`, { currentStatus: row.status });
       }
       const expected = body.expectedVersion ?? body.version!;
       if (expected !== row.version) throw Errors.versionConflict(expected, row.version);
+      const currentRelations = await loadTaskDetailRelations(client, row.id as string);
+      const previousFeatureIds = currentRelations.featureIds as string[];
+      const previousRequirementIds = await taskRequirementIds(client, row.id as string);
+      const relations = await validateTaskRelations(client, row.project_id as string, {
+        featureIds: body.featureIds ?? (currentRelations.featureIds as string[]),
+        requirementIds: body.requirementIds ?? (currentRelations.requirementIds as string[]),
+        designDocIds: body.designDocIds ?? (currentRelations.designDocIds as string[]),
+        contractLinks: body.contractLinks ?? currentRelations.contractLinks.map((link) => ({
+          contractBaselineId: link.contractBaselineId as string,
+          relationType: link.relationType as string,
+        })),
+      });
+      await assertRequirementsStageApproved(
+        client,
+        [...relations.requirementIds, ...relations.linkedRequirementIds],
+        'design',
+      );
       // 评审打回后修改 → 回到 draft
       const nextStatus = row.status === 'changes_requested' ? assertTransition('task', row.status, 'revise') : row.status;
       const updated = (
@@ -687,6 +995,12 @@ taskRouter.patch(
           ],
         )
       ).rows[0];
+      await replaceTaskRelations(client, row.id as string, relations, {
+        features: body.featureIds !== undefined,
+        requirements: body.requirementIds !== undefined,
+        designDocs: body.designDocIds !== undefined,
+        contracts: body.contractLinks !== undefined,
+      });
       if (body.impactAreas) {
         await client.query(`DELETE FROM impact_areas WHERE task_id = $1`, [row.id]);
         for (const area of body.impactAreas) {
@@ -704,63 +1018,129 @@ taskRouter.patch(
         targetType: 'task',
         targetId: row.id,
         summary: `更新任务「${updated.title}」至 v${updated.version}`,
-        payload: { version: updated.version },
+        payload: {
+          version: updated.version,
+          relationsReplaced: {
+            features: body.featureIds !== undefined,
+            requirements: body.requirementIds !== undefined,
+            designDocs: body.designDocIds !== undefined,
+            contracts: body.contractLinks !== undefined,
+          },
+        },
       });
+      for (const featureId of uniqueIds(previousFeatureIds)) {
+        await recomputeUpstreamStatus(client, req.auth, { featureId });
+      }
+      for (const requirementId of uniqueIds(previousRequirementIds)) {
+        await recomputeUpstreamStatus(client, req.auth, { requirementId });
+      }
+      await recomputeUpstreamStatus(client, req.auth, { taskId: row.id as string });
       // 影响范围冲突检测（08_CONFLICT_DETECTION §5：修改任务时机）
       await detectConflicts(client, req.auth, row.id);
-      return toTask(updated);
+      return { ...toTask(updated), ...(await loadTaskDetailRelations(client, row.id as string)) };
     });
     res.json(result);
   }),
 );
 
-taskRouter.post(
-  '/tasks/:taskId/submit-review',
+taskRouter.delete(
+  '/tasks/:taskId',
   h(async (req, res) => {
-    requireScope(req.auth, 'task', 'submit');
-    const result = await withTransaction(async (client) => {
+    requireScope(req.auth, 'task', 'delete');
+    const body = parseBody(
+      z
+        .object({
+          expectedVersion: z.number().int().positive().optional(),
+          version: z.number().int().positive().optional(),
+        })
+        .refine((value) => value.expectedVersion !== undefined || value.version !== undefined, {
+          message: '缺少乐观锁版本号 expectedVersion',
+        }),
+      req.body ?? {},
+    );
+    const remove = async (client: pg.PoolClient) => {
       const row = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
-      await assertProjectCapability(client, req.auth, row.project_id, 'task:submit');
-      await assertFeaturesStageEntryAllowed(client, await taskFeatureIds(client, row.id), 'development');
-      const gate = await evaluateTaskReviewGate(client, row.id);
-      if (!gate.passed) {
-        throw Errors.validation('任务契约不完整，无法提交评审', {
-          missing: gate.missingConditions,
-          checks: gate.checks,
+      // Draft 清理由任务维护者执行，沿用 task:update 的项目能力；API Key 仍需显式 task:delete scope。
+      await assertProjectCapability(client, req.auth, row.project_id, 'task:update');
+      const expected = body.expectedVersion ?? body.version!;
+      if (expected !== row.version) throw Errors.versionConflict(expected, row.version);
+      if (!EDITABLE_STATUSES.includes(row.status)) {
+        throw Errors.invalidState(`任务当前状态为 ${row.status}，只允许删除 draft/changes_requested 任务`, {
+          currentStatus: row.status,
+          allowedStatuses: EDITABLE_STATUSES,
         });
       }
 
-      const target = assertTransition('task', row.status, 'submit_review');
-      const reviewRound = await openReviewRound(client, req.auth, {
-        projectId: row.project_id,
-        targetType: 'task',
-        targetId: row.id,
-        revisionNumber: row.version,
-      });
-      const updated = (
+      const lease = await getActiveLease(client, row.id as string);
+      const evidence = (
         await client.query(
-          `UPDATE tasks SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
-             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
+          `SELECT
+             EXISTS (SELECT 1 FROM changesets WHERE task_id = $1) AS has_changeset,
+             EXISTS (
+               SELECT 1 FROM test_runs run
+                WHERE run.task_id = $1
+                   OR EXISTS (
+                     SELECT 1 FROM test_cases test_case
+                      WHERE test_case.id = run.test_case_id AND test_case.task_id = $1
+                   )
+             ) AS has_test_run`,
+          [row.id],
         )
       ).rows[0];
+      if (lease || evidence.has_changeset || evidence.has_test_run) {
+        throw Errors.conflict('TASK_DELETE_BLOCKED', '任务已有执行证据或活跃租约，不能删除', {
+          hasChangeset: evidence.has_changeset,
+          hasTestRun: evidence.has_test_run,
+          activeLeaseId: lease?.id ?? null,
+        });
+      }
+
+      const previousRelations = await loadTaskDetailRelations(client, row.id as string);
+      const previousRequirementIds = await taskRequirementIds(client, row.id as string);
+      await client.query(
+        `UPDATE feature_tasks SET deleted_at = now() WHERE task_id = $1 AND deleted_at IS NULL`,
+        [row.id],
+      );
+      await client.query(
+        `UPDATE task_requirements SET deleted_at = now() WHERE task_id = $1 AND deleted_at IS NULL`,
+        [row.id],
+      );
+      await client.query(
+        `UPDATE task_design_docs SET deleted_at = now() WHERE task_id = $1 AND deleted_at IS NULL`,
+        [row.id],
+      );
+      await client.query(
+        `UPDATE task_contract_links SET deleted_at = now() WHERE task_id = $1 AND deleted_at IS NULL`,
+        [row.id],
+      );
+      await client.query(
+        `UPDATE tasks SET deleted_at = now(), updated_by_account_id = $2,
+             updated_by_api_key_id = $3, updated_by_agent_id = $4, updated_at = now()
+          WHERE id = $1`,
+        [row.id, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
+      );
       await writeTimeline(client, req.auth, {
         projectId: row.project_id,
-        eventType: 'task.submitted_for_review',
+        eventType: 'task.updated',
         targetType: 'task',
         targetId: row.id,
-        summary: `任务「${row.title}」提交契约评审`,
-        payload: {
-          fromStatus: row.status,
-          toStatus: target,
-          reviewRoundId: reviewRound.id,
-          revisionId: reviewRound.revision_id,
-          revisionNumber: reviewRound.revision_number,
-        },
+        summary: `软删除任务「${row.title}」`,
+        payload: { deleted: true, version: row.version },
       });
-      return { ...toTask(updated), reviewRound: toReviewRound(reviewRound) };
-    });
+      for (const featureId of uniqueIds(previousRelations.featureIds as string[])) {
+        await recomputeUpstreamStatus(client, req.auth, { featureId });
+      }
+      for (const requirementId of uniqueIds(previousRequirementIds)) {
+        await recomputeUpstreamStatus(client, req.auth, { requirementId });
+      }
+      return { id: row.id, deleted: true, version: row.version };
+    };
+
+    const idempotencyKey = req.headers['idempotency-key'];
+    const result = idempotencyKey
+      ? (await withIdempotency(req, 'task:delete', remove)).result
+      : await withTransaction(remove);
     res.json(result);
   }),
 );
@@ -813,7 +1193,7 @@ export async function performClaim(
   leaseMinutes: number,
   note?: string,
 ) {
-  await assertFeaturesStageEntryAllowed(client, await taskFeatureIds(client, row.id as string), 'development');
+  await assertTaskRequirementStageApproved(client, row.id as string, 'split');
   await assertProjectCapability(client, auth, row.project_id as string, 'task:claim');
   const target = assertTransition('task', row.status as string, 'claim');
   const lease = (
@@ -863,7 +1243,7 @@ taskRouter.post(
       const row = await loadTask(client, pathParam(req, 'taskId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       await assertProjectCapability(client, req.auth, row.project_id, 'task:update');
-      await assertFeaturesStageEntryAllowed(client, await taskFeatureIds(client, row.id), 'development');
+      await assertTaskRequirementStageApproved(client, row.id as string, 'split');
       const lease = await getActiveLease(client, row.id);
       if (!lease) throw Errors.leaseExpired(row.id);
       assertLeaseHolder(lease, req.auth);

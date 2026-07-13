@@ -27,18 +27,74 @@ import { toast, toastApiError } from '../state/ui';
 
 type Stage = 'feature' | 'design' | 'contract' | 'task';
 
-const DEFAULT_CRITERIA = '通过全部关联测试\n通过代码评审';
+const DEFAULT_CRITERIA = '通过全部关联测试\n代码编写阶段对抗审核通过';
 const DEFAULT_IMPACT_AREA: ImpactAreaInput = { areaType: 'path', areaKey: 'src/*', changeType: 'modify' };
 
 const STAGES: Array<{ id: Stage; label: string; icon: typeof Puzzle }> = [
-  { id: 'feature', label: '功能点', icon: Puzzle },
-  { id: 'design', label: '设计', icon: PenTool },
+  { id: 'feature', label: '功能清单', icon: Puzzle },
+  { id: 'design', label: '设计文档', icon: PenTool },
   { id: 'contract', label: '契约', icon: FileCheck },
-  { id: 'task', label: '任务', icon: ListTodo },
+  { id: 'task', label: '开发任务', icon: ListTodo },
 ];
 
 function lines(value: string): string[] {
   return value.split('\n').map((line) => line.trim()).filter(Boolean);
+}
+
+function normalizeAcceptanceCriterion(line: string): string {
+  return line
+    .replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+function criterionHash(value: string): string {
+  let hash = 0xcbf29ce484222325n;
+  for (const char of value.normalize('NFKC').toLowerCase()) {
+    hash ^= BigInt(char.codePointAt(0) ?? 0);
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+export function featureAcceptanceCriteriaPayload(markdown: string, requirementId: string): {
+  acceptanceCriteria: string[];
+  acceptanceCriteriaIds: string[];
+} {
+  const acceptanceCriteria = lines(markdown)
+    .map(normalizeAcceptanceCriterion)
+    .filter(Boolean);
+  const occurrences = new Map<string, number>();
+  const acceptanceCriteriaIds = acceptanceCriteria.map((criterion) => {
+    const digest = criterionHash(criterion);
+    const occurrence = (occurrences.get(digest) ?? 0) + 1;
+    occurrences.set(digest, occurrence);
+    return `REQ-${requirementId}:AC-${digest}${occurrence > 1 ? `-${occurrence}` : ''}`;
+  });
+  return { acceptanceCriteria, acceptanceCriteriaIds };
+}
+
+export function buildFeatureCreateInput(input: {
+  projectId: string;
+  requirementId: string;
+  title: string;
+  summary: string;
+  markdown: string;
+}) {
+  const criteria = featureAcceptanceCriteriaPayload(input.markdown, input.requirementId);
+  return {
+    projectId: input.projectId,
+    requirementIds: [input.requirementId],
+    acceptanceCriteriaIds: criteria.acceptanceCriteriaIds,
+    title: input.title.trim(),
+    summary: input.summary.trim() || undefined,
+    markdown: input.markdown,
+    structuredJson: { acceptanceCriteria: criteria.acceptanceCriteria },
+  };
+}
+
+export function taskFeatureIdsPayload(featureIds: string[]): string[] {
+  return [...new Set(featureIds.map((id) => id.trim()).filter(Boolean))];
 }
 
 function parseJson(value: string, label: string): Record<string, unknown> {
@@ -95,15 +151,15 @@ function FeatureForm({ projectId, requirementId, onCreated }: {
   const [title, setTitle] = useState('');
   const [summary, setSummary] = useState('');
   const [markdown, setMarkdown] = useState('');
+  const criteria = featureAcceptanceCriteriaPayload(markdown, requirementId);
   const create = useMutation({
-    mutationFn: () => api.createFeature({
+    mutationFn: () => api.createFeature(buildFeatureCreateInput({
       projectId,
-      requirementIds: [requirementId],
+      requirementId,
       title: title.trim(),
-      summary: summary.trim() || undefined,
+      summary,
       markdown,
-      structuredJson: { acceptanceCriteria: lines(markdown).filter((line) => line.startsWith('- ')) },
-    }),
+    })),
     onSuccess: (feature) => {
       setTitle('');
       setSummary('');
@@ -123,7 +179,7 @@ function FeatureForm({ projectId, requirementId, onCreated }: {
       <label className="form-label">验收内容</label>
       <textarea className="input form-textarea planning-form__markdown" value={markdown}
         onChange={(event) => setMarkdown(event.target.value)} />
-      <button className="btn btn--primary" disabled={!title.trim() || create.isPending}
+      <button className="btn btn--primary" disabled={!title.trim() || criteria.acceptanceCriteria.length === 0 || create.isPending}
         onClick={() => create.mutate()}>
         <Plus /> {create.isPending ? '创建中…' : '创建功能点'}
       </button>
@@ -233,10 +289,11 @@ function ContractForm({ projectId, designDocId, onCreated }: {
   );
 }
 
-function TaskForm({
+export function TaskForm({
   projectId,
   requirementId,
-  featureId,
+  features,
+  initialFeatureId,
   designDocId,
   contracts,
   existingTasks,
@@ -245,7 +302,8 @@ function TaskForm({
 }: {
   projectId: string;
   requirementId: string;
-  featureId: string;
+  features: Feature[];
+  initialFeatureId: string;
   designDocId?: string;
   contracts: Contract[];
   existingTasks: Array<{ id: string; title: string }>;
@@ -257,6 +315,8 @@ function TaskForm({
   const [inScope, setInScope] = useState('');
   const [outOfScope, setOutOfScope] = useState('');
   const [criteria, setCriteria] = useState(DEFAULT_CRITERIA);
+  const [testRequirements, setTestRequirements] = useState('覆盖正常路径、边界条件与失败路径\n逐条验证完成标准并保存测试证据');
+  const [featureIds, setFeatureIds] = useState<string[]>([initialFeatureId]);
   const [priority, setPriority] = useState<'low' | 'medium' | 'high' | 'critical'>('medium');
   const [impactAreas, setImpactAreas] = useState<ImpactAreaInput[]>([{ ...DEFAULT_IMPACT_AREA }]);
   const [baselineIds, setBaselineIds] = useState<string[]>([]);
@@ -270,6 +330,7 @@ function TaskForm({
     setInScope(importedDraft.boundary.inScope.join('\n'));
     setOutOfScope(importedDraft.boundary.outOfScope.join('\n'));
     setCriteria(importedDraft.completionCriteria.join('\n'));
+    setTestRequirements(importedDraft.testRequirements.join('\n'));
     setImpactAreas(importedDraft.impactAreas.length ? importedDraft.impactAreas : [{ ...DEFAULT_IMPACT_AREA }]);
   }, [importedDraft]);
 
@@ -287,29 +348,39 @@ function TaskForm({
   }, [importedDraft, existingTasks]);
 
   const create = useMutation({
-    mutationFn: () => api.createTask({
-      projectId,
-      title: title.trim(),
-      goal: goal.trim(),
-      markdown: `# ${title.trim()}\n\n${goal.trim()}`,
-      boundary: { inScope: lines(inScope), outOfScope: lines(outOfScope) },
-      completionCriteria: lines(criteria),
-      impactAreas,
-      featureIds: [featureId],
-      requirementIds: [requirementId],
-      designDocIds: designDocId ? [designDocId] : [],
-      contractLinks: baselineIds.map((contractBaselineId) => ({ contractBaselineId })),
-      dependencies: dependencyIds.map((dependsOnTaskId) => ({ dependsOnTaskId, dependencyType: 'blocks' })),
-      testRequirements: ['required 测试全部通过'],
-      deliverables: ['代码变更集', '测试证据', '评审结论'],
-      priority,
-    }),
+    mutationFn: () => {
+      const selectedFeatureIds = taskFeatureIdsPayload(featureIds)
+        .filter((id) => features.some((feature) => feature.id === id));
+      return api.createTask({
+        projectId,
+        title: title.trim(),
+        goal: goal.trim(),
+        markdown: `# ${title.trim()}\n\n${goal.trim()}`,
+        boundary: { inScope: lines(inScope), outOfScope: lines(outOfScope) },
+        completionCriteria: lines(criteria),
+        impactAreas,
+        featureIds: selectedFeatureIds,
+        requirementIds: [requirementId],
+        designDocIds: selectedFeatureIds.length === 1
+          && selectedFeatureIds[0] === initialFeatureId
+          && designDocId
+          ? [designDocId]
+          : [],
+        contractLinks: baselineIds.map((contractBaselineId) => ({ contractBaselineId })),
+        dependencies: dependencyIds.map((dependsOnTaskId) => ({ dependsOnTaskId, dependencyType: 'blocks' })),
+        testRequirements: lines(testRequirements),
+        deliverables: ['代码变更集', '测试证据', '评审结论'],
+        priority,
+      });
+    },
     onSuccess: (task) => {
       setTitle('');
       setGoal('');
       setInScope('');
       setOutOfScope('');
       setCriteria(DEFAULT_CRITERIA);
+      setTestRequirements('覆盖正常路径、边界条件与失败路径\n逐条验证完成标准并保存测试证据');
+      setFeatureIds([initialFeatureId]);
       setPriority('medium');
       setImpactAreas([{ ...DEFAULT_IMPACT_AREA }]);
       setBaselineIds([]);
@@ -323,8 +394,12 @@ function TaskForm({
   const updateImpact = (index: number, patch: Partial<ImpactAreaInput>) => {
     setImpactAreas((current) => current.map((area, i) => i === index ? { ...area, ...patch } : area));
   };
+  const selectedFeatureIds = taskFeatureIdsPayload(featureIds)
+    .filter((id) => features.some((feature) => feature.id === id));
   const valid = Boolean(
     title.trim() && goal.trim() && lines(inScope).length && lines(criteria).length
+    && lines(testRequirements).length
+    && selectedFeatureIds.length > 0
     && impactAreas.every((area) => area.areaKey.trim()),
   );
 
@@ -341,6 +416,21 @@ function TaskForm({
             <option value="medium">P2</option><option value="low">P3</option>
           </select></label>
       </div>
+      <fieldset className="planning-checks" data-testid="task-feature-coverage">
+        <legend>覆盖功能点（至少 1 个）</legend>
+        {features.map((feature) => (
+          <label key={feature.id}>
+            <input
+              type="checkbox"
+              checked={selectedFeatureIds.includes(feature.id)}
+              onChange={(event) => setFeatureIds((current) => event.target.checked
+                ? taskFeatureIdsPayload([...current, feature.id])
+                : current.filter((id) => id !== feature.id))}
+            />
+            <span>{feature.seq != null ? `FEAT-${feature.seq} · ` : ''}{feature.title}</span>
+          </label>
+        ))}
+      </fieldset>
       <label className="form-label">目标</label>
       <textarea className="input form-textarea" value={goal} onChange={(event) => setGoal(event.target.value)} />
       <div className="planning-form__row">
@@ -353,6 +443,9 @@ function TaskForm({
       </div>
       <label className="form-label">完成标准</label>
       <textarea className="input form-textarea" value={criteria} onChange={(event) => setCriteria(event.target.value)} />
+      <label className="form-label">测试要求</label>
+      <textarea className="input form-textarea" value={testRequirements}
+        onChange={(event) => setTestRequirements(event.target.value)} />
 
       <div className="planning-form__section-head">
         <span className="form-label">影响范围</span>
@@ -502,10 +595,27 @@ export default function PlanningPage() {
     queryFn: () => api.listTasks(projectId!, { requirementId }),
     enabled: !!projectId && !!requirementId,
   });
+  const analysisReview = useQuery({
+    queryKey: ['stage-review', 'requirement', requirementId, 'analysis'],
+    queryFn: () => api.getRequirementStageReviewSummary(requirementId, 'analysis'),
+    enabled: !!projectId && !!requirementId,
+  });
+  const designReview = useQuery({
+    queryKey: ['stage-review', 'requirement', requirementId, 'design'],
+    queryFn: () => api.getRequirementStageReviewSummary(requirementId, 'design'),
+    enabled: !!projectId && !!requirementId,
+  });
 
   const selectedRequirement = requirements.data?.items.find((item) => item.id === requirementId);
   const selectedFeature = features.data?.items.find((item) => item.id === featureId);
   const selectedDesign = designs.data?.items.find((item) => item.id === designDocId);
+  const analysisApproved = analysisReview.data?.review.effectiveStatus === 'approved'
+    && analysisReview.data.review.isCurrent === true;
+  const designApproved = designReview.data?.review.effectiveStatus === 'approved'
+    && designReview.data.review.isCurrent === true;
+  const artifactEntryAllowed = stage === 'task' ? designApproved : analysisApproved;
+  const requiredWorkflowStage = stage === 'task' ? 'design' : 'analysis';
+  const requiredWorkflowLabel = stage === 'task' ? '需求设计' : '需求分析';
   const counts = useMemo(() => ({
     feature: features.data?.total ?? 0,
     design: designs.data?.total ?? 0,
@@ -560,7 +670,7 @@ export default function PlanningPage() {
         </select>
       </header>
 
-      <nav className="planning-stages" aria-label="规划阶段">
+      <nav className="planning-stages" aria-label="设计与拆分产物">
         {STAGES.map((item) => (
           <button key={item.id} className={`planning-stage${stage === item.id ? ' is-active' : ''}`}
             data-testid={`planning-stage-${item.id}`}
@@ -601,54 +711,67 @@ export default function PlanningPage() {
         </section>
 
         <section className="planning-editor">
-          {stage === 'feature' && requirementId && (
-            <FeatureForm projectId={projectId} requirementId={requirementId}
-              onCreated={(feature) => { void refresh('feature').then(() => setFeatureId(feature.id)); }} />
-          )}
-          {stage === 'design' && (featureId ? (
-            <DesignForm projectId={projectId} featureId={featureId}
-              onCreated={(design) => { void refresh('design').then(() => setDesignDocId(design.id)); }} />
-          ) : <div className="page-hint">先创建并选择功能点</div>)}
-          {stage === 'contract' && (designDocId ? (
-            <ContractForm projectId={projectId} designDocId={designDocId}
-              onCreated={() => void refresh('contract')} />
-          ) : <div className="page-hint">先创建并选择设计</div>)}
-          {stage === 'task' && (featureId ? (
+          {!artifactEntryAllowed ? (
+            <div className="page-hint">
+              <button className="btn btn--primary" onClick={() => navigate(
+                `/graph?e=${encodeURIComponent(`requirement:${requirementId}`)}&ws=${requiredWorkflowStage}`,
+              )}>
+                <ExternalLink /> 打开{requiredWorkflowLabel}
+              </button>
+            </div>
+          ) : (
             <>
-              {designDocId && (
-                <div className="split-tools">
-                  <button className="btn" disabled={split.isPending} onClick={() => split.mutate()}>
-                    <Sparkles /> {split.isPending ? '生成中…' : '生成拆分建议'}
-                  </button>
-                  {splitDrafts.length > 0 && (
-                    <div className="split-drafts">
-                      {splitDrafts.map((draft, index) => (
-                        <button key={`${draft.taskName}-${index}`} className="split-draft"
-                          onClick={() => setImportedDraft(draft)}>
-                          <span>{draft.taskName}</span>
-                          <span className="split-draft__meta">{draft.estimatedHours}h · {draft.estimatedComplexity}</span>
-                        </button>
-                      ))}
+              {stage === 'feature' && requirementId && (
+                <FeatureForm projectId={projectId} requirementId={requirementId}
+                  onCreated={(feature) => { void refresh('feature').then(() => setFeatureId(feature.id)); }} />
+              )}
+              {stage === 'design' && (featureId ? (
+                <DesignForm projectId={projectId} featureId={featureId}
+                  onCreated={(design) => { void refresh('design').then(() => setDesignDocId(design.id)); }} />
+              ) : <div className="page-hint">先创建并选择功能点</div>)}
+              {stage === 'contract' && (designDocId ? (
+                <ContractForm projectId={projectId} designDocId={designDocId}
+                  onCreated={() => void refresh('contract')} />
+              ) : <div className="page-hint">先创建并选择设计</div>)}
+              {stage === 'task' && (featureId ? (
+                <>
+                  {designDocId && (
+                    <div className="split-tools">
+                      <button className="btn" disabled={split.isPending} onClick={() => split.mutate()}>
+                        <Sparkles /> {split.isPending ? '生成中…' : '生成拆分建议'}
+                      </button>
+                      {splitDrafts.length > 0 && (
+                        <div className="split-drafts">
+                          {splitDrafts.map((draft, index) => (
+                            <button key={`${draft.taskName}-${index}`} className="split-draft"
+                              onClick={() => setImportedDraft(draft)}>
+                              <span>{draft.taskName}</span>
+                              <span className="split-draft__meta">{draft.estimatedHours}h · {draft.estimatedComplexity}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
-                </div>
-              )}
-              <TaskForm
-                key={`${requirementId}:${featureId}:${designDocId || 'no-design'}`}
-                projectId={projectId}
-                requirementId={requirementId}
-                featureId={featureId}
-                designDocId={designDocId || undefined}
-                contracts={contracts.data?.items ?? []}
-                existingTasks={(tasks.data?.items ?? []).map(({ id, title }) => ({ id, title }))}
-                importedDraft={importedDraft}
-                onCreated={() => {
-                  setImportedDraft(null);
-                  void refresh('task');
-                }}
-              />
+                  <TaskForm
+                    key={`${requirementId}:${featureId}:${designDocId || 'no-design'}`}
+                    projectId={projectId}
+                    requirementId={requirementId}
+                    features={features.data?.items ?? []}
+                    initialFeatureId={featureId}
+                    designDocId={designDocId || undefined}
+                    contracts={contracts.data?.items ?? []}
+                    existingTasks={(tasks.data?.items ?? []).map(({ id, title }) => ({ id, title }))}
+                    importedDraft={importedDraft}
+                    onCreated={() => {
+                      setImportedDraft(null);
+                      void refresh('task');
+                    }}
+                  />
+                </>
+              ) : <div className="page-hint">先创建并选择功能点</div>)}
             </>
-          ) : <div className="page-hint">先创建并选择功能点</div>)}
+          )}
         </section>
       </div>
     </div>

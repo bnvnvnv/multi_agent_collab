@@ -2,7 +2,7 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import {
   newProject, call, ok, BASE_URL, openStream, SseStream,
-  createRequirement, approveRequirement, createFeature, approveFeatureStage, createDesignDoc,
+  createRequirement, approveRequirement, createFeature, createDesignDoc,
 } from '../api.js';
 
 const openStreams: SseStream[] = [];
@@ -17,15 +17,17 @@ describe('场景 9：人类多人实时协作', () => {
     const userA = ctx.owner;
     const userB = ctx.humanReviewer;
     const requirement = await createRequirement(ctx, '实时协作需求');
-    const feature = await createFeature(ctx, [requirement.id], '协作功能点');
     await approveRequirement(ctx, requirement.id);
-    await approveFeatureStage(ctx, feature.id, 'feature');
+    const feature = await createFeature(ctx, [requirement.id], '协作功能点');
     const design = await createDesignDoc(ctx, [feature.id], '协作设计文档');
     const canvas = ok(
       await call('GET', `/canvas?projectId=${ctx.projectId}&requirementId=${requirement.id}`, { actor: userA }),
       200, '打开画布',
     );
-    const someNode = canvas.nodes.find((n: any) => n.entityId === feature.id) ?? canvas.nodes[0];
+    expect(canvas.nodes.some((node: any) => node.entityType === 'feature')).toBe(false);
+    const someNode = canvas.nodes.find(
+      (node: any) => node.entityType === 'requirement_design_phase' && node.entityId === requirement.id,
+    );
     expect(someNode).toBeTruthy();
 
     // SSE 订阅使用一次性短时 stream token，凭证不出现在 URL 中

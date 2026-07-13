@@ -1,5 +1,5 @@
 import pg from 'pg';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Response } from '@playwright/test';
 import { BROWSER_DATABASE_URL } from './config.js';
 import {
   addProjectMember,
@@ -12,7 +12,7 @@ import {
 } from './fixtures.js';
 
 async function switchPlanningStage(page: Page, stage: 'design' | 'contract' | 'task'): Promise<void> {
-  const stageNavigation = page.getByRole('navigation', { name: '规划阶段' });
+  const stageNavigation = page.getByRole('navigation', { name: '设计与拆分产物' });
   const button = page.getByTestId(`planning-stage-${stage}`);
   await expect(button).toBeVisible();
   const [navigationBox, buttonBox] = await Promise.all([
@@ -26,39 +26,56 @@ async function switchPlanningStage(page: Page, stage: 'design' | 'contract' | 't
   await expect(button).toHaveAttribute('aria-current', 'step');
 }
 
-async function approveFeatureStageViaUi(
+function isFocusedTaskCanvasResponse(response: Response, taskId: string): boolean {
+  if (response.request().method() !== 'GET' || !response.ok()) return false;
+  const url = new URL(response.url());
+  return url.pathname.endsWith('/api/v1/canvas')
+    && url.searchParams.get('focusEntityType') === 'task'
+    && url.searchParams.get('focusEntityId') === taskId;
+}
+
+async function openWorkflowReviewTab(page: Page) {
+  const drawer = page.getByRole('dialog', { name: '详情抽屉' });
+  await expect(drawer).toBeVisible();
+  const reviewTab = drawer.getByRole('tab', { name: '对抗评审', exact: true });
+  await reviewTab.click();
+  await expect(reviewTab).toHaveAttribute('aria-selected', 'true');
+  return drawer;
+}
+
+async function approveWorkflowStageViaUi(
   submitterPage: Page,
   reviewerPage: Page,
   input: {
-    entityType: 'feature' | 'design';
-    entityId: string;
-    featureId: string;
-    stage: 'feature' | 'design';
+    scopeType: 'requirement' | 'task';
+    scopeId: string;
+    stage: 'analysis' | 'design' | 'split' | 'development' | 'verification' | 'acceptance';
     observer: BrowserActor;
   },
 ): Promise<void> {
   const query = new URLSearchParams({
-    e: `${input.entityType}:${input.entityId}`,
-    f: input.featureId,
-    s: input.stage,
+    e: `${input.scopeType}:${input.scopeId}`,
+    ws: input.stage,
   });
   const deepLink = `/#/graph?${query.toString()}`;
   await submitterPage.goto(deepLink);
-  await submitterPage.getByRole('button', { name: '提交阶段评审', exact: true }).click();
+  const submitterDrawer = await openWorkflowReviewTab(submitterPage);
+  await submitterDrawer.getByRole('button', { name: '提交阶段评审', exact: true }).click();
   await expect.poll(async () => {
     const summary = await apiCall<{
       review: { latestStatus: string | null };
-    }>('GET', `/features/${input.featureId}/stages/${input.stage}/review-summary`, {
+    }>('GET', `/${input.scopeType}s/${input.scopeId}/stages/${input.stage}/review-summary`, {
       actor: input.observer,
     });
     return summary.review.latestStatus;
   }).toBe('open');
   await reviewerPage.goto(deepLink);
-  await reviewerPage.getByRole('button', { name: '通过本轮评审', exact: true }).click();
+  const reviewerDrawer = await openWorkflowReviewTab(reviewerPage);
+  await reviewerDrawer.getByRole('button', { name: '通过本轮评审', exact: true }).click();
   await expect.poll(async () => {
     const summary = await apiCall<{
       review: { effectiveStatus: string | null; isCurrent: boolean };
-    }>('GET', `/features/${input.featureId}/stages/${input.stage}/review-summary`, {
+    }>('GET', `/${input.scopeType}s/${input.scopeId}/stages/${input.stage}/review-summary`, {
       actor: input.observer,
     });
     return `${summary.review.effectiveStatus}:${summary.review.isCurrent}`;
@@ -66,6 +83,7 @@ async function approveFeatureStageViaUi(
 }
 
 test('human planning UI creates a frozen-baseline task chain', async ({ browser }, testInfo) => {
+  test.setTimeout(240_000);
   const owner = await registerHuman('browser-planning-owner');
   const reviewer = await registerHuman('browser-planning-reviewer');
   const project = await createProject(owner, 'browser-planning');
@@ -91,15 +109,6 @@ test('human planning UI creates a frozen-baseline task chain', async ({ browser 
     await page.locator('.form-card').getByRole('button', { name: '创建', exact: true }).click();
     const requirementItem = page.locator('.req-item').filter({ hasText: requirementTitle });
     await expect(requirementItem).toBeVisible();
-    await requirementItem.getByRole('button', { name: '继续编排' }).click();
-    await expect(page.getByTestId('feature-form')).toBeVisible();
-
-    const featureForm = page.getByTestId('feature-form');
-    await featureForm.locator('input').nth(0).fill(featureTitle);
-    await featureForm.locator('input').nth(1).fill('Feature created in planning UI');
-    await featureForm.locator('textarea').fill('- Browser acceptance');
-    await featureForm.getByRole('button', { name: '创建功能点' }).click();
-    await expect(page.locator('.planning-list').getByText(featureTitle)).toBeVisible();
 
     const requirements = await apiCall<{ items: Array<{ id: string; title: string }> }>(
       'GET',
@@ -108,6 +117,23 @@ test('human planning UI creates a frozen-baseline task chain', async ({ browser 
     );
     const requirement = requirements.items.find((item) => item.title === requirementTitle);
     expect(requirement).toBeTruthy();
+    await login(reviewPage, reviewer, project.id);
+    await approveWorkflowStageViaUi(page, reviewPage, {
+      scopeType: 'requirement',
+      scopeId: requirement!.id,
+      stage: 'analysis',
+      observer: owner,
+    });
+
+    await page.goto(`/#/planning?requirement=${requirement!.id}`);
+    await expect(page.getByTestId('feature-form')).toBeVisible();
+    const featureForm = page.getByTestId('feature-form');
+    await featureForm.locator('input').nth(0).fill(featureTitle);
+    await featureForm.locator('input').nth(1).fill('Feature created in planning UI');
+    await featureForm.locator('textarea').fill('- Browser acceptance');
+    await featureForm.getByRole('button', { name: '创建功能点' }).click();
+    await expect(page.locator('.planning-list').getByText(featureTitle)).toBeVisible();
+
     const features = await apiCall<{ items: Array<{ id: string; title: string }> }>(
       'GET',
       `/features?projectId=${project.id}&requirementId=${requirement!.id}&pageSize=100`,
@@ -115,30 +141,6 @@ test('human planning UI creates a frozen-baseline task chain', async ({ browser 
     );
     const feature = features.items.find((item) => item.title === featureTitle);
     expect(feature).toBeTruthy();
-
-    // Requirement 和 Feature 阶段都通过真实抽屉动作提交并由独立 Human Reviewer 决策。
-    await page.goto(`/#/graph?e=${encodeURIComponent(`requirement:${requirement!.id}`)}`);
-    await page.getByRole('button', { name: '提交评审' }).click();
-    await login(reviewPage, reviewer, project.id);
-    await reviewPage.goto(`/#/graph?e=${encodeURIComponent(`requirement:${requirement!.id}`)}`);
-    await reviewPage.getByRole('button', { name: '通过', exact: true }).click();
-    await expect.poll(async () => {
-      const reviews = await apiCall<{ items: Array<{ status: string }> }>(
-        'GET',
-        `/reviews?targetType=requirement&targetId=${requirement!.id}&pageSize=10`,
-        { actor: owner },
-      );
-      return reviews.items[0]?.status ?? null;
-    }).toBe('approved');
-    await approveFeatureStageViaUi(page, reviewPage, {
-      entityType: 'feature',
-      entityId: feature!.id,
-      featureId: feature!.id,
-      stage: 'feature',
-      observer: owner,
-    });
-
-    await page.goto(`/#/planning?requirement=${requirement!.id}`);
 
     await switchPlanningStage(page, 'design');
     const designForm = page.getByTestId('design-form');
@@ -203,10 +205,9 @@ test('human planning UI creates a frozen-baseline task chain', async ({ browser 
     }).toBe('frozen');
     expect(frozenBaselineId).not.toBe('');
     await attachScreenshot(page, testInfo, 'planning-contract-frozen');
-    await approveFeatureStageViaUi(page, reviewPage, {
-      entityType: 'design',
-      entityId: design!.id,
-      featureId: feature!.id,
+    await approveWorkflowStageViaUi(page, reviewPage, {
+      scopeType: 'requirement',
+      scopeId: requirement!.id,
       stage: 'design',
       observer: owner,
     });
@@ -242,6 +243,44 @@ test('human planning UI creates a frozen-baseline task chain', async ({ browser 
     } finally {
       await client.end();
     }
+    await approveWorkflowStageViaUi(page, reviewPage, {
+      scopeType: 'requirement',
+      scopeId: requirement!.id,
+      stage: 'split',
+      observer: owner,
+    });
+    await expect.poll(async () => (
+      await apiCall<{ status: string }>('GET', `/tasks/${task!.id}`, { actor: owner })
+    ).status).toBe('ready');
+
+    // Dropping a stage deep link must clear its stale drawer selection instead of restoring the
+    // old split query. The task deep link then proves the exact projection identity and viewport.
+    await page.goto('/#/graph');
+    await expect(page).toHaveURL(/\/#\/graph$/);
+    await expect(page.getByLabel('详情抽屉')).toBeHidden();
+
+    const focusedCanvasResponse = page.waitForResponse((response) => (
+      isFocusedTaskCanvasResponse(response, task!.id)
+    ));
+    const taskQuery = new URLSearchParams({
+      e: `task:${task!.id}`,
+      ws: 'development',
+    });
+    await page.goto(`/#/graph?${taskQuery.toString()}`);
+    const envelope = await (await focusedCanvasResponse).json() as {
+      data: { nodes: Array<{ entityType: string; entityId: string; phase?: string }> };
+    };
+    expect(envelope.data.nodes).toContainEqual(expect.objectContaining({
+      entityType: 'task',
+      entityId: task!.id,
+      phase: 'development',
+    }));
+
+    const developmentNode = page.getByTestId(`canvas-node-task-${task!.id}`);
+    await expect(developmentNode).toBeVisible();
+    await expect(developmentNode).toBeInViewport();
+    await expect(developmentNode).toHaveAttribute('data-phase', 'development');
+    await expect(developmentNode).toHaveAccessibleName(`代码编写：${taskTitle}`);
     await attachScreenshot(page, testInfo, 'planning-task-frozen-baseline');
   } finally {
     await Promise.allSettled([ownerContext.close(), reviewerContext.close()]);

@@ -46,10 +46,12 @@ _ISSUE_EVIDENCE_TYPES = frozenset({
 })
 _ISSUE_RISK_VERDICTS = frozenset({"wont_fix", "duplicate", "invalid"})
 WORK_ASSIGNMENT_KINDS = (
-    "task_test",
-    "verification_stage_close",
-    "acceptance_stage_close",
-    "task_complete",
+    "requirement_analysis",
+    "requirement_design",
+    "requirement_split",
+    "task_development",
+    "task_verification",
+    "task_acceptance",
 )
 
 
@@ -306,9 +308,11 @@ class CollabClient(object):
         """PATCH 请求（自动携带 Idempotency-Key）。"""
         return self.request("PATCH", path, body=body, idempotency_key=idempotency_key)
 
-    def delete(self, path):
-        """DELETE 请求。"""
-        return self.request("DELETE", path)
+    def delete(self, path, body=None, idempotency_key=None):
+        """DELETE 请求；需要乐观锁的资源可同时传 JSON body 与幂等键。"""
+        return self.request(
+            "DELETE", path, body=body, idempotency_key=idempotency_key,
+        )
 
     # ------------------------------------------------------------------
     # 账户与 API Key（05_OPENAPI Accounts/ApiKeys）
@@ -492,13 +496,85 @@ class CollabClient(object):
             },
         )
 
-    def submit_requirement_for_review(self, requirement_id):
-        """``POST /requirements/{id}/submit-review``，响应中的 ``reviewRound.id`` 用于提交评审结论。"""
-        return self.post("/requirements/%s/submit-review" % requirement_id)
-
     def get_requirement_context(self, requirement_id):
         """``GET /agent/requirements/{requirementId}/context``。何时调用：编写设计前拉取需求完整上下文（SKILL §6.2，通用规则 3）。"""
         return self.get("/agent/requirements/%s/context" % requirement_id)
+
+    def submit_workflow_stage_review(self, scope_type, scope_id, stage,
+                                     completion_summary=None, checklist=None,
+                                     evidence_refs=None, structured_evidence=None):
+        """提交 Requirement/Task 阶段的不可变证据评审。
+
+        ``design/split/development/verification/acceptance`` 可把节点完成说明、检查清单、
+        证据引用和结构化补充材料固化进本轮 ``stageSubmission``。评审打回后，即使底层代码或
+        TestRun 无需变化，也必须提供变化后的完成证据才能创建新轮次。
+
+        ``requirement/analysis`` 是例外：它直接绑定原生 Requirement Revision，完成说明必须先用
+        :meth:`update_requirement` 写入 Requirement Markdown/structuredJson 并生成新版本，不能随
+        submit-review body 临时附加。
+        """
+        stages = {
+            "requirement": ("analysis", "design", "split"),
+            "task": ("development", "verification", "acceptance"),
+        }
+        if scope_type not in stages:
+            raise ValueError("unsupported workflow scope type: %r" % scope_type)
+        if stage not in stages[scope_type]:
+            raise ValueError("unsupported %s workflow stage: %r" % (scope_type, stage))
+        evidence_values = (
+            completion_summary, checklist, evidence_refs, structured_evidence,
+        )
+        has_submission_evidence = any(value is not None for value in evidence_values)
+        if scope_type == "requirement" and stage == "analysis" and has_submission_evidence:
+            raise ValueError(
+                "requirement analysis completion evidence must be written to a new "
+                "Requirement version with update_requirement before submit-review"
+            )
+        resource = "requirements" if scope_type == "requirement" else "tasks"
+        body = None if not has_submission_evidence else {
+            "completionSummary": completion_summary,
+            "checklist": checklist,
+            "evidenceRefs": evidence_refs,
+            "structuredEvidence": structured_evidence,
+        }
+        return self.post(
+            "/%s/%s/stages/%s/submit-review" % (resource, scope_id, stage),
+            body,
+        )
+
+    def submit_requirement_stage_review(self, requirement_id, stage,
+                                        completion_summary=None, checklist=None,
+                                        evidence_refs=None, structured_evidence=None):
+        """提交 Requirement 的 ``analysis/design/split`` 阶段评审。"""
+        return self.submit_workflow_stage_review(
+            "requirement", requirement_id, stage,
+            completion_summary=completion_summary,
+            checklist=checklist,
+            evidence_refs=evidence_refs,
+            structured_evidence=structured_evidence,
+        )
+
+    def get_requirement_stage_review_summary(self, requirement_id, stage):
+        """读取 Requirement 阶段历史结论、当前有效状态和进入/证据门禁。"""
+        if stage not in ("analysis", "design", "split"):
+            raise ValueError("unsupported requirement workflow stage: %r" % stage)
+        return self.get(
+            "/requirements/%s/stages/%s/review-summary" % (requirement_id, stage),
+        )
+
+    def get_requirement_stage_gate(self, requirement_id, stage):
+        """读取 Requirement 阶段的前序当前有效批准门禁。"""
+        if stage not in ("analysis", "design", "split"):
+            raise ValueError("unsupported requirement workflow stage: %r" % stage)
+        return self.get(
+            "/requirements/%s/stages/%s/gate" % (requirement_id, stage),
+        )
+
+    def get_workflow_stage_review_context(self, review_round_id):
+        """读取 Requirement/Task 阶段 ReviewRound 绑定的不可变快照和贡献者。"""
+        return self.get(
+            "/review-rounds/%s/workflow-stage-context" % review_round_id,
+        )
 
     # ------------------------------------------------------------------
     # 功能点（SKILL.md §6.3）
@@ -506,7 +582,7 @@ class CollabClient(object):
 
     def create_feature(self, project_id, requirement_ids, title, summary=None, markdown="",
                        structured_json=None, acceptance_criteria_ids=None):
-        """``POST /features``。何时调用：需求确认后拆分功能点（SKILL §6.3）。"""
+        """``POST /features``。何时调用：需求设计阶段固化版本化功能点产物（SKILL §6.3）。"""
         return self.post(
             "/features",
             {
@@ -550,17 +626,8 @@ class CollabClient(object):
             },
         )
 
-    def submit_feature_stage_review(self, feature_id, stage):
-        """``POST /features/{id}/stages/{stage}/submit-review``。
-
-        服务端会固化当前阶段事实快照；响应中的 ``reviewRound.id`` 必须交给独立评审人。
-        """
-        return self.post(
-            "/features/%s/stages/%s/submit-review" % (feature_id, stage),
-        )
-
     def get_feature_stage_review_summary(self, feature_id, stage):
-        """``GET /features/{id}/stages/{stage}/review-summary``。
+        """仅审计旧 Feature 阶段历史；不得作为新六阶段主流程的放行凭证。
 
         ``latestStatus`` 是历史最新结论；流程判断必须使用 ``effectiveStatus`` 和 ``isCurrent``。
         """
@@ -569,36 +636,15 @@ class CollabClient(object):
         )
 
     def get_feature_stage_gate(self, feature_id, stage):
-        """``GET /features/{id}/stages/{stage}/gate``。查询进入该阶段的前序批准门禁。"""
+        """仅审计旧 Feature 阶段的历史门禁；不得用于领取或推进工作。"""
         return self.get(
             "/features/%s/stages/%s/gate" % (feature_id, stage),
         )
 
     def get_feature_stage_review_context(self, review_round_id):
-        """``GET /review-rounds/{id}/feature-stage-context``。独立评审前读取不可变阶段证据。"""
+        """仅审计已关闭旧 Feature Review Round 的不可变历史上下文。"""
         return self.get(
             "/review-rounds/%s/feature-stage-context" % review_round_id,
-        )
-
-    def remediate_feature_stage_issue(self, feature_id, stage, issue_id, note):
-        """声明阶段 Issue 已按当前事实快照整改，进入等待独立复核的 ``fixing`` 状态。"""
-        return self.post(
-            "/features/%s/stages/%s/issues/%s/remediate" % (feature_id, stage, issue_id),
-            {"note": note},
-        )
-
-    def verify_feature_stage_issue_remediation(self, feature_id, stage, issue_id,
-                                               remediation_id, passed, note=None):
-        """独立复核阶段 Issue 整改；复核人不能是该整改声明的贡献者。"""
-        return self.post(
-            "/features/%s/stages/%s/issues/%s/verify-remediation" % (
-                feature_id, stage, issue_id,
-            ),
-            {
-                "remediationId": remediation_id,
-                "passed": passed,
-                "note": note,
-            },
         )
 
     # ------------------------------------------------------------------
@@ -747,12 +793,20 @@ class CollabClient(object):
 
     def update_task(self, task_id, version, title=None, summary=None, markdown=None, structured_json=None,
                     goal=None, boundary=None, completion_criteria=None, test_requirements=None,
-                    deliverables=None, priority=None, change_summary=None):
-        """``PATCH /tasks/{id}``。何时调用：带 version 更新任务契约（仅 draft/changes_requested 可编辑）。"""
+                    deliverables=None, priority=None, change_summary=None, impact_areas=None,
+                    feature_ids=None, requirement_ids=None, design_doc_ids=None,
+                    contract_links=None):
+        """``PATCH /tasks/{id}``，带乐观锁更新任务契约。
+
+        仅 ``draft/changes_requested`` 可编辑。四个关系参数采用整体替换语义：传 ``None``
+        表示保留当前关系；传列表表示原子替换。``feature_ids`` 至少保留一项，另外三类可传
+        空列表清空。``contract_links`` 的单项为
+        ``{"contractBaselineId": "...", "relationType": "implements"}``。
+        """
         return self.patch(
             "/tasks/%s" % task_id,
             {
-                "version": version,
+                "expectedVersion": version,
                 "title": title,
                 "summary": summary,
                 "markdown": markdown,
@@ -764,7 +818,24 @@ class CollabClient(object):
                 "deliverables": deliverables,
                 "priority": priority,
                 "changeSummary": change_summary,
+                "impactAreas": impact_areas,
+                "featureIds": feature_ids,
+                "requirementIds": requirement_ids,
+                "designDocIds": design_doc_ids,
+                "contractLinks": contract_links,
             },
+        )
+
+    def delete_task(self, task_id, version, idempotency_key=None):
+        """``DELETE /tasks/{id}``，乐观锁软删除未执行的任务草稿。
+
+        只允许 ``draft/changes_requested``，且不能已有 ChangeSet、TestRun 或活跃租约。
+        客户端总是发送 ``Idempotency-Key``；同一请求在网络重试时可安全取得原成功结果。
+        """
+        return self.delete(
+            "/tasks/%s" % task_id,
+            {"expectedVersion": version},
+            idempotency_key=idempotency_key or str(uuid.uuid4()),
         )
 
     def list_tasks(self, project_id, status=None, requirement_id=None, feature_id=None, page=1, page_size=20):
@@ -801,8 +872,8 @@ class CollabClient(object):
     def get_work_queue(self, project_id, work_types=None, readiness=None):
         """``GET /agent/work-queue``。只返回当前 Key 有 read scope 的 Agent 执行工作。
 
-        test/acceptance 工作必须继续读取 ``item.extra.assignmentKind``；同一 ``workType``
-        同时承载 Task 级执行和 Feature 级阶段收口，不能只按工种判断下一动作。
+        六阶段执行工作读取 ``item.extra.assignmentKind``；评审工作读取 ``reviewRoundId``。
+        两者都必须核对真实目标和 ``targetStage``，不能只按工种判断动作。
         """
         return self.get(
             "/agent/work-queue",
@@ -816,7 +887,7 @@ class CollabClient(object):
     def claim_next_work(self, project_id, work_types=None, target_id=None, lease_minutes=None, note=None):
         """``POST /agent/work-queue/claim-next``。省略 work_types 时由服务端按本 Principal 权限取交集。
 
-        精确领取 test/acceptance 工作时同时传 ``work_types`` 与队列项 ``ref.id``，随后用
+        精确领取阶段工作时同时传 ``work_types`` 与队列项 ``ref.id``，随后用
         :meth:`require_work_assignment_kind` 校验响应；后端不接受 assignmentKind 请求参数。
         """
         return self.post(
@@ -831,11 +902,64 @@ class CollabClient(object):
         )
 
     @staticmethod
+    def require_review_assignment(work, review_round_id):
+        """确认 claim 响应精确绑定预期 ReviewRound，并返回原响应。
+
+        Review assignment 与六阶段执行 assignment 不能互换。绑定 Agent Identity 的 reviewer
+        未持有当前轮次的精确 assignment 时，服务端拒绝 ``submit_review``。
+        """
+        if not isinstance(work, dict):
+            raise ValueError("review work claim must be an object")
+        item = work.get("item")
+        claim = work.get("claim")
+        extra = item.get("extra") if isinstance(item, dict) else None
+        actual_round_id = extra.get("reviewRoundId") if isinstance(extra, dict) else None
+        assignment_id = claim.get("assignmentId") if isinstance(claim, dict) else None
+        if work.get("workType") != "review":
+            raise ValueError("work claim is not a review assignment")
+        if not isinstance(claim, dict) or claim.get("kind") != "assignment" or not assignment_id:
+            raise ValueError("review work claim is missing assignment receipt")
+        if actual_round_id != review_round_id:
+            raise ValueError(
+                "review assignment round mismatch: expected %s, got %s"
+                % (review_round_id, actual_round_id)
+            )
+        return work
+
+    def claim_review_assignment(self, project_id, target_id, review_round_id,
+                                lease_minutes=60, note=None):
+        """领取并校验某个 open ReviewRound 的精确评审占用。
+
+        领取后先读取轮次绑定的上下文，再调用 ``submit_review``；终态裁决成功后必须用响应中的
+        ``claim.assignmentId`` 调用 ``complete_work_assignment`` 关闭回执。
+        """
+        claimed = self.claim_next_work(
+            project_id,
+            work_types=["review"],
+            target_id=target_id,
+            lease_minutes=lease_minutes,
+            note=note,
+        )
+        try:
+            return self.require_review_assignment(claimed, review_round_id)
+        except ValueError:
+            claim = claimed.get("claim") if isinstance(claimed, dict) else None
+            assignment_id = claim.get("assignmentId") if isinstance(claim, dict) else None
+            if assignment_id:
+                try:
+                    self.release_work_assignment(assignment_id)
+                except CollabError as exc:
+                    logger.warning(
+                        "review assignment mismatch cleanup failed code=%s", exc.code,
+                    )
+            raise
+
+    @staticmethod
     def require_work_assignment_kind(work, expected_kind):
         """校验队列项或 claim 响应的 ``item.extra.assignmentKind`` 并原样返回。
 
-        支持的精确值为 ``task_test``、``verification_stage_close``、
-        ``acceptance_stage_close``、``task_complete``。校验失败时调用方仍持有原 claim 响应，
+        支持 Requirement 的 analysis/design/split 与 Task 的 development/verification/acceptance 六种
+        精确职责。校验失败时调用方仍持有原 claim 响应，
         应显式 ``release_work_assignment``，不能继续执行另一类领域命令。
         """
         if expected_kind not in WORK_ASSIGNMENT_KINDS:
@@ -853,7 +977,7 @@ class CollabClient(object):
         return work
 
     def complete_work_assignment(self, assignment_id):
-        """对应领域动作完成后确认非开发工作完成；本方法不会代替领域 workflow 命令。"""
+        """显式关闭 Review/Triage 等需回执的工作；阶段 execution 在 submit-review 成功时自动关闭。"""
         return self.post("/agent/work-queue/assignments/%s/complete" % assignment_id)
 
     def heartbeat_work_assignment(self, assignment_id, lease_minutes=60):
@@ -867,9 +991,33 @@ class CollabClient(object):
         """无法继续执行非开发工作时主动释放占用。"""
         return self.post("/agent/work-queue/assignments/%s/release" % assignment_id)
 
-    def submit_task_for_review(self, task_id):
-        """``POST /tasks/{id}/submit-review``，响应中的 ``reviewRound.id`` 用于提交评审结论。"""
-        return self.post("/tasks/%s/submit-review" % task_id)
+    def submit_task_stage_review(self, task_id, stage, completion_summary=None,
+                                 checklist=None, evidence_refs=None,
+                                 structured_evidence=None):
+        """提交 Task 的 ``development/verification/acceptance`` 阶段评审及节点完成证据。"""
+        return self.submit_workflow_stage_review(
+            "task", task_id, stage,
+            completion_summary=completion_summary,
+            checklist=checklist,
+            evidence_refs=evidence_refs,
+            structured_evidence=structured_evidence,
+        )
+
+    def get_task_stage_review_summary(self, task_id, stage):
+        """读取 Task 阶段历史结论、当前有效状态和进入/证据门禁。"""
+        if stage not in ("development", "verification", "acceptance"):
+            raise ValueError("unsupported task workflow stage: %r" % stage)
+        return self.get(
+            "/tasks/%s/stages/%s/review-summary" % (task_id, stage),
+        )
+
+    def get_task_stage_gate(self, task_id, stage):
+        """读取 Task 阶段的前序当前有效批准门禁。"""
+        if stage not in ("development", "verification", "acceptance"):
+            raise ValueError("unsupported task workflow stage: %r" % stage)
+        return self.get(
+            "/tasks/%s/stages/%s/gate" % (task_id, stage),
+        )
 
     def add_task_dependency(self, task_id, depends_on_task_id, dependency_type="blocks", description=None):
         """``POST /tasks/{id}/dependencies``。何时调用：声明任务依赖（blocks/prefers/shares_resource/data_flow）。"""
@@ -947,11 +1095,14 @@ class CollabClient(object):
         return self.get("/tasks/%s" % task_id)
 
     def get_task_gates(self, task_id):
-        """``GET /tasks/{id}/gates``。何时调用：评审、领取或完成前读取服务端逐项裁决。"""
+        """``GET /tasks/{id}/gates``。何时调用：领取任务或提交验收前读取 claim/completion 裁决。"""
         return self.get("/tasks/%s/gates" % task_id)
 
     def complete_task(self, task_id):
-        """``POST /tasks/{id}/complete``。何时调用：所有检查通过后请求服务端判定完成（通用规则 13）。
+        """``POST /tasks/{id}/complete`` 旧客户端兼容调用。
+
+        六阶段主流程不调用本方法；独立 reviewer 批准当前 Task acceptance Revision 时，
+        服务端已在同一事务内完成 Task。
 
         未满足条件时抛 InvalidStateError，details.missingConditions 列出缺口。
         """
@@ -1249,8 +1400,22 @@ class CollabClient(object):
     def get_current_review_round(self, target_type, target_id, target_stage=None):
         """``GET /review-rounds/current``。读取目标当前唯一 open Review Round。
 
-        ``target_type="feature"`` 时必须传 ``target_stage``；其他目标不得传入。
+        Requirement analysis 不传 ``target_stage``；Requirement design/split 与 Task 三阶段
+        传相应 ``target_stage``；DesignDoc/Contract 不传。Migration 043/044 后 Feature 与
+        ChangeSet 不可能存在 open ReviewRound，其历史记录只能用 ``list_reviews`` 或 Feature
+        历史审计接口读取，因此客户端在发请求前直接拒绝这两类目标。
         """
+        allowed = {
+            "requirement": (None, "design", "split"),
+            "task": ("development", "verification", "acceptance"),
+            "design_doc": (None,),
+            "contract": (None,),
+        }
+        if target_type not in allowed or target_stage not in allowed[target_type]:
+            raise ValueError(
+                "unsupported current review target/stage: %s/%s"
+                % (target_type, target_stage)
+            )
         return self.get(
             "/review-rounds/current",
             {
@@ -1261,11 +1426,13 @@ class CollabClient(object):
         )
 
     def submit_review(self, review_round_id, status, comments=None, comments_json=None):
-        """``POST /reviews``。对 ``submit-review`` 或 ChangeSet 提交返回的不可变评审轮次作出结论。
+        """``POST /reviews``。对显式阶段/文档 ``submit-review`` 返回的不可变评审轮次作出结论。
 
         :param review_round_id: 提交目标后响应中的 ``reviewRound.id``。
         :param status: commented/approved/changes_requested/rejected。
-        评审自己提交的对象会抛 SelfReviewForbiddenError。
+        绑定 Agent Identity 的 reviewer 必须先调用 ``claim_review_assignment`` 领取当前轮次；
+        终态裁决后调用 ``complete_work_assignment``。人类 Account Principal 保留直接治理权限。
+        评审自己提交的对象会被服务端拒绝。
         """
         return self.post(
             "/reviews",
@@ -1283,7 +1450,8 @@ class CollabClient(object):
     def list_reviews(self, target_type, target_id, page=1, page_size=20, target_stage=None):
         """``GET /reviews``。何时调用：读取目标对象的评审意见（打回后必读）。
 
-        ``target_type="feature"`` 时必须传 ``target_stage``；其他目标不得传入。
+        Requirement/Task 阶段历史传相应 ``target_stage``；普通文档/ChangeSet 不传。
+        Feature stage 只保留已关闭历史的审计读取。
         """
         return self.get(
             "/reviews",

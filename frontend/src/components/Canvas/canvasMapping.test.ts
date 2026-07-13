@@ -4,7 +4,7 @@ import { detailTargetFor, drawerTargetFor, entityLabel, nodeSize, toFlowNodes } 
 
 const workflow: CanvasWorkflowData = {
   phase: 'verification',
-  phaseLabel: '测试用例',
+  phaseLabel: '测试',
   detailTarget: { entityType: 'task', entityId: 'task-a', taskId: 'task-a' },
   review: {
     rounds: 4,
@@ -25,8 +25,8 @@ function syntheticNode(overrides: Partial<CanvasNodeDto> = {}): CanvasNodeDto {
   return {
     id: 'node-verification-a',
     entityType: 'verification_phase',
-    entityId: 'feature-a',
-    label: '优惠券支付功能点',
+    entityId: 'task-a',
+    label: 'TASK-7 结算校验',
     status: 'testing',
     position: { x: 10, y: 20 },
     workflow,
@@ -34,96 +34,114 @@ function syntheticNode(overrides: Partial<CanvasNodeDto> = {}): CanvasNodeDto {
   };
 }
 
-describe('workflow canvas mapping', () => {
-  it('keeps the synthetic visual identity while resolving its feature aggregate detail target', () => {
+describe('six-stage workflow canvas mapping', () => {
+  it('keeps the synthetic visual identity while trusting the server task detail target', () => {
     const [node] = toFlowNodes([syntheticNode()]);
 
     expect(node.data.entityType).toBe('verification_phase');
-    expect(node.data.entityId).toBe('feature-a');
-    expect(node.data.phaseLabel).toBe('测试用例');
+    expect(node.data.entityId).toBe('task-a');
+    expect(node.data.phaseLabel).toBe('测试');
     expect(node.data.review).toEqual(workflow.review);
-    expect(node.data.review?.effectiveStatus).toBe('stale');
-    expect(node.data.review?.isCurrent).toBe(false);
     expect(node.data.metrics).toEqual(workflow.metrics);
     expect(node.data.workers).toEqual(workflow.workers);
     expect(detailTargetFor(node.data)).toEqual({
-      entityType: 'feature',
-      entityId: 'feature-a',
+      entityType: 'task',
+      entityId: 'task-a',
+      taskId: 'task-a',
     });
-    expect(drawerTargetFor(node.data)).toMatchObject({
-      entityType: 'feature',
-      entityId: 'feature-a',
-      featureId: 'feature-a',
-      reviewStage: 'verification',
-    });
-    expect(drawerTargetFor(node.data).taskId).toBeUndefined();
-  });
-
-  it.each([
-    ['development', 'development_phase'],
-    ['verification', 'verification_phase'],
-    ['acceptance', 'acceptance_phase'],
-  ] as const)('uses one Feature + %s target for both pointer and keyboard paths', (phase, entityType) => {
-    const [node] = toFlowNodes([syntheticNode({
-      entityType,
-      workflow: {
-        ...workflow,
-        phase,
-        phaseLabel: phase,
-        detailTarget: { entityType: 'task', entityId: `first-${phase}-task`, taskId: `first-${phase}-task` },
-      },
-    })]);
-
     expect(drawerTargetFor(node.data)).toEqual({
-      entityType: 'feature',
-      entityId: 'feature-a',
-      featureId: 'feature-a',
-      reviewStage: phase,
-      label: '优惠券支付功能点',
+      entityType: 'task',
+      entityId: 'task-a',
+      taskId: 'task-a',
+      workflowStage: 'verification',
+      label: 'TASK-7 结算校验',
       status: 'testing',
     });
   });
 
-  it('carries every folded design gate from the requirement node into its Drawer target', () => {
-    const designGates = [{
-      featureId: 'feature-a',
-      featureSeq: 7,
-      featureTitle: '优惠券支付功能点',
-      status: 'design_approved',
-      review: {
-        rounds: 1,
-        latestRound: 1,
-        latestStatus: 'approved',
-        effectiveStatus: 'approved',
-        isCurrent: true,
-      },
-      designs: 2,
-      contracts: 3,
-    }];
+  it.each([
+    ['development', 'task'],
+    ['development', 'development_phase'],
+    ['verification', 'verification_phase'],
+    ['acceptance', 'acceptance_phase'],
+  ] as const)('opens the explicit Task for %s nodes rendered as %s', (phase, entityType) => {
+    const taskId = `task-${entityType}`;
     const [node] = toFlowNodes([syntheticNode({
-      id: 'requirement-a',
-      entityType: 'requirement',
-      entityId: 'requirement-a',
-      label: '优惠券需求',
+      entityType,
+      entityId: taskId,
       workflow: {
         ...workflow,
-        phase: 'requirement',
-        phaseLabel: '需求与方案设计',
+        phase,
+        phaseLabel: phase,
+        detailTarget: { entityType: 'task', entityId: taskId },
+      },
+    })]);
+
+    expect(drawerTargetFor(node.data)).toEqual({
+      entityType: 'task',
+      entityId: taskId,
+      taskId,
+      workflowStage: phase,
+      label: 'TASK-7 结算校验',
+      status: 'testing',
+    });
+  });
+
+  it.each([
+    ['requirement_analysis_phase', 'analysis', '需求分析'],
+    ['requirement_design_phase', 'design', '需求设计'],
+    ['task_split_phase', 'split', '任务拆分'],
+  ] as const)('maps %s to the Requirement fact for the %s phase', (entityType, phase, label) => {
+    const designGates = phase === 'design' ? [{
+      featureId: 'feature-a',
+      featureSeq: 3,
+      featureTitle: '支付确认',
+      status: 'ready',
+      review: { rounds: 0, latestRound: null, latestStatus: null },
+      designs: 1,
+      contracts: 1,
+    }] : undefined;
+    const [node] = toFlowNodes([syntheticNode({
+      entityType,
+      entityId: 'requirement-a',
+      workflow: {
+        ...workflow,
+        phase,
+        phaseLabel: label,
         detailTarget: { entityType: 'requirement', entityId: 'requirement-a' },
         designGates,
       },
     })]);
 
-    expect(drawerTargetFor(node.data)).toEqual({
+    expect(entityLabel(entityType)).toBe(label);
+    expect(drawerTargetFor(node.data)).toMatchObject({
       entityType: 'requirement',
       entityId: 'requirement-a',
-      label: '优惠券需求',
-      status: 'testing',
-      designGates,
+      workflowStage: phase,
+      ...(designGates ? { designArtifacts: designGates } : {}),
     });
   });
 
-  it('supports the flattened wire fields and never requests a synthetic detail API', () => {
+  it('opens a Feature artifact projection without a stage review context', () => {
+    const [node] = toFlowNodes([syntheticNode({
+      entityType: 'feature',
+      entityId: 'feature-a',
+      workflow: {
+        ...workflow,
+        phase: 'verification',
+        detailTarget: { entityType: 'feature', entityId: 'feature-a' },
+      },
+    })]);
+
+    expect(drawerTargetFor(node.data)).toEqual({
+      entityType: 'feature',
+      entityId: 'feature-a',
+      label: node.data.label,
+      status: node.data.status,
+    });
+  });
+
+  it('supports flattened wire fields and never requests a synthetic detail API', () => {
     const [node] = toFlowNodes([syntheticNode({
       workflow: undefined,
       phase: workflow.phase,
@@ -134,21 +152,16 @@ describe('workflow canvas mapping', () => {
       workers: workflow.workers,
     })]);
 
-    expect(detailTargetFor(node.data)).toEqual({ entityType: 'feature', entityId: 'feature-a' });
+    expect(detailTargetFor(node.data)).toEqual({ entityType: 'task', entityId: 'task-a', taskId: 'task-a' });
     expect(node.data.phase).toBe('verification');
   });
 
-  it('falls back to ordinary entity details and allocates stable workflow dimensions', () => {
-    const [node] = toFlowNodes([syntheticNode({
-      entityType: 'feature',
-      entityId: 'feature-a',
-      workflow: undefined,
-    })]);
-    expect(detailTargetFor(node.data)).toEqual({ entityType: 'feature', entityId: 'feature-a' });
-    expect(nodeSize('feature')).toEqual({ width: 240, height: 272 });
-    expect(nodeSize('development_phase')).toEqual({ width: 304, height: 272 });
+  it('allocates stable office dimensions to real Task and synthetic phase nodes', () => {
+    expect(nodeSize('task')).toEqual({ width: 304, height: 272 });
+    expect(nodeSize('requirement_analysis_phase')).toEqual({ width: 240, height: 272 });
+    expect(nodeSize('requirement_design_phase')).toEqual({ width: 240, height: 272 });
+    expect(nodeSize('task_split_phase')).toEqual({ width: 240, height: 272 });
     expect(nodeSize('verification_phase')).toEqual({ width: 304, height: 272 });
-    expect(nodeSize('requirement')).toEqual({ width: 240, height: 272 });
-    expect(entityLabel('acceptance_phase')).toBe('完整验收');
+    expect(entityLabel('acceptance_phase')).toBe('验收');
   });
 });

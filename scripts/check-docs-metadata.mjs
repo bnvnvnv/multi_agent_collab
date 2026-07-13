@@ -75,8 +75,8 @@ const inventoryPaths = [canonicalAgentPath, ...docsFiles].sort(comparePaths);
 
 const manifest = {
   name: 'multi_agent_collab_system_docs',
-  version: 'v0.3',
-  generated_at: '2026-07-12',
+  version: 'v0.4',
+  generated_at: '2026-07-13',
   description: '多 Agent 协作开发系统完整工程文档包',
   maintenance_note: '由 scripts/check-docs-metadata.mjs 从仓库根 AGENTS.md 与 docs/spec 目录确定性生成；CI 使用 npm run check:docs 校验，更新时运行 npm run check:docs -- --write。',
   start_files: expectedStartFiles,

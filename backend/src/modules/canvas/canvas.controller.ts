@@ -51,10 +51,17 @@ const CANVAS_ENTITY_TYPES = new Set([
   'decision',
   'repository',
   'impact_area',
+  'requirement_analysis_phase',
+  'requirement_design_phase',
+  'task_split_phase',
   'development_phase',
   'verification_phase',
   'acceptance_phase',
 ]);
+const WORKFLOW_FOCUS_ALIASES: Readonly<Record<string, string>> = {
+  requirement: 'requirement_analysis_phase',
+  development_phase: 'task',
+};
 
 function parseNodeLimit(value: unknown): number {
   if (value === undefined) return DEFAULT_NODE_LIMIT;
@@ -83,7 +90,10 @@ function parseFocus(
   }
   const parsedId = z.string().uuid().safeParse(entityIdValue);
   if (!parsedId.success) throw Errors.validation('focusEntityId 必须是 UUID');
-  return { entityType: entityTypeValue, entityId: parsedId.data };
+  return {
+    entityType: WORKFLOW_FOCUS_ALIASES[entityTypeValue] ?? entityTypeValue,
+    entityId: parsedId.data,
+  };
 }
 
 function toCanvasView(r: Record<string, unknown>) {

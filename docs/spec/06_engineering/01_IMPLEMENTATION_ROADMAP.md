@@ -72,7 +72,7 @@ Phase 6 工程化验收
 - submit changeset；
 - submit test case；
 - submit test run；
-- complete task；
+- acceptance 独立批准时原子完成 Task；
 - Issue 自动生成；
 - 状态自动计算；
 - Context Package；

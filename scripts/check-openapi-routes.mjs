@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import process from 'node:process';
+import { expandControlledWorkflowStageRoute } from './openapi-route-expansion.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const backendSource = path.join(root, 'backend', 'src');
@@ -53,7 +54,16 @@ function runtimeOperations() {
 
   for (const file of files) {
     const sourceText = fs.readFileSync(file, 'utf8');
+    const relativeFile = path.relative(root, file);
     const sourceFile = ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const enclosingFunctionName = (node) => {
+      let current = node.parent;
+      while (current) {
+        if (ts.isFunctionDeclaration(current) && current.name) return current.name.text;
+        current = current.parent;
+      }
+      return null;
+    };
     const visit = (node) => {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
         const method = node.expression.name.text.toLowerCase();
@@ -62,14 +72,38 @@ function runtimeOperations() {
           && (receiver.text === 'app' || receiver.text.endsWith('Router'));
         if (isExpressRouter && httpMethods.has(method)) {
           const routeArgument = node.arguments[0];
-          if (!routeArgument || !ts.isStringLiteralLike(routeArgument)) {
+          if (routeArgument && ts.isTemplateExpression(routeArgument)) {
+            const span = routeArgument.templateSpans.length === 1 ? routeArgument.templateSpans[0] : null;
+            const expanded = span && ts.isIdentifier(span.expression)
+              ? expandControlledWorkflowStageRoute({
+                relativeFile,
+                receiverName: receiver.text,
+                enclosingFunctionName: enclosingFunctionName(node),
+                expressionName: span.expression.text,
+                templateHead: routeArgument.head.text,
+                suffix: span.literal.text,
+                method,
+                sourceText,
+              })
+              : null;
+            if (expanded) {
+              const location = sourceFile.getLineAndCharacterOfPosition(routeArgument.getStart(sourceFile));
+              const source = `${relativeFile}:${location.line + 1}`;
+              for (const route of expanded) {
+                addUniqueOperation(operations, `${method.toUpperCase()} ${normalizePath(route)}`, source, errors, 'runtime');
+              }
+            } else {
+              const location = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+              errors.push(`runtime route must use a static string: ${relativeFile}:${location.line + 1}`);
+            }
+          } else if (!routeArgument || !ts.isStringLiteralLike(routeArgument)) {
             const location = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
             errors.push(
-              `runtime route must use a static string: ${path.relative(root, file)}:${location.line + 1}`,
+              `runtime route must use a static string: ${relativeFile}:${location.line + 1}`,
             );
           } else {
             const location = sourceFile.getLineAndCharacterOfPosition(routeArgument.getStart(sourceFile));
-            const source = `${path.relative(root, file)}:${location.line + 1}`;
+            const source = `${relativeFile}:${location.line + 1}`;
             if (/^\/internal(?:\/|$)/.test(routeArgument.text)) {
               ts.forEachChild(node, visit);
               return;

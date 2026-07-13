@@ -1,16 +1,15 @@
 import crypto from 'node:crypto';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/setup.js';
 import { getPool, withTransaction } from '../../database/db.js';
 import type { AuthContext } from '../../common/auth.js';
 import {
-  approveFeatureStage,
+  approveWorkflowStage,
   prepareInProgressTask,
   registerMember,
   submitChangeset,
-  submitReviewDecision,
   type Actor,
 } from '../../test/helpers.js';
 import { requiredCaseLatestRuns } from '../changeset/delivery-status.js';
@@ -27,6 +26,7 @@ let runnerAuth: { Authorization: string };
 let runnerId: string;
 let reviewer: Actor;
 let tester: Actor;
+let stageReviewer: Actor;
 let privateKey: crypto.KeyObject;
 let wrongPrivateKey: crypto.KeyObject;
 const keyId = 'runner-signing-v1';
@@ -50,6 +50,7 @@ beforeAll(async () => {
   };
   reviewer = await registerMember(app, projectId, 'runner-reviewer', 'reviewer');
   tester = await registerMember(app, projectId, 'runner-tester', 'tester');
+  stageReviewer = await registerMember(app, projectId, 'runner-stage-reviewer', 'reviewer');
   const pair = crypto.generateKeyPairSync('ed25519');
   privateKey = pair.privateKey;
   wrongPrivateKey = crypto.generateKeyPairSync('ed25519').privateKey;
@@ -78,6 +79,14 @@ beforeAll(async () => {
 });
 
 afterAll(destroyTestApp);
+
+afterEach(async () => {
+  await getPool().query(
+    `UPDATE runner_jobs
+        SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
+      WHERE status IN ('queued', 'claimed')`,
+  );
+});
 
 function sha(char: string): string {
   return char.repeat(40);
@@ -146,8 +155,7 @@ function signedBody(payload: Record<string, unknown>, signer = privateKey) {
 
 async function createQueuedAcceptanceStageGateFixture(label: string) {
   const prepared = await createVerifiedChangeset({ ciRequired: false });
-  await submitReviewDecision(app, reviewer, prepared.changeset.reviewRound.id, 'approved');
-  await approveFeatureStage(app, reviewer, prepared.feature.id, 'development');
+  await approveWorkflowStage(app, stageReviewer, 'task', prepared.task.id, 'development');
   const testCaseResponse = await request(app)
     .post(`/api/v1/tasks/${prepared.task.id}/test-cases`)
     .set(tester.auth)
@@ -215,9 +223,11 @@ async function createQueuedAcceptanceStageGateFixture(label: string) {
 
 async function invalidateDevelopmentStageEvidence(changesetId: string) {
   const changed = await getPool().query(
-    `UPDATE changesets
-        SET review_status = 'changes_requested', updated_at = now()
-      WHERE id = $1 RETURNING id`,
+    `UPDATE projects project
+        SET ci_required = true, updated_at = now()
+       FROM changesets changeset
+      WHERE changeset.id = $1 AND changeset.project_id = project.id
+      RETURNING project.id`,
     [changesetId],
   );
   if (changed.rowCount !== 1) throw new Error(`ChangeSet 不存在: ${changesetId}`);
@@ -626,7 +636,7 @@ describe('Acceptance Runner stage gate rechecks', () => {
       .set(runnerAuth)
       .set('X-Runner-Job-Nonce', claimed.body.nonce);
     expect(credentials.status).toBe(409);
-    expect(credentials.body.code).toBe('FEATURE_STAGE_GATE_BLOCKED');
+    expect(credentials.body.code).toBe('WORKFLOW_STAGE_GATE_BLOCKED');
     const issuances = await getPool().query(
       `SELECT count(*)::int AS count FROM runner_job_credential_issuances WHERE job_id = $1`,
       [claimed.body.id],
@@ -646,7 +656,7 @@ describe('Acceptance Runner stage gate rechecks', () => {
       .set(runnerAuth)
       .send(signedBody(acceptancePayloadFor(claimed.body)));
     expect(completed.status).toBe(409);
-    expect(completed.body.code).toBe('FEATURE_STAGE_GATE_BLOCKED');
+    expect(completed.body.code).toBe('WORKFLOW_STAGE_GATE_BLOCKED');
     const persisted = (
       await getPool().query(
         `SELECT status, attestation_id FROM runner_jobs WHERE id = $1`,
@@ -700,9 +710,8 @@ describe('Acceptance Runner stage gate rechecks', () => {
 
 describe('Acceptance Attestation', () => {
   it('普通 machineEvidence 是 legacy_untrusted；Acceptance Job 生成的 TestRun 才算机器证据', async () => {
-    const { changeset, task, feature, contract, commitSha } = await createVerifiedChangeset({ ciRequired: false });
-    await submitReviewDecision(app, reviewer, changeset.reviewRound.id, 'approved');
-    await approveFeatureStage(app, reviewer, feature.id, 'development');
+    const { changeset, task, contract, commitSha } = await createVerifiedChangeset({ ciRequired: false });
+    await approveWorkflowStage(app, stageReviewer, 'task', task.id, 'development');
     const testCase = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-cases`)
       .set(tester.auth)

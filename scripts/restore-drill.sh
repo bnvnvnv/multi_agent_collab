@@ -174,6 +174,7 @@ sha256_stdin() {
 
 expected_head="$(manifest_value migration_head)"
 expected_inventory_sha256="$(manifest_value source_inventory_sha256)"
+manifest_version="$(manifest_value manifest_version)"
 [[ -n "$expected_head" ]] || die 'Manifest 缺少 migration_head'
 
 critical_tables=(
@@ -181,6 +182,11 @@ critical_tables=(
   changesets test_runs reviews issues timeline_events audit_logs event_outbox
   canvas_views canvas_nodes canvas_edges schema_migrations
 )
+if [[ "$manifest_version" == '3' ]]; then
+  critical_tables+=(
+    review_rounds work_assignments workflow_stage_revisions workflow_stage_revision_bases
+  )
+fi
 declare -A actual_counts=()
 for table in "${critical_tables[@]}"; do
   exists="$(psql_scalar "$target_db" "SELECT CASE WHEN to_regclass('public.${table}') IS NULL THEN 0 ELSE 1 END")"
@@ -254,9 +260,40 @@ invalid_business_links="$(psql_scalar "$target_db" '
 [[ "$invalid_business_links" == '0' ]] || \
   die "发现跨项目或孤立的关键业务关联: $invalid_business_links"
 
+invalid_workflow_links='0'
+if [[ "$manifest_version" == '3' ]]; then
+  invalid_workflow_links="$(psql_scalar "$target_db" '
+    SELECT
+      (SELECT count(*) FROM workflow_stage_revisions revision
+        LEFT JOIN requirements requirement
+          ON revision.scope_type = '\''requirement'\'' AND requirement.id = revision.scope_id
+        LEFT JOIN tasks task
+          ON revision.scope_type = '\''task'\'' AND task.id = revision.scope_id
+        WHERE (revision.scope_type = '\''requirement'\''
+                 AND (requirement.id IS NULL OR requirement.project_id <> revision.project_id))
+           OR (revision.scope_type = '\''task'\''
+                 AND (task.id IS NULL OR task.project_id <> revision.project_id))
+           OR revision.scope_type NOT IN ('\''requirement'\'', '\''task'\'')) +
+      (SELECT count(*) FROM review_rounds round
+        LEFT JOIN workflow_stage_revisions revision ON revision.id = round.revision_id
+        WHERE round.target_type IN ('\''requirement'\'', '\''task'\'')
+          AND round.target_stage IS NOT NULL
+          AND (revision.id IS NULL
+            OR revision.scope_type <> round.target_type
+            OR revision.scope_id <> round.target_id
+            OR revision.stage <> round.target_stage)) +
+      (SELECT count(*) FROM workflow_stage_revision_bases basis
+        LEFT JOIN workflow_stage_revisions revision ON revision.id = basis.revision_id
+        LEFT JOIN review_rounds round ON round.id = basis.basis_review_round_id
+        WHERE revision.id IS NULL OR round.id IS NULL OR round.status <> '\''approved'\'')')"
+  [[ "$invalid_workflow_links" == '0' ]] || \
+    die "发现损坏的六阶段 Revision/Review 基础链: $invalid_workflow_links"
+fi
+
 printf 'DRILL_SCHEMA_MIGRATIONS=%s\n' "$migration_count"
 printf 'DRILL_INVENTORY_SHA256=%s\n' "$actual_inventory_sha256"
 printf 'DRILL_DOCUMENT_VERSION_ERRORS=%s\n' "$invalid_document_versions"
 printf 'DRILL_BUSINESS_LINK_ERRORS=%s\n' "$invalid_business_links"
+printf 'DRILL_WORKFLOW_LINK_ERRORS=%s\n' "$invalid_workflow_links"
 printf 'RESTORE_DRILL_OK=%s\n' "$target_db"
 printf '恢复演练通过；临时数据库将在退出时删除\n'

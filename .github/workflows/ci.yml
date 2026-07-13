@@ -77,7 +77,7 @@ jobs:
           set -euo pipefail
           output="$(npm run check:openapi)"
           printf '%s\n' "$output"
-          expected='OpenAPI route coverage passed: runtime=156, documented=156, operationIds=156'
+          expected='OpenAPI route coverage passed: runtime=168, documented=168, operationIds=168'
           if ! grep -Fqx "$expected" <<<"$output"; then
             printf 'Expected exact OpenAPI baseline: %s\n' "$expected" >&2
             exit 1

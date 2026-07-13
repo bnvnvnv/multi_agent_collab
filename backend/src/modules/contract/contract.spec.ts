@@ -7,7 +7,6 @@ import {
   registerMember,
   createRequirement,
   approveRequirement,
-  approveFeatureStage,
   createFeature,
   createDesignDoc,
   createContract,
@@ -28,14 +27,68 @@ afterAll(destroyTestApp);
 /** 准备一个挂在功能点上的设计文档。 */
 async function prepareDesign(title: string) {
   const requirement = await createRequirement(app, projectId, `${title}-需求`);
-  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
   await approveRequirement(app, reviewer, requirement.id);
-  await approveFeatureStage(app, reviewer, feature.id, 'feature');
+  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
   const design = await createDesignDoc(app, projectId, [feature.id], `${title}-设计`);
   return { requirement, feature, design };
 }
 
 describe('契约：独立评审、不可变 Revision 与 Baseline freeze', () => {
+  it('需求分析批准失效后阻止关联 Contract 的创建、修改、提交和冻结', async () => {
+    const { requirement, design } = await prepareDesign('契约阶段门禁');
+    const existing = await createContract(app, projectId, design.id, '失效前契约');
+    await getPool().query(
+      `WITH current_requirement AS (
+         SELECT * FROM requirements WHERE id = $1
+       ), revision AS (
+         INSERT INTO requirement_versions
+           (requirement_id, version, title, summary, markdown_snapshot, structured_json_snapshot,
+            change_summary, created_by_account_id, created_by_api_key_id, created_by_agent_id)
+         SELECT id, 2, title, '需求分析发生变化', markdown, structured_json,
+                '测试 Contract 前序批准失效', created_by_account_id, created_by_api_key_id, created_by_agent_id
+           FROM current_requirement
+       )
+       UPDATE requirements SET version = 2, summary = '需求分析发生变化', status = 'draft', updated_at = now()
+        WHERE id = $1`,
+      [requirement.id],
+    );
+
+    const createBlocked = await request(app).post('/api/v1/contracts').set(DEV_AUTH).send({
+      projectId,
+      designDocId: design.id,
+      contractType: 'api',
+      name: '不应创建的契约',
+      schemaJson: {},
+    });
+    expect(createBlocked.status).toBe(409);
+    expect(createBlocked.body.code).toBe('WORKFLOW_STAGE_GATE_BLOCKED');
+
+    const patchBlocked = await request(app)
+      .patch(`/api/v1/contracts/${existing.id}`)
+      .set(DEV_AUTH)
+      .send({ expectedVersion: existing.version, markdown: '# blocked' });
+    expect(patchBlocked.status).toBe(409);
+    expect(patchBlocked.body.code).toBe('WORKFLOW_STAGE_GATE_BLOCKED');
+
+    const submitBlocked = await request(app)
+      .post(`/api/v1/contracts/${existing.id}/submit-review`)
+      .set(DEV_AUTH);
+    expect(submitBlocked.status).toBe(409);
+    expect(submitBlocked.body.code).toBe('WORKFLOW_STAGE_GATE_BLOCKED');
+
+    await getPool().query(`UPDATE contracts SET status = 'approved' WHERE id = $1`, [existing.id]);
+    const freezeBlocked = await request(app)
+      .post(`/api/v1/contracts/${existing.id}/freeze`)
+      .set(DEV_AUTH);
+    expect(freezeBlocked.status).toBe(409);
+    expect(freezeBlocked.body.code).toBe('WORKFLOW_STAGE_GATE_BLOCKED');
+    expect(freezeBlocked.body.details).toMatchObject({
+      featureIds: [expect.any(String)],
+      requirementIds: [requirement.id],
+      blockedRequirementIds: [requirement.id],
+    });
+  });
+
   it('五种 contractType 均可创建，非法类型 400', async () => {
     const { design } = await prepareDesign('五类');
     for (const contractType of ['api', 'data', 'page', 'job', 'integration']) {

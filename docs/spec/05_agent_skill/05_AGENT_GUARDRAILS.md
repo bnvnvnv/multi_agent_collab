@@ -1,6 +1,6 @@
 # Agent Guardrails
 
-> 版本：v0.3
+> 版本：v0.4
 
 ## 1. 禁止跳过事实源
 
@@ -48,7 +48,9 @@ Agent 只能访问 Key 有权限的项目。
 
 ## 10. 禁止自审自测
 
-Agent 不得测试或评审自己（按项目配置的 account/api_key/agent 隔离粒度判断）提交的 ChangeSet/文档 Revision，服务端将拒绝（SELF_REVIEW_FORBIDDEN）。发现 Review Round 的提交人是自己，必须交由其他 Agent 或人工处理。
+Agent 不得测试自己提交的 ChangeSet，也不得评审包含自己贡献的 Task development 或文档 Revision（按项目
+配置的 account/api_key/agent 隔离粒度判断），服务端将拒绝（SELF_REVIEW_FORBIDDEN）。ChangeSet 不单独创建
+ReviewRound；发现 Task development ReviewRound 的 contributors 包含自己时，必须交由其他 Agent 或人工处理。
 
 ## 11. API Key 只能出现在 Authorization 头
 
@@ -70,31 +72,37 @@ get_next_actions(task_id)
 
 ## 14. 禁止复用失效的阶段批准
 
-`latestStatus=approved` 只表示历史最新轮次曾批准。Agent 在进入下一阶段或调用 `complete_task` 前，
+`latestStatus=approved` 只表示历史最新轮次曾批准。Agent 在进入下一阶段或确认 Task 完成前，
 必须读取阶段摘要并确认 `isCurrent=true` 且 `effectiveStatus=approved`。证据 hash、前序批准链或关键事实
 变化后，旧批准视为 stale，必须基于当前事实重新提交阶段评审。
 
-## 15. 禁止把阶段整改复核当作阶段批准
+## 15. 禁止用整改或回执恢复旧批准
 
-`verify_feature_stage_issue_remediation(..., passed=True)` 只证明某次整改快照已被独立复核，并把 Issue
-置为 verified；它不会恢复旧 Review Round。贡献者必须在原 Feature/stage 上重新
-`submit_feature_stage_review`，等待新的独立批准。打回和多轮评审不得生成额外主画布节点。
+Issue 的 resolve/verify/close 和 assignment complete 都不能恢复旧 ReviewRound。打回后必须在原
+Requirement/Task + stage 上修复事实，生成新 Revision 并重新提交阶段评审，等待新的独立批准。打回和
+多轮评审不得生成额外主画布节点。
 
-## 16. 禁止混用工作池回执
+非 analysis 阶段允许用变化后的 `completionSummary/checklist/evidenceRefs/structuredEvidence` 补充本节点
+完成材料，但它们不能伪造或替代 ChangeSet、TestRun、Contract、Completion Gate 等服务端事实。
+Requirement analysis 不接受临时节点完成证据；必须先更新 Requirement Markdown/structuredJson 并生成新版本。
 
-test/acceptance 工作必须校验 `item.extra.assignmentKind` 的精确值。`task_test` 不能提交 Feature 阶段评审；
-两个 `stage_close` 只负责创建对应 Review Round，完成 assignment 不表示评审通过；`task_complete` 只能在
-acceptance 摘要 current/approved 后逐 Task 领取，并按 `complete_task → complete_work_assignment` 顺序执行。
+## 16. 禁止混用工作池目标和回执
+
+领取后必须核对结构化 `scopeType + scopeId + stage`：Requirement 只允许 analysis/design/split，Task 只允许
+development/verification/acceptance。执行 assignment 与 review assignment 不能互换；execution assignment
+在阶段提交成功时自动完成，但不表示评审通过。Task acceptance 执行者只负责提交 Revision；独立 reviewer 批准时由服务端
+原子完成 Task，不得再要求 `complete_task`。
 任何 assignment 回执都不能替代领域 workflow command 或独立 reviewer 结论。
 
 ## 17. 禁止把历史回执当作业务证据
 
 阶段 readiness 以服务端领域 evidence 为事实源。`PRIOR_WORK_ASSIGNMENT_ACTIVE` 只说明前序 assignment 的
-有效租约仍占用当前链路；应由持有人在领域动作完成后 complete，无法继续时 release，异常退出则等待过期。
+有效租约仍占用当前链路；阶段 execution 在对应 submit-review 成功时原子完成，Review/Triage 在领域动作后
+显式 complete，无法继续时 release，异常退出则等待过期。
 占用解除后按当前 evidence 重新开放，不要求历史 assignment 曾为 completed，也不得伪造回执来推动阶段。
 
 ## 18. 禁止只信项目自定义提示词
 
-领取响应中的 `item.extra.assignmentKind` 是 test/acceptance 职责真源。项目自定义模板应保留
-`{{instructions}}`；遗漏时 runtime 会在末尾追加服务端生成的“系统强制执行步骤”，不能静默删除四类安全
-流程。Agent 必须校验结构化字段，即使 prompt 标题、顺序或文字与其不一致也不得执行错误领域命令。
+领取响应中的真实 scope/stage/target 是职责真源。项目自定义模板应保留 `{{instructions}}`；遗漏时 runtime
+会在末尾追加服务端生成的“系统强制执行步骤”，不能静默删除阶段安全流程。Agent 必须校验结构化字段，
+即使 prompt 标题、顺序或文字与其不一致也不得执行错误领域命令。

@@ -41,10 +41,10 @@
 |---|---|---|---|
 | project_contains | project | 任意对象 | 项目包含 |
 | requirement_relates_repository | requirement | repository | 需求关联仓库 |
-| requirement_has_feature | requirement | feature | 需求拆分出功能点 |
-| feature_has_design | feature | design_doc | 功能点设计 |
+| requirement_has_feature | requirement | feature | 需求设计产出功能点 |
+| feature_has_design | feature | design_doc | 功能点关联设计依据 |
 | design_defines_contract | design_doc | contract | 设计定义契约 |
-| feature_has_task | feature | task | 功能点拆分任务 |
+| feature_has_task | feature | task | 任务覆盖并实现功能点 |
 | task_implements_contract | task | contract | 任务实现契约 |
 | task_declares_impact | task | impact_area | 任务影响范围 |
 | task_depends_on_task | task | task | 任务依赖（含依赖子类型，见下） |
@@ -76,25 +76,29 @@ Canonical graph 是完整事实源，必须保留所有事实对象和关系。�
 ```text
 Requirement
   ├── Repository
-  ├── Feature A
-  │   ├── DesignDoc A
+  ├── Analysis Revision + Review
+  ├── Design Revision + Review
+  │   ├── DesignDoc
   │   │   ├── APIContract
   │   │   └── DataContract
-  │   ├── Task A1
-  │   │   ├── ImpactArea
-  │   │   ├── ChangeSet
-  │   │   │   └── Commit
-  │   │   ├── TestCase
-  │   │   │   └── TestRun
-  │   │   ├── Review
-  │   │   └── Issue
-  │   └── Task A2
-  └── Feature B
+  │   ├── Feature A
+  │   └── Feature B
+  └── Split Revision + Review
+      ├── Task A1
+      │   ├── ImpactArea
+      │   ├── ChangeSet
+      │   │   └── Commit
+      │   ├── TestCase
+      │   │   └── TestRun
+      │   ├── Review
+      │   └── Issue
+      └── Task A2
 ```
 
-上图中的 Task 是 TaskContract/Agent 执行契约，不是界面主面板中的功能点。一个 Feature 可以关联多个
-TaskContract；设计、开发、测试、评审、验收、分诊和拆分等工作对 Agent 都是可执行工作项，但不因此
-成为主流程的业务节点。
+Feature 是需求设计阶段固化的版本化、结构化功能清单。它用于表达产品能力、验收口径以及 Task 覆盖
+关系，但不是主画布节点。Task 是任务拆分阶段产出的真实开发任务，一个 Task 可以覆盖一个或多个 Feature，
+一个 Feature 也可以由多个 Task 共同实现。需求分析、需求设计、任务拆分、开发、测试、验收和对抗评审
+对 Agent 都是可领取的执行工作；Agent Assignment/Lease 只是执行占用，不额外生成主画布节点。
 
 ## 5. 图谱投影视图
 
@@ -103,71 +107,73 @@ TaskContract；设计、开发、测试、评审、验收、分诊和拆分等�
 
 ### 5.1 单需求主流程投影
 
-默认产品画布固定展示：
+默认产品画布固定展示六个阶段：
 
 ```text
-需求与方案设计 -> 功能点 -> 编码实现 -> 测试用例 -> 完整验收
+需求分析 -> 需求设计 -> 任务拆分 -> 开发任务 A -> 测试 A -> 验收 A
+                                 ├-> 开发任务 B -> 测试 B -> 验收 B
+                                 └-> ...
 ```
 
 投影规则：
 
-- 每个 Requirement 只生成一个“需求与方案设计”根节点；该节点聚合 Requirement 分析/评审和所属
-  Feature 的方案设计 Gate，不把每份 DesignDoc 或每轮 design Review 展开为主流程节点；
-- 每个 Feature 生成一条横向泳道，包含 Feature 和三个合成交付阶段节点；
-- 合成节点类型只包括 `development_phase`、`verification_phase`、`acceptance_phase`；`design_phase`
-  不再物化为可见节点，底层 `design` Stage、DesignDoc、Contract、Revision、ReviewRound 和 Gate 仍是
-  canonical facts；
-- 对含 N 个 Feature 的单需求画布，可见节点数必须为 `1 + 4N`，`workflow_next` 边数必须为 `4N`；
-- 每个 Feature 与自己的编码、测试、验收节点严格一对一，禁止跨 Feature 共用交付节点；
-- 每个功能点恰好一个“测试用例”阶段节点，该节点可聚合任意数量 TestCase 和 TestRun；
-- TaskContract、ImpactArea、Contract、ChangeSet、Commit、TestCase、TestRun、Review、Issue、
-  ChangeRequest 和 Decision 不独立出现在主流程画布；
-- 每个阶段节点携带 `detailTarget`、评审轮次摘要、关键计数、Agent 工位摘要和未关闭 Issue 摘要；根节点
-  详情必须能查看各 Feature 的 design Gate，编码节点必须能说明其前置 design Gate 是否满足；
-- 阶段状态由服务端基于完整 canonical facts 聚合，前端不得依据懒加载子集计算；
-- `feature`、`development_phase`、`verification_phase` 和 `acceptance_phase` 只有在本阶段 Review
-  `effectiveStatus=approved` 且 `isCurrent=true` 时才能投影为 `done`/green；本阶段证据齐全但尚无当前
-  有效批准时投影为 `ready`，最新轮次 open 时为 `reviewing`，批准失效时为 `context_stale`，打回或拒绝
-  时为 `changes_requested`/`rejected`；
-- 每个节点只由自己的阶段证据和 Review 真值决定完成状态。Task 已 done、测试已通过或下游阶段已批准，
-  都不得把尚未当前批准的上游节点回染为 `done`/green；
-- 评审打回、测试失败和返工只更新原阶段的聚合状态与时间线，不创建“打回”或“返工”节点；
-- `issue_links.relation_type=stage:{stage}` 必须原样进入 canonical edge，并按 `Feature + stage` 精确投影：
-  design Issue 进入根节点对应 design Gate，其他阶段 Issue 只进入原阶段。普通 `test_run`、`review`、
-  `ci_run` 和 `escalation` Issue 同样按来源落在测试、编码或验收阶段，不得散布到同一 Feature 的其他节点；
-- 普通 Review Issue 必须跟随其不可变 Review 目标：Requirement Review Issue 只进入该 Requirement 根节点，
-  DesignDoc/Contract Review Issue 只进入其关联 Feature 的 design Gate；不得通过 Task 聚合上下文把这两类
-  Issue 广播到 Requirement 下全部 Feature。显式 `stage:*` 链接优先于普通来源推断；
-- 多轮对抗评审始终绑定不可变版本：Requirement 使用 Requirement Revision；Feature 的各主流程阶段使用
-  `feature_stage_revisions` 的服务端事实快照。阶段 ReviewRound 目标固定为真实
-  `target_type=feature + target_id=Feature.id + target_stage`，历史轮次在原节点详情内展示；
-- acceptance 的 Evidence Gate 必须逐 Task 重算完整 Task Completion Gate，不得用 `task.status=done` 或
-  局部已加载 Task 替代。至少覆盖当前有效 ChangeSet、可信 Git Verification、绑定当前 ChangeSet 的批准
-  代码 Review、required TestCase 最新执行、项目 CI/机器验收策略、当前 Context Snapshot、硬依赖、
-  high/critical Issue、冲突和活动 Contract Baseline；同时检查 Feature/Task high/critical Issue、
-  `stage:acceptance` Issue 与 Feature 下任一 open Conflict。全部通过但尚无 current acceptance approval 时
-  才投影为 `ready`；所有功能点的完整验收当前批准有效后，Requirement 才能完成。
+- 每个 Requirement 恰好对应一个需求分析节点、一个需求设计节点和一个任务拆分节点，三者严格一对一；
+- 需求设计节点内部聚合 DesignDoc、Contract 和 Feature 清单。Feature 是该设计 Revision 的结构化产物，
+  不作为主画布节点；
+- 任务拆分节点内部聚合 TaskContract Revision、Task 到 Feature 的覆盖映射、依赖、影响范围和逐 Task
+  验收标准；拆分通过后，每个真实 Task 生成一条独立交付分支；
+- 每条交付分支严格为一个真实 `task` 代码编写节点、一个 `verification_phase` 测试节点和一个
+  `acceptance_phase` 验收节点。三者使用同一 Task ID 作为业务身份并保持一对一；
+- 对任务拆分当前批准后派生 N 个开发任务的完整单需求投影，可见节点数为 `3 + 3N`，`workflow_next`
+  边数为 `2 + 3N`；
+- 每个 Task 恰好一个测试节点。测试节点内部可聚合任意数量 required/optional TestCase、当前 ChangeSet
+  对应的 TestRun 和测试 Issue，禁止一个 TestCase 生成一个主画布节点；
+- ImpactArea、Contract、ChangeSet、Commit、TestCase、TestRun、Review、Issue、ChangeRequest 和 Decision
+  不独立出现在主流程画布，通过节点摘要、详情或专项审计视图访问；
+- 需求分析节点的 `detailTarget` 指向真实 Requirement；需求设计和任务拆分节点同样打开该 Requirement 的
+  对应阶段详情；开发、测试和验收节点的 `detailTarget` 必须指向真实 Task，不能回退到 Feature 或任选
+  第一个 Task；
+- 每个节点携带评审轮次摘要、证据计数、Agent 工位、未关闭 Issue 和可解释 Gate；阶段状态由服务端基于
+  完整 canonical facts 计算，前端不得依据懒加载子集推导；
+- 下游节点首次出现必须满足前序 Review `effectiveStatus=approved && isCurrent=true`：分析批准后首次派生
+  设计，设计批准后首次派生拆分，拆分批准后首次派生其 Revision 中的 Task，开发批准后首次派生该 Task
+  的测试，测试批准后首次派生该 Task 的验收；
+- 节点一旦合法派生就进入可追溯历史。若上游批准随后因证据变化变为 stale，已派生下游节点不得消失或
+  换 ID，而应保留原坐标与四态审核生命周期，并叠加 `blocked`/`context_stale` qualifier，直到上游重新
+  形成当前有效批准；
+- 每个节点的审核生命周期只有四种产品状态：`available`（待领取）、`pending_review`（待审核）、`approved`
+  （审核通过）、`changes_requested`（审核不通过）。Agent Assignment/Lease 的 active execution 与审核状态
+  正交：执行人或审核人领取后由 `workers[].state=busy` 表达，不伪造第五种审核结论。原始 Task/evidence
+  可以使用 canonical `ready`，但不得把它暴露为第五种画布审核状态；
+- 每个节点可进行多轮对抗评审。评审打回、测试失败和返工只更新原节点状态、ReviewRound、Issue 与
+  Timeline；整改 Agent 可重新领取原节点，完成后再次进入 `pending_review`，不得生成“打回”或“返工”节点；
+- 每个节点只由自己的证据、当前 Review 真值和前序 Gate 决定状态。下游批准不能把未当前批准的上游节点
+  回染为 green；历史 `latestStatus=approved` 也不能替代 `effectiveStatus=approved && isCurrent=true`；
+- Stage Issue 按真实范围精确投影：`analysis/design/split` 归属于 Requirement 阶段，
+  `development/verification/acceptance` 归属于 Task 阶段。Review、TestRun、CI 和 escalation Issue 跟随
+  不可变目标落在原节点，不得广播到同一 Requirement 的其他 Task；
+- 多轮评审必须绑定不可变阶段 Revision 或对应交付 Revision。需求设计 Review 固化 DesignDoc、Contract 和
+  Feature 产物；任务拆分 Review 固化 Task Revision 及 Feature 覆盖；Task development Review 固化当前
+  ChangeSet/Git/CI 证据并承担唯一代码审核，ChangeSet 自身不创建 ReviewRound；测试与验收 Review 固化当前
+  Task 证据快照。历史轮次只在原节点详情内展示；
+- Task 验收 Gate 必须重算完整 Task Completion Gate，至少覆盖当前有效 ChangeSet、可信 Git Verification、
+  Task development 当前有效批准、required TestCase 最新执行、CI/机器验收策略、Context Snapshot、硬依赖、Issue、冲突
+  和活动 Contract Baseline。全部 Task 的验收当前批准有效后，Requirement 才能完成。
 
-合成阶段只具有投影身份，不是新的领域事实，也不能成为 Review、Issue 或 workflow command 的伪目标。
-阶段评审的事实身份来自 Feature、`target_stage` 和不可变 FeatureStageRevision，而不是 synthetic phase id。
-方案设计虽然折叠进 Requirement 根节点展示，其 ReviewRound 仍绑定真实
-`target_type=feature + target_id=Feature.id + target_stage=design`，不得改绑到 Requirement 或根节点。
-Requirement 根节点的 `detailTarget` 指向真实 Requirement，并在 Drawer 中列出逐 Feature design Gate；每条
-Feature 分支的功能点、编码、测试和验收节点都以真实 Feature 为聚合 `detailTarget`，Drawer 必须列出该
-Feature 的全部 Agent 工作项和证据链。禁止选择 `featureTasks[0]` 或任意首个 Task 作为阶段详情代理；只有
-用户从聚合列表明确选择某个 Task 后，才进入该 Task 的独立证据详情。CanvasNode 可以保存其坐标和折叠
-状态，但不能替代任何业务边。
+合成的需求设计、任务拆分、测试和验收节点只有投影身份，不能成为 CRUD 的伪目标；命令和评审必须作用于
+服务端返回的真实 Requirement/Task 及其不可变 Revision。CanvasNode 可以保存坐标、折叠和锁定状态，但
+不能替代任何业务边。
 
 持久化 Canvas 投影的缓存身份是 `(project_graph_revision, projection_version)` 二元组：业务事实变化只推进
 项目图 revision，投影算法语义变化只推进代码级 projection version。任一不匹配都必须在读取时加锁重物化，
 并保留锁定节点的已有坐标；当投影版本删除或合并阶段列时，只能自动迁移或重新计算未锁定坐标，不能
 留下废弃空列。已锁定坐标如确需迁移，必须由用户显式保存新布局或由有审计记录的专用迁移执行，不得在
 常规投影刷新中静默解锁。不得为了刷新展示缓存伪造业务事实变化，也不得让部署后的旧物化结果无限存活。
-当前五阶段层级、Issue 精确归属、完整 acceptance Gate 和多 Requirement 根节点布局语义对应
-`CANVAS_PROJECTION_VERSION=3`；部署后旧版本 Canvas 必须在首次读取时重物化为 v3。
+当前六阶段门禁派生、Task 分支、Issue 精确归属和完整 acceptance Gate 对应
+`CANVAS_PROJECTION_VERSION=5`；部署后旧投影必须在首次读取时重物化为 v5。
 
-CanvasNode 使用 `position_locked` 区分自动坐标与用户坐标。未拖拽节点保持 `false`，新增 Feature 或投影
-刷新时按完整泳道自动重排并让未锁定 Requirement 根节点垂直居中；节点坐标 PATCH 或保存整张布局后置为
+CanvasNode 使用 `position_locked` 区分自动坐标与用户坐标。未拖拽节点保持 `false`，新 Task 分支首次派生或
+投影刷新时按完整泳道自动重排并让未锁定三节点 Requirement 链垂直居中；节点坐标 PATCH 或保存整张布局后置为
 `true`，后续常规投影刷新必须原样保留。位置锁只保护视图坐标，不影响业务事实、状态或边。
 项目总览存在多个 Requirement 时，各未锁定根节点先以所属分支的理想中点为目标，再按稳定顺序执行带
 一个泳道节距最小间隔的单调投影；即使多个需求的理想中点相同也不得重叠，重复物化必须得到相同坐标。
@@ -184,25 +190,23 @@ CanvasNode 使用 `position_locked` 区分自动坐标与用户坐标。未拖�
 
 ### 5.3 任务依赖视图
 
-展示 TaskContract、ImpactArea、依赖和阻塞关系。该专项视图可逐项展示 Task 节点，但入口和队列统一
-称“Agent 工作池”，避免与 Feature/功能点混淆。
+展示 TaskContract、ImpactArea、依赖和阻塞关系。Task 已是主画布中的真实代码编写节点；专项视图进一步展开
+契约版本、资源影响与跨 Task 关系。Agent 对任一阶段领取的是“Agent 工作项”，避免与开发 Task 混淆。
 
 ### 5.4 测试覆盖视图
 
 展示验收标准到 TestCase、TestRun、ChangeSet 的覆盖关系。该审计视图允许一个用例一个节点；切回
-主流程时必须重新聚合为每个功能点一个“测试用例”阶段节点。
+主流程时必须重新聚合为每个 Task 一个测试阶段节点。
 
 ### 5.5 Agent 工作视图
 
 展示不同 Agent 当前可领取、已领取、处理中、阻塞和已提交的 Agent 工作项，以及租约、上下文快照和
-所属需求/功能点/阶段。
+所属需求、阶段和真实开发 Task。
 
-测试与验收工种必须继续按 `assignmentKind` 区分事实目标：`task_test`、`task_complete` 指向 Task，
-`verification_stage_close`、`acceptance_stage_close` 指向 Feature。四类工作占用是执行回执，不增加主流程
-节点，也不替代 ReviewRound、阶段批准或 `complete_task`。固定编排为 Task 测试领域证据全部满足且没有
-active 测试占用后收口 verification，独立批准且没有 active verification 收口占用后收口 acceptance，
-再经独立批准且没有 active acceptance 收口占用后逐 Task 完成。领域 evidence 是阶段放行事实源；
-`completed` assignment 历史不是业务门禁，释放或过期的占用也不能永久阻塞后续阶段。
+需求分析、需求设计、任务拆分、开发、测试、验收与对抗评审都可进入 Agent 工作池。工作占用是执行回执，
+不增加主流程节点，也不替代 ReviewRound 或阶段批准。测试 assignment 指向 Task 测试节点，验收 assignment
+指向同一 Task 的验收节点；完成、释放或过期只改变 active execution，不直接改写四态审核结论。领域
+evidence 和当前有效批准才是下游首次派生及最终完成的事实源。
 
 ### 5.6 评审与变更追溯视图
 

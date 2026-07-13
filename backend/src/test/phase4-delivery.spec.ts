@@ -5,11 +5,10 @@ import type { Express } from 'express';
 import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from './setup.js';
 import {
   registerMember,
-  approveFeatureStage,
+  approveTaskWorkflowStage,
   prepareInProgressTask,
   submitChangeset,
   createTestCase,
-  submitReviewDecision,
   type Actor,
 } from './helpers.js';
 import { canonicalJson } from '../modules/runner/runner-jobs.js';
@@ -50,7 +49,7 @@ async function resolveTaskConflicts(taskId: string) {
     const resolved = await request(app)
       .post(`/api/v1/conflicts/${conflict.id}/resolve`)
       .set(reviewer.auth)
-      .send({ note: '完整验收前已完成影响范围协调' });
+      .send({ note: '验收前已完成影响范围协调' });
     expect(resolved.status).toBe(200);
   }
 }
@@ -103,7 +102,7 @@ async function completeTrustedCi(): Promise<string> {
   return completed.body.attestation.id as string;
 }
 
-describe('Phase 4 贯穿：失败恢复到 complete', () => {
+describe('Phase 4 贯穿：失败恢复到验收完成', () => {
   it('完整交付链路 happy path（含失败恢复）', async () => {
     // 1. 完整设计事实链→任务 ready→claim→start
     const prepared = await prepareInProgressTask(app, projectId, reviewer, 'e2e');
@@ -113,8 +112,7 @@ describe('Phase 4 贯穿：失败恢复到 complete', () => {
     const cs1 = await submitChangeset(app, task.id, contextSnapshotId);
     expect(cs1.taskStatus).toBe('code_reviewing');
 
-    await submitReviewDecision(app, reviewer, cs1.reviewRound.id, 'approved', '首轮实现可进入测试');
-    await approveFeatureStage(app, reviewer, feature.id, 'development');
+    await approveTaskWorkflowStage(app, reviewer, task.id, 'development');
 
     // 3. 他人创建 required 测试用例并执行 failed → Issue 自动生成，任务 test_failed
     const tc = await createTestCase(app, tester, task.id, { title: 'e2e-必测用例' });
@@ -138,13 +136,17 @@ describe('Phase 4 贯穿：失败恢复到 complete', () => {
       expect.arrayContaining(['required_tests_passed', 'critical_high_issues_closed']),
     );
 
-    // 5. 修复 ChangeSet 开启可信 CI；test_failed 状态下持租约者可直接重提，旧的置 superseded
+    // 5. 测试失败后重新领取原代码编写节点，新快照提交修复 ChangeSet，旧 ChangeSet 置 superseded。
     const settings = await request(app)
       .patch(`/api/v1/projects/${projectId}/settings`)
       .set(DEV_AUTH)
       .send({ ciRequired: true });
     expect(settings.status).toBe(200);
-    const cs2 = await submitChangeset(app, task.id, contextSnapshotId);
+    const reclaimed = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH).send({});
+    expect(reclaimed.status).toBe(200);
+    expect(reclaimed.body.contextSnapshotId).not.toBe(contextSnapshotId);
+    expect((await request(app).post(`/api/v1/tasks/${task.id}/start`).set(DEV_AUTH)).status).toBe(200);
+    const cs2 = await submitChangeset(app, task.id, reclaimed.body.contextSnapshotId);
     expect(cs2.taskStatus).toBe('ci_running');
     const csList = await request(app).get(`/api/v1/tasks/${task.id}/changesets`).set(DEV_AUTH);
     expect(csList.body.total).toBe(2);
@@ -158,15 +160,15 @@ describe('Phase 4 贯穿：失败恢复到 complete', () => {
       .send({ resolution: '修复回调空指针，重提 ChangeSet', fixedChangesetId: cs2.id });
     expect(resolved.status).toBe(200);
 
-    await submitReviewDecision(app, reviewer, cs2.reviewRound.id, 'approved', '修复实现评审通过');
-    await approveFeatureStage(app, reviewer, feature.id, 'development');
+    const attestationId = await completeTrustedCi();
+    await approveTaskWorkflowStage(app, reviewer, task.id, 'development');
 
     const passedRun = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
       .set(tester.auth)
       .send({ testCaseId: tc.id, changesetId: cs2.id, status: 'passed', actualResult: '支付成功' });
     expect(passedRun.status).toBe(201);
-    expect(passedRun.body.taskStatus).toBe('ci_running');
+    expect(passedRun.body.taskStatus).toBe('passed');
 
     const manualVerification = await request(app)
       .post(`/api/v1/issues/${issueId}/verify`)
@@ -191,7 +193,6 @@ describe('Phase 4 贯穿：失败恢复到 complete', () => {
       },
     });
 
-    const attestationId = await completeTrustedCi();
     const verified = await request(app)
       .post(`/api/v1/issues/${issueId}/verify`)
       .set(tester.auth)
@@ -209,18 +210,11 @@ describe('Phase 4 贯穿：失败恢复到 complete', () => {
     expect(closed.status).toBe(200);
     expect(closed.body.status).toBe('closed');
 
-    // 7. 测试阶段与完整验收阶段均形成当前有效的独立批准。
-    await approveFeatureStage(app, reviewer, feature.id, 'verification');
+    // 7. 测试与验收节点各自形成当前有效批准；验收批准原子完成 Task。
+    await approveTaskWorkflowStage(app, reviewer, task.id, 'verification');
     await resolveTaskConflicts(task.id);
-    await approveFeatureStage(app, reviewer, feature.id, 'acceptance');
-    expect(await getStatus('tasks', task.id)).toBe('passed');
-    expect(await getStatus('features', feature.id)).toBe('verifying');
-    expect(await getStatus('requirements', requirement.id)).toBe('verifying');
-
-    // 8. complete 裁决通过 → done；feature/requirement 推导 done
-    const completed = await request(app).post(`/api/v1/tasks/${task.id}/complete`).set(DEV_AUTH);
-    expect(completed.status).toBe(200);
-    expect(completed.body.status).toBe('done');
+    await approveTaskWorkflowStage(app, reviewer, task.id, 'acceptance');
+    expect(await getStatus('tasks', task.id)).toBe('done');
     expect(await getStatus('features', feature.id)).toBe('done');
     expect(await getStatus('requirements', requirement.id)).toBe('done');
   });

@@ -1,11 +1,52 @@
 -- PostgreSQL reference schema for Multi-Agent Collaboration System
--- Version: v0.3
+-- Version: v0.4
 -- Note: This is a reference schema. Production implementation may split migrations.
+-- 主工作流固定为 Requirement analysis/design/split 与逐 Task
+-- development/verification/acceptance；Feature 是需求设计产物，不是主画布阶段。
 -- 外键删除策略说明：主表（requirements/features/design_docs/contracts/tasks 等）一律软删除
 -- （置 deleted_at），关联表跟随软删除；因此 FK 不使用 ON DELETE CASCADE，
 -- 物理删除仅限管理员离线脚本，且必须先删关联表再删主表。
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- 所有可评审 Revision 由数据库计算内容哈希，并以 append-only 方式保存。
+CREATE FUNCTION workflow_revision_content_hash(row_data JSONB)
+RETURNS TEXT
+LANGUAGE SQL
+IMMUTABLE
+STRICT
+AS $$
+    SELECT 'sha256:' || encode(
+        digest(
+            (row_data - ARRAY[
+                'id', 'content_hash', 'created_by_account_id', 'created_by_api_key_id',
+                'created_by_agent_id', 'created_at'
+            ]::TEXT[])::TEXT,
+            'sha256'
+        ),
+        'hex'
+    );
+$$;
+
+CREATE FUNCTION set_workflow_revision_content_hash()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    NEW.content_hash := workflow_revision_content_hash(to_jsonb(NEW));
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION reject_workflow_revision_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION '% is append-only', TG_TABLE_NAME USING ERRCODE = '55000';
+END;
+$$;
 
 -- =========================
 -- Identity
@@ -56,7 +97,8 @@ CREATE TABLE projects (
     name TEXT NOT NULL,
     description TEXT,
     status TEXT NOT NULL DEFAULT 'active',
-    review_isolation TEXT NOT NULL DEFAULT 'api_key',
+    review_isolation TEXT NOT NULL DEFAULT 'api_key'
+        CHECK (review_isolation IN ('agent', 'api_key', 'account')),
     ci_required BOOLEAN NOT NULL DEFAULT false,
     ci_policy_revision BIGINT NOT NULL DEFAULT 0 CHECK (ci_policy_revision >= 0),
     machine_acceptance_required BOOLEAN NOT NULL DEFAULT false,
@@ -86,6 +128,48 @@ CREATE TABLE repositories (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE project_work_prompts (
+    project_id UUID NOT NULL REFERENCES projects(id),
+    work_type TEXT NOT NULL CHECK (work_type IN (
+        'analysis', 'design', 'dev', 'review', 'test', 'acceptance', 'split', 'triage'
+    )),
+    prompt TEXT NOT NULL,
+    updated_by_account_id UUID REFERENCES accounts(id),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(project_id, work_type)
+);
+
+-- Agent 对任一流程节点领取的是工作占用，不等同于产品中的开发 Task。
+-- 开发使用 task_leases；其余执行和对抗评审使用本表。review work_key 必须包含 ReviewRound id。
+CREATE TABLE work_assignments (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    project_id UUID NOT NULL REFERENCES projects(id),
+    work_type TEXT NOT NULL CHECK (work_type IN (
+        'analysis', 'design', 'review', 'test', 'acceptance', 'split', 'triage'
+    )),
+    work_key TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id UUID NOT NULL,
+    account_id UUID NOT NULL REFERENCES accounts(id),
+    api_key_id UUID REFERENCES api_keys(id),
+    agent_id UUID REFERENCES agent_identities(id),
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'completed', 'released', 'expired')),
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Migrations 043/044 released legacy Feature and ChangeSet review claims; neither is executable work.
+    CONSTRAINT work_assignments_no_active_feature_check
+        CHECK (target_type <> 'feature' OR status <> 'active'),
+    CONSTRAINT work_assignments_no_active_changeset_review_check
+        CHECK (target_type <> 'changeset' OR status <> 'active')
+);
+
+CREATE UNIQUE INDEX uq_work_assignments_active
+    ON work_assignments(project_id, work_key) WHERE status = 'active';
+CREATE INDEX idx_work_assignments_project_status
+    ON work_assignments(project_id, status, expires_at);
 
 -- =========================
 -- Requirement & Feature
@@ -124,12 +208,20 @@ CREATE TABLE requirement_versions (
     markdown_snapshot TEXT NOT NULL,
     structured_json_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
     change_summary TEXT,
+    content_hash TEXT NOT NULL CHECK (content_hash ~ '^sha256:[0-9a-f]{64}$'),
     created_by_account_id UUID REFERENCES accounts(id),
     created_by_api_key_id UUID REFERENCES api_keys(id),
     created_by_agent_id UUID REFERENCES agent_identities(id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE(requirement_id, version)
 );
+
+CREATE TRIGGER requirement_versions_set_content_hash
+    BEFORE INSERT ON requirement_versions
+    FOR EACH ROW EXECUTE FUNCTION set_workflow_revision_content_hash();
+CREATE TRIGGER requirement_versions_reject_mutation
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON requirement_versions
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_workflow_revision_mutation();
 
 CREATE TABLE requirement_repositories (
     requirement_id UUID NOT NULL REFERENCES requirements(id),
@@ -180,12 +272,20 @@ CREATE TABLE feature_versions (
     markdown_snapshot TEXT NOT NULL,
     structured_json_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
     change_summary TEXT,
+    content_hash TEXT NOT NULL CHECK (content_hash ~ '^sha256:[0-9a-f]{64}$'),
     created_by_account_id UUID REFERENCES accounts(id),
     created_by_api_key_id UUID REFERENCES api_keys(id),
     created_by_agent_id UUID REFERENCES agent_identities(id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE(feature_id, version)
 );
+
+CREATE TRIGGER feature_versions_set_content_hash
+    BEFORE INSERT ON feature_versions
+    FOR EACH ROW EXECUTE FUNCTION set_workflow_revision_content_hash();
+CREATE TRIGGER feature_versions_reject_mutation
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON feature_versions
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_workflow_revision_mutation();
 
 -- =========================
 -- Design & Contracts
@@ -225,16 +325,26 @@ CREATE TABLE design_versions (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     design_doc_id UUID NOT NULL REFERENCES design_docs(id),
     version INT NOT NULL,
+    title_snapshot TEXT NOT NULL,
+    summary_snapshot TEXT,
     markdown_snapshot TEXT NOT NULL,
     structured_json_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
     source_versions JSONB NOT NULL DEFAULT '[]'::jsonb,
     change_summary TEXT,
+    content_hash TEXT NOT NULL CHECK (content_hash ~ '^sha256:[0-9a-f]{64}$'),
     created_by_account_id UUID REFERENCES accounts(id),
     created_by_api_key_id UUID REFERENCES api_keys(id),
     created_by_agent_id UUID REFERENCES agent_identities(id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE(design_doc_id, version)
 );
+
+CREATE TRIGGER design_versions_set_content_hash
+    BEFORE INSERT ON design_versions
+    FOR EACH ROW EXECUTE FUNCTION set_workflow_revision_content_hash();
+CREATE TRIGGER design_versions_reject_mutation
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON design_versions
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_workflow_revision_mutation();
 
 CREATE TABLE contracts (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -263,16 +373,61 @@ CREATE TABLE contract_versions (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     contract_id UUID NOT NULL REFERENCES contracts(id),
     version INT NOT NULL,
+    name_snapshot TEXT NOT NULL,
+    contract_type_snapshot TEXT NOT NULL CHECK (contract_type_snapshot IN (
+        'api', 'data', 'page', 'job', 'integration'
+    )),
+    design_doc_id_snapshot UUID,
     status TEXT NOT NULL,
     markdown_snapshot TEXT NOT NULL,
     schema_json_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
     change_summary TEXT,
+    content_hash TEXT NOT NULL CHECK (content_hash ~ '^sha256:[0-9a-f]{64}$'),
     created_by_account_id UUID REFERENCES accounts(id),
     created_by_api_key_id UUID REFERENCES api_keys(id),
     created_by_agent_id UUID REFERENCES agent_identities(id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE(contract_id, version)
+    UNIQUE(contract_id, version),
+    CONSTRAINT uq_contract_versions_contract_id_id UNIQUE(contract_id, id)
 );
+
+CREATE TRIGGER contract_versions_set_content_hash
+    BEFORE INSERT ON contract_versions
+    FOR EACH ROW EXECUTE FUNCTION set_workflow_revision_content_hash();
+CREATE TRIGGER contract_versions_reject_mutation
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON contract_versions
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_workflow_revision_mutation();
+
+CREATE TABLE contract_baselines (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    contract_id UUID NOT NULL REFERENCES contracts(id),
+    contract_version_id UUID NOT NULL,
+    baseline_number INT NOT NULL CHECK (baseline_number > 0),
+    content_hash TEXT NOT NULL CHECK (content_hash ~ '^sha256:[0-9a-f]{64}$'),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded')),
+    frozen_by_account_id UUID REFERENCES accounts(id),
+    frozen_by_api_key_id UUID REFERENCES api_keys(id),
+    frozen_by_agent_id UUID REFERENCES agent_identities(id),
+    frozen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_contract_baselines_version
+        FOREIGN KEY (contract_id, contract_version_id)
+        REFERENCES contract_versions(contract_id, id),
+    UNIQUE(contract_id, contract_version_id),
+    UNIQUE(contract_id, baseline_number),
+    UNIQUE(contract_id, id)
+);
+
+CREATE UNIQUE INDEX uq_contract_baselines_active
+    ON contract_baselines(contract_id) WHERE status = 'active';
+CREATE INDEX idx_contract_baselines_version ON contract_baselines(contract_version_id);
+
+ALTER TABLE contracts ADD COLUMN active_baseline_id UUID;
+ALTER TABLE contracts
+    ADD CONSTRAINT fk_contracts_active_baseline
+        FOREIGN KEY (id, active_baseline_id)
+        REFERENCES contract_baselines(contract_id, id)
+        DEFERRABLE INITIALLY DEFERRED;
 
 -- =========================
 -- Task
@@ -345,12 +500,17 @@ CREATE TABLE task_design_docs (
 CREATE TABLE task_contract_links (
     task_id UUID NOT NULL REFERENCES tasks(id),
     contract_id UUID NOT NULL REFERENCES contracts(id),
-    contract_version INT NOT NULL,
+    baseline_id UUID NOT NULL,
     relation_type TEXT NOT NULL DEFAULT 'implements',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     deleted_at TIMESTAMPTZ, -- 关联表跟随主表软删除
-    PRIMARY KEY(task_id, contract_id, contract_version)
+    CONSTRAINT fk_task_contract_links_baseline
+        FOREIGN KEY (contract_id, baseline_id)
+        REFERENCES contract_baselines(contract_id, id),
+    PRIMARY KEY(task_id, contract_id, baseline_id)
 );
+
+CREATE INDEX idx_task_contract_links_baseline ON task_contract_links(baseline_id);
 
 CREATE TABLE task_versions (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -360,12 +520,20 @@ CREATE TABLE task_versions (
     structured_json_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
     source_versions JSONB NOT NULL DEFAULT '[]'::jsonb,
     change_summary TEXT,
+    content_hash TEXT NOT NULL CHECK (content_hash ~ '^sha256:[0-9a-f]{64}$'),
     created_by_account_id UUID REFERENCES accounts(id),
     created_by_api_key_id UUID REFERENCES api_keys(id),
     created_by_agent_id UUID REFERENCES agent_identities(id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE(task_id, version)
 );
+
+CREATE TRIGGER task_versions_set_content_hash
+    BEFORE INSERT ON task_versions
+    FOR EACH ROW EXECUTE FUNCTION set_workflow_revision_content_hash();
+CREATE TRIGGER task_versions_reject_mutation
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON task_versions
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_workflow_revision_mutation();
 
 CREATE TABLE impact_areas (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -547,11 +715,160 @@ CREATE TABLE test_evidences (
 -- Review / Issue / Change
 -- =========================
 
+-- 一个 ReviewRound 永久绑定一个真实目标、阶段和不可变 Revision。
+-- target_stage=NULL 用于普通文档、原生 Requirement analysis，以及历史 TaskContract/ChangeSet 评审数据。
+CREATE TABLE review_rounds (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    project_id UUID NOT NULL REFERENCES projects(id),
+    target_type TEXT NOT NULL CHECK (target_type IN (
+        'requirement', 'feature', 'design_doc', 'contract', 'task', 'changeset'
+    )),
+    target_id UUID NOT NULL,
+    target_stage TEXT,
+    revision_id UUID NOT NULL,
+    revision_number INT NOT NULL CHECK (revision_number > 0),
+    round_number INT NOT NULL CHECK (round_number > 0),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
+        'open', 'approved', 'changes_requested', 'rejected', 'superseded'
+    )),
+    submitted_by_account_id UUID REFERENCES accounts(id),
+    submitted_by_api_key_id UUID REFERENCES api_keys(id),
+    submitted_by_agent_id UUID REFERENCES agent_identities(id),
+    submitted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    closed_at TIMESTAMPTZ,
+    CONSTRAINT review_rounds_target_stage_check CHECK (
+        (target_type = 'feature' AND target_stage IN (
+            'feature', 'design', 'development', 'verification', 'acceptance'
+        ))
+        OR (target_type = 'requirement' AND (
+            target_stage IS NULL OR target_stage IN ('analysis', 'design', 'split')
+        ))
+        OR (target_type = 'task' AND (
+            target_stage IS NULL OR target_stage IN ('development', 'verification', 'acceptance')
+        ))
+        OR (target_type NOT IN ('feature', 'requirement', 'task') AND target_stage IS NULL)
+    ),
+    CONSTRAINT review_rounds_closed_state_check CHECK (
+        (status = 'open' AND closed_at IS NULL)
+        OR (status <> 'open' AND closed_at IS NOT NULL)
+    ),
+    -- Migration 043 closed legacy Feature rounds and permanently retired that write path.
+    CONSTRAINT review_rounds_no_open_feature_stage_check CHECK (
+        target_type <> 'feature' OR status <> 'open'
+    )
+);
+
+-- Migration 044: 已关闭历史 ChangeSet round 可读，但任何新写/更新都不能再以 ChangeSet 为评审目标。
+ALTER TABLE review_rounds
+    ADD CONSTRAINT review_rounds_no_changeset_review_check
+    CHECK (target_type <> 'changeset') NOT VALID;
+
+CREATE UNIQUE INDEX uq_review_rounds_target_stage_round
+    ON review_rounds(target_type, target_id, COALESCE(target_stage, ''), round_number);
+CREATE UNIQUE INDEX uq_review_rounds_open_target_stage
+    ON review_rounds(target_type, target_id, COALESCE(target_stage, ''))
+    WHERE status = 'open';
+CREATE INDEX idx_review_rounds_project_submitted
+    ON review_rounds(project_id, submitted_at DESC);
+CREATE INDEX idx_review_rounds_revision
+    ON review_rounds(target_type, target_id, COALESCE(target_stage, ''), revision_number);
+
+-- 旧 Feature stage 表/行只供历史审计读取；服务端不再创建 Revision、Round、整改或复核事实。
+CREATE TABLE feature_stage_revisions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    project_id UUID NOT NULL REFERENCES projects(id),
+    feature_id UUID NOT NULL REFERENCES features(id),
+    stage TEXT NOT NULL CHECK (stage IN (
+        'feature', 'design', 'development', 'verification', 'acceptance'
+    )),
+    revision_number INT NOT NULL CHECK (revision_number > 0),
+    basis_review_round_id UUID REFERENCES review_rounds(id),
+    snapshot_json JSONB NOT NULL,
+    evidence_hash TEXT NOT NULL CHECK (evidence_hash ~ '^sha256:[0-9a-f]{64}$'),
+    content_hash TEXT NOT NULL CHECK (content_hash ~ '^sha256:[0-9a-f]{64}$'),
+    contributor_principals_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_by_account_id UUID NOT NULL REFERENCES accounts(id),
+    created_by_api_key_id UUID NOT NULL REFERENCES api_keys(id),
+    created_by_agent_id UUID REFERENCES agent_identities(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT feature_stage_revisions_basis_check CHECK (
+        (stage = 'feature' AND basis_review_round_id IS NULL)
+        OR (stage <> 'feature' AND basis_review_round_id IS NOT NULL)
+    ),
+    CONSTRAINT feature_stage_revision_contributors_array_check CHECK (
+        jsonb_typeof(contributor_principals_json) = 'array'
+    ),
+    UNIQUE(feature_id, stage, revision_number)
+);
+
+CREATE INDEX idx_feature_stage_revisions_feature_stage
+    ON feature_stage_revisions(feature_id, stage, revision_number DESC);
+CREATE INDEX idx_feature_stage_revisions_project_created
+    ON feature_stage_revisions(project_id, created_at DESC);
+CREATE TRIGGER feature_stage_revisions_set_content_hash
+    BEFORE INSERT ON feature_stage_revisions
+    FOR EACH ROW EXECUTE FUNCTION set_workflow_revision_content_hash();
+CREATE TRIGGER feature_stage_revisions_reject_mutation
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON feature_stage_revisions
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_workflow_revision_mutation();
+
+-- 六阶段主流程的 canonical Revision：前三阶段属于 Requirement，后三阶段逐 Task 独立存在。
+CREATE TABLE workflow_stage_revisions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    project_id UUID NOT NULL REFERENCES projects(id),
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('requirement', 'task')),
+    scope_id UUID NOT NULL,
+    stage TEXT NOT NULL,
+    revision_number INT NOT NULL CHECK (revision_number > 0),
+    snapshot_json JSONB NOT NULL,
+    evidence_hash TEXT NOT NULL CHECK (evidence_hash ~ '^sha256:[0-9a-f]{64}$'),
+    content_hash TEXT NOT NULL CHECK (content_hash ~ '^sha256:[0-9a-f]{64}$'),
+    contributor_principals_json JSONB NOT NULL DEFAULT '[]'::jsonb
+        CHECK (jsonb_typeof(contributor_principals_json) = 'array'),
+    created_by_account_id UUID NOT NULL REFERENCES accounts(id),
+    created_by_api_key_id UUID NOT NULL REFERENCES api_keys(id),
+    created_by_agent_id UUID REFERENCES agent_identities(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT workflow_stage_revisions_scope_stage_check CHECK (
+        (scope_type = 'requirement' AND stage IN ('analysis', 'design', 'split'))
+        OR (scope_type = 'task' AND stage IN ('development', 'verification', 'acceptance'))
+    ),
+    UNIQUE(scope_type, scope_id, stage, revision_number)
+);
+
+-- 一条阶段 Revision 可绑定多个当前有效前序批准，例如共享 Task 绑定多个 Requirement split。
+CREATE TABLE workflow_stage_revision_bases (
+    revision_id UUID NOT NULL REFERENCES workflow_stage_revisions(id),
+    basis_review_round_id UUID NOT NULL REFERENCES review_rounds(id),
+    ordinal INT NOT NULL CHECK (ordinal > 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(revision_id, basis_review_round_id),
+    UNIQUE(revision_id, ordinal)
+);
+
+CREATE INDEX idx_workflow_stage_revisions_scope_stage
+    ON workflow_stage_revisions(scope_type, scope_id, stage, revision_number DESC);
+CREATE INDEX idx_workflow_stage_revisions_project_created
+    ON workflow_stage_revisions(project_id, created_at DESC);
+CREATE INDEX idx_workflow_stage_revision_bases_round
+    ON workflow_stage_revision_bases(basis_review_round_id);
+CREATE TRIGGER workflow_stage_revisions_set_content_hash
+    BEFORE INSERT ON workflow_stage_revisions
+    FOR EACH ROW EXECUTE FUNCTION set_workflow_revision_content_hash();
+CREATE TRIGGER workflow_stage_revisions_reject_mutation
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON workflow_stage_revisions
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_workflow_revision_mutation();
+CREATE TRIGGER workflow_stage_revision_bases_reject_mutation
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON workflow_stage_revision_bases
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_workflow_revision_mutation();
+
 CREATE TABLE reviews (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     project_id UUID NOT NULL REFERENCES projects(id),
+    review_round_id UUID REFERENCES review_rounds(id),
     target_type TEXT NOT NULL,
     target_id UUID NOT NULL,
+    target_stage TEXT,
     target_version INT,
     status TEXT NOT NULL CHECK (status IN ('commented', 'approved', 'changes_requested', 'rejected')), -- 评审结论（canonical 枚举）
     comments TEXT,
@@ -559,8 +876,239 @@ CREATE TABLE reviews (
     reviewed_by_account_id UUID REFERENCES accounts(id),
     reviewed_by_api_key_id UUID REFERENCES api_keys(id),
     reviewed_by_agent_id UUID REFERENCES agent_identities(id),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT reviews_target_stage_check CHECK (
+        (target_type = 'feature' AND target_stage IN (
+            'feature', 'design', 'development', 'verification', 'acceptance'
+        ))
+        OR (target_type = 'requirement' AND (
+            target_stage IS NULL OR target_stage IN ('analysis', 'design', 'split')
+        ))
+        OR (target_type = 'task' AND (
+            target_stage IS NULL OR target_stage IN ('development', 'verification', 'acceptance')
+        ))
+        OR (target_type NOT IN ('feature', 'requirement', 'task') AND target_stage IS NULL)
+    )
 );
+
+CREATE INDEX idx_reviews_review_round ON reviews(review_round_id);
+CREATE INDEX idx_reviews_feature_stage
+    ON reviews(target_id, target_stage, created_at DESC)
+    WHERE target_type = 'feature';
+
+CREATE FUNCTION validate_workflow_stage_revision_scope()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.scope_type = 'requirement' AND NOT EXISTS (
+        SELECT 1 FROM requirements requirement
+         WHERE requirement.id = NEW.scope_id AND requirement.project_id = NEW.project_id
+           AND requirement.deleted_at IS NULL
+    ) THEN
+        RAISE EXCEPTION 'workflow stage Requirement does not belong to project' USING ERRCODE = '23503';
+    END IF;
+    IF NEW.scope_type = 'task' AND NOT EXISTS (
+        SELECT 1 FROM tasks task
+         WHERE task.id = NEW.scope_id AND task.project_id = NEW.project_id AND task.deleted_at IS NULL
+    ) THEN
+        RAISE EXCEPTION 'workflow stage Task does not belong to project' USING ERRCODE = '23503';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION validate_workflow_stage_revision_basis()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    revision workflow_stage_revisions%ROWTYPE;
+BEGIN
+    SELECT * INTO revision FROM workflow_stage_revisions WHERE id = NEW.revision_id;
+    IF NOT EXISTS (
+        SELECT 1 FROM review_rounds basis
+         WHERE basis.id = NEW.basis_review_round_id
+           AND basis.project_id = revision.project_id
+           AND basis.status = 'approved'
+           AND (
+             (revision.scope_type = 'requirement' AND revision.stage = 'design'
+               AND basis.target_type = 'requirement' AND basis.target_id = revision.scope_id
+               AND basis.target_stage IS NULL)
+             OR
+             (revision.scope_type = 'requirement' AND revision.stage = 'split'
+               AND basis.target_type = 'requirement' AND basis.target_id = revision.scope_id
+               AND basis.target_stage = 'design')
+             OR
+             (revision.scope_type = 'task' AND revision.stage = 'development'
+               AND basis.target_type = 'requirement' AND basis.target_stage = 'split'
+               AND EXISTS (
+                 SELECT 1 FROM task_requirements direct_link
+                  WHERE direct_link.task_id = revision.scope_id
+                    AND direct_link.requirement_id = basis.target_id AND direct_link.deleted_at IS NULL
+                 UNION ALL
+                 SELECT 1 FROM feature_tasks feature_task
+                 JOIN requirement_features requirement_feature
+                   ON requirement_feature.feature_id = feature_task.feature_id
+                  AND requirement_feature.requirement_id = basis.target_id
+                  AND requirement_feature.deleted_at IS NULL
+                  WHERE feature_task.task_id = revision.scope_id AND feature_task.deleted_at IS NULL
+               ))
+             OR
+             (revision.scope_type = 'task' AND revision.stage = 'verification'
+               AND basis.target_type = 'task' AND basis.target_id = revision.scope_id
+               AND basis.target_stage = 'development')
+             OR
+             (revision.scope_type = 'task' AND revision.stage = 'acceptance'
+               AND basis.target_type = 'task' AND basis.target_id = revision.scope_id
+               AND basis.target_stage = 'verification')
+           )
+    ) THEN
+        RAISE EXCEPTION 'workflow stage basis is not an approved predecessor round'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER workflow_stage_revisions_validate_scope
+    BEFORE INSERT ON workflow_stage_revisions
+    FOR EACH ROW EXECUTE FUNCTION validate_workflow_stage_revision_scope();
+CREATE TRIGGER workflow_stage_revision_bases_validate
+    BEFORE INSERT ON workflow_stage_revision_bases
+    FOR EACH ROW EXECUTE FUNCTION validate_workflow_stage_revision_basis();
+
+CREATE FUNCTION validate_review_round_revision()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    revision_matches BOOLEAN := false;
+BEGIN
+    CASE NEW.target_type
+        WHEN 'requirement' THEN
+            IF NEW.target_stage IS NULL THEN
+                SELECT true INTO revision_matches
+                  FROM requirement_versions revision
+                  JOIN requirements target ON target.id = revision.requirement_id
+                 WHERE revision.id = NEW.revision_id AND revision.requirement_id = NEW.target_id
+                   AND revision.version = NEW.revision_number AND target.project_id = NEW.project_id;
+            ELSE
+                SELECT true INTO revision_matches FROM workflow_stage_revisions revision
+                 WHERE revision.id = NEW.revision_id AND revision.project_id = NEW.project_id
+                   AND revision.scope_type = 'requirement' AND revision.scope_id = NEW.target_id
+                   AND revision.stage = NEW.target_stage AND revision.revision_number = NEW.revision_number;
+            END IF;
+        WHEN 'design_doc' THEN
+            SELECT true INTO revision_matches FROM design_versions revision
+            JOIN design_docs target ON target.id = revision.design_doc_id
+             WHERE revision.id = NEW.revision_id AND revision.design_doc_id = NEW.target_id
+               AND revision.version = NEW.revision_number AND target.project_id = NEW.project_id;
+        WHEN 'contract' THEN
+            SELECT true INTO revision_matches FROM contract_versions revision
+            JOIN contracts target ON target.id = revision.contract_id
+             WHERE revision.id = NEW.revision_id AND revision.contract_id = NEW.target_id
+               AND revision.version = NEW.revision_number AND target.project_id = NEW.project_id;
+        WHEN 'task' THEN
+            IF NEW.target_stage IS NULL THEN
+                SELECT true INTO revision_matches FROM task_versions revision
+                JOIN tasks target ON target.id = revision.task_id
+                 WHERE revision.id = NEW.revision_id AND revision.task_id = NEW.target_id
+                   AND revision.version = NEW.revision_number AND target.project_id = NEW.project_id;
+            ELSE
+                SELECT true INTO revision_matches FROM workflow_stage_revisions revision
+                 WHERE revision.id = NEW.revision_id AND revision.project_id = NEW.project_id
+                   AND revision.scope_type = 'task' AND revision.scope_id = NEW.target_id
+                   AND revision.stage = NEW.target_stage AND revision.revision_number = NEW.revision_number;
+            END IF;
+        WHEN 'changeset' THEN
+            SELECT true INTO revision_matches FROM changesets target
+             WHERE target.id = NEW.target_id AND NEW.revision_id = target.id
+               AND NEW.revision_number = 1 AND target.project_id = NEW.project_id;
+        WHEN 'feature' THEN
+            SELECT true INTO revision_matches FROM feature_stage_revisions revision
+            JOIN features target ON target.id = revision.feature_id
+             WHERE revision.id = NEW.revision_id AND revision.feature_id = NEW.target_id
+               AND revision.stage = NEW.target_stage AND revision.revision_number = NEW.revision_number
+               AND target.project_id = NEW.project_id;
+    END CASE;
+    IF revision_matches IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'review round revision does not match target/project/stage' USING ERRCODE = '23503';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER review_rounds_validate_revision
+    BEFORE INSERT OR UPDATE OF project_id, target_type, target_id, target_stage, revision_id, revision_number
+    ON review_rounds
+    FOR EACH ROW EXECUTE FUNCTION validate_review_round_revision();
+
+CREATE FUNCTION protect_review_round_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'review_rounds is append-only' USING ERRCODE = '55000';
+    END IF;
+    IF (to_jsonb(NEW) - ARRAY['status', 'closed_at']::TEXT[])
+       <> (to_jsonb(OLD) - ARRAY['status', 'closed_at']::TEXT[]) THEN
+        RAISE EXCEPTION 'review round target, revision, number, and submitter are immutable'
+            USING ERRCODE = '55000';
+    END IF;
+    IF to_jsonb(NEW) = to_jsonb(OLD) THEN
+        RETURN NEW;
+    END IF;
+    IF OLD.status = 'open'
+       AND NEW.status IN ('approved', 'changes_requested', 'rejected', 'superseded')
+       AND NEW.closed_at IS NOT NULL THEN
+        RETURN NEW;
+    END IF;
+    IF OLD.status IN ('approved', 'changes_requested', 'rejected')
+       AND NEW.status = 'superseded' AND NEW.closed_at IS NOT NULL THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'invalid review round status transition: % to %', OLD.status, NEW.status
+        USING ERRCODE = '55000';
+END;
+$$;
+
+CREATE TRIGGER review_rounds_protect_mutation
+    BEFORE UPDATE OR DELETE ON review_rounds
+    FOR EACH ROW EXECUTE FUNCTION protect_review_round_mutation();
+CREATE TRIGGER review_rounds_reject_truncate
+    BEFORE TRUNCATE ON review_rounds
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_workflow_revision_mutation();
+
+CREATE FUNCTION validate_review_round_binding()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.review_round_id IS NULL THEN
+        RETURN NEW;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM review_rounds round
+         WHERE round.id = NEW.review_round_id
+           AND round.project_id = NEW.project_id
+           AND round.target_type = NEW.target_type
+           AND round.target_id = NEW.target_id
+           AND round.target_stage IS NOT DISTINCT FROM NEW.target_stage
+           AND round.revision_number IS NOT DISTINCT FROM NEW.target_version
+    ) THEN
+        RAISE EXCEPTION 'review does not match its review round target/revision/stage'
+            USING ERRCODE = '23503';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER reviews_validate_round_binding
+    BEFORE INSERT OR UPDATE OF project_id, review_round_id, target_type, target_id, target_stage, target_version
+    ON reviews
+    FOR EACH ROW EXECUTE FUNCTION validate_review_round_binding();
 
 CREATE TABLE issues (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -592,6 +1140,32 @@ CREATE TABLE issue_links (
     deleted_at TIMESTAMPTZ, -- 关联表跟随主表软删除
     PRIMARY KEY(issue_id, target_type, target_id, relation_type)
 );
+
+-- 普通版本化对象被打回后，新 Revision 的 ReviewRound 显式绑定它所整改的旧 Review Issue。
+-- 六阶段节点的 Issue 继续绑定原 scope/stage，并由阶段批准事务写入解决、复核和关闭证据。
+CREATE TABLE review_round_issue_remediations (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    project_id UUID NOT NULL REFERENCES projects(id),
+    review_round_id UUID NOT NULL REFERENCES review_rounds(id),
+    issue_id UUID NOT NULL REFERENCES issues(id),
+    source_review_id UUID NOT NULL REFERENCES reviews(id),
+    target_type TEXT NOT NULL CHECK (target_type IN (
+        'requirement', 'design_doc', 'contract', 'task'
+    )),
+    target_id UUID NOT NULL,
+    source_revision_id UUID NOT NULL,
+    remediation_revision_id UUID NOT NULL,
+    remediation_revision_number INT NOT NULL CHECK (remediation_revision_number > 0),
+    remediation_content_hash TEXT NOT NULL
+        CHECK (remediation_content_hash ~ '^sha256:[0-9a-f]{64}$'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(review_round_id, issue_id)
+);
+
+CREATE INDEX idx_review_round_issue_remediations_issue
+    ON review_round_issue_remediations(issue_id, created_at DESC);
+CREATE INDEX idx_review_round_issue_remediations_round
+    ON review_round_issue_remediations(review_round_id, issue_id);
 
 CREATE TABLE change_requests (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),

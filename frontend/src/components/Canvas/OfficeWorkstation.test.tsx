@@ -23,6 +23,9 @@ describe('OfficeWorkstation', () => {
     expect(markup).toContain('office-seat__desktop');
     expect(markup).toContain('office-seat__monitor');
     expect(markup).toContain('office-seat__keyboard');
+    expect(markup).toContain('office-seat__person');
+    expect(markup).toContain('office-seat__head');
+    expect(markup).toContain('office-seat__screen-code');
     expect(markup).toContain('office-seat__arm--front');
     expect(markup).toContain('office-seat--busy');
     expect(markup).toContain('测试 Agent');

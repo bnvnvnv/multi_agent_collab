@@ -4,7 +4,7 @@
  * 业务数据一律走 React Query，此处只放轻量交互态。
  */
 import { create } from 'zustand';
-import type { CanvasDesignGateSummary, FeatureReviewStage } from '../api/types';
+import type { CanvasDesignGateSummary, WorkflowReviewStage } from '../api/types';
 
 export type DrawerTaskTab = 'overview' | 'evidence' | 'history';
 
@@ -16,11 +16,10 @@ export interface DrawerTarget {
   status?: string;
   /** 关联上下文（test_run/review/changeset 等需借助 taskId 经列表接口取单条） */
   taskId?: string;
-  /** synthetic 阶段节点的真实 Feature 子资源，用于读取服务端阶段评审有效性。 */
-  featureId?: string;
-  reviewStage?: FeatureReviewStage;
-  /** 需求根节点折叠的逐功能点方案 Gate，用于详情抽屉展开。 */
-  designGates?: CanvasDesignGateSummary[];
+  /** Requirement/Task 六阶段节点的服务端评审子资源。 */
+  workflowStage?: WorkflowReviewStage;
+  /** 需求设计阶段内的功能点、设计文档和契约产物摘要。 */
+  designArtifacts?: CanvasDesignGateSummary[];
   /** 从功能点工作项列表进入时可直达完整证据链。 */
   taskTab?: DrawerTaskTab;
 }
@@ -34,6 +33,8 @@ export type CanvasFilter = 'all' | 'red' | 'active' | 'review' | 'ready';
 export interface FocusRequest {
   entityType: string;
   entityId: string;
+  /** 抽屉事实实体在六阶段画布中的目标阶段；搜索缺省时定位首阶段。 */
+  workflowStage?: WorkflowReviewStage;
   /** 时间戳保证同一目标可重复触发 */
   ts: number;
 }
@@ -54,7 +55,7 @@ interface CanvasUIState {
   setDrawerTaskTab: (tab: DrawerTaskTab) => void;
   setEditorDirty: (dirty: boolean) => void;
   setStatusFilter: (filter: CanvasFilter) => void;
-  requestFocus: (entityType: string, entityId: string) => void;
+  requestFocus: (entityType: string, entityId: string, workflowStage?: WorkflowReviewStage) => void;
   clearFocusRequest: () => void;
 }
 
@@ -76,9 +77,8 @@ export const useCanvasStore = create<CanvasUIState>()((set) => ({
       // 打开同一目标且不改模式 = 无副作用；其余情况会卸载编辑器，需过脏保护
       const sameTarget = s.selected?.entityType === target.entityType
         && s.selected?.entityId === target.entityId
-        && s.selected?.featureId === target.featureId
-        && s.selected?.reviewStage === target.reviewStage
-        && s.selected?.designGates === target.designGates
+        && s.selected?.workflowStage === target.workflowStage
+        && s.selected?.designArtifacts === target.designArtifacts
         && s.selected?.taskTab === target.taskTab;
       if (sameTarget && mode === s.drawerMode) return s;
       if (!confirmDiscard(s.editorDirty)) return s;
@@ -97,7 +97,7 @@ export const useCanvasStore = create<CanvasUIState>()((set) => ({
   )),
   setEditorDirty: (editorDirty) => set({ editorDirty }),
   setStatusFilter: (statusFilter) => set({ statusFilter }),
-  requestFocus: (entityType, entityId) =>
-    set({ focusRequest: { entityType, entityId, ts: Date.now() } }),
+  requestFocus: (entityType, entityId, workflowStage) =>
+    set({ focusRequest: { entityType, entityId, workflowStage, ts: Date.now() } }),
   clearFocusRequest: () => set({ focusRequest: null }),
 }));

@@ -7,10 +7,9 @@ import { recycleExpiredEnvironments } from './test-env.controller.js';
 import {
   registerMember,
   createTestCase,
-  approveFeatureStage,
+  approveTaskWorkflowStage,
   prepareInProgressTask,
   submitChangeset,
-  submitReviewDecision,
   type Actor,
 } from '../../test/helpers.js';
 
@@ -57,8 +56,7 @@ async function prepareDevelopmentApproved(
     prepared.contextSnapshotId,
     changedAreas ? { changedAreas } : {},
   );
-  await submitReviewDecision(app, reviewer, changeset.reviewRound.id, 'approved');
-  await approveFeatureStage(app, reviewer, prepared.feature.id, 'development');
+  await approveTaskWorkflowStage(app, reviewer, prepared.task.id, 'development');
   return { ...prepared, changeset };
 }
 

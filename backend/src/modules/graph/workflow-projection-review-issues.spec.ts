@@ -3,7 +3,6 @@ import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/setup.js';
 import {
-  approveFeatureStage,
   approveRequirement,
   createContract,
   createDesignDoc,
@@ -45,16 +44,24 @@ function workflowOf(
   return node!.data.workflow as WorkflowView;
 }
 
-async function rejectReview(path: string, status: 'changes_requested' | 'rejected' = 'changes_requested') {
+async function rejectReview(
+  path: string,
+  status: 'changes_requested' | 'rejected' = 'changes_requested',
+  expectedSubmissionStatus = 200,
+) {
   const submitted = await request(app).post(path).set(DEV_AUTH);
-  expect(submitted.status).toBe(200);
+  expect(submitted.status).toBe(expectedSubmissionStatus);
   return submitReviewDecision(app, reviewer, submitted.body.reviewRound.id, status, '定向投影评审打回');
 }
 
 describe('workflow Review Issue canonical ownership (PostgreSQL)', () => {
   it('keeps a Requirement Review Issue visible on a taskless root', async () => {
     const requirement = await createRequirement(app, projectId, '投影-无任务需求');
-    const decision = await rejectReview(`/api/v1/requirements/${requirement.id}/submit-review`);
+    const decision = await rejectReview(
+      `/api/v1/requirements/${requirement.id}/stages/analysis/submit-review`,
+      'changes_requested',
+      201,
+    );
 
     const canonical = await buildGraphProjection(getPool(), projectId);
     const workflow = workflowCanvasProjection(canonical);
@@ -64,16 +71,16 @@ describe('workflow Review Issue canonical ownership (PostgreSQL)', () => {
       && candidate.data.source_id === decision.id
     ));
     expect(issue).toBeTruthy();
-    expect(workflowOf(workflow, 'requirement', requirement.id).issues.map((item) => item.id)).toEqual([issue!.id]);
+    expect(workflowOf(workflow, 'requirement_analysis_phase', requirement.id).issues.map((item) => item.id)).toEqual([
+      issue!.id,
+    ]);
   });
 
-  it('projects shared DesignDoc and Contract Review Issues into both real Feature design Gates', async () => {
+  it('projects shared DesignDoc and Contract Review Issues into the single Requirement design node', async () => {
     const requirement = await createRequirement(app, projectId, '投影-共享设计需求');
     await approveRequirement(app, reviewer, requirement.id);
     const featureA = await createFeature(app, projectId, [requirement.id], '投影-共享设计功能点A');
     const featureB = await createFeature(app, projectId, [requirement.id], '投影-共享设计功能点B');
-    await approveFeatureStage(app, reviewer, featureA.id, 'feature');
-    await approveFeatureStage(app, reviewer, featureB.id, 'feature');
     const design = await createDesignDoc(app, projectId, [featureA.id, featureB.id], '投影-共享设计');
     const contract = await createContract(app, projectId, design.id, '投影-共享契约');
     const designDecision = await rejectReview(`/api/v1/design-docs/${design.id}/submit-review`);
@@ -88,14 +95,11 @@ describe('workflow Review Issue canonical ownership (PostgreSQL)', () => {
     )).map((candidate) => candidate.id).sort();
     expect(issueIds).toHaveLength(2);
 
-    const root = workflowOf(workflow, 'requirement', requirement.id);
-    expect(root.issues.map((item) => item.id).sort()).toEqual(issueIds);
+    const designStage = workflowOf(workflow, 'requirement_design_phase', requirement.id);
+    expect(designStage.issues.map((item) => item.id).sort()).toEqual(issueIds);
     for (const featureId of [featureA.id, featureB.id]) {
-      expect(root.designGates?.find((gate) => gate.featureId === featureId)?.issues
-        .map((item) => item.id).sort()).toEqual(issueIds);
-      for (const stage of ['feature', 'development_phase', 'verification_phase', 'acceptance_phase']) {
-        expect(workflowOf(workflow, stage, featureId).issues).toEqual([]);
-      }
+      expect(designStage.designGates?.find((gate) => gate.featureId === featureId)?.issues).toEqual([]);
     }
+    expect(workflow.nodes.some((node) => node.type === 'feature')).toBe(false);
   });
 });

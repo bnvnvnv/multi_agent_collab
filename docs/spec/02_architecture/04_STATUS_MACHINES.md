@@ -1,8 +1,10 @@
 # 状态机设计
 
-版本：v0.3
+版本：v0.4
 
-> 本文件是全系统状态枚举的唯一真源。其他文档（产品需求、领域模型、API、前端视觉规范等）引用状态时，必须与本文件保持一致。
+> 本文件是 canonical 领域状态枚举的唯一真源。主画布另有严格的四态审核生命周期
+> `available/pending_review/approved/changes_requested`；执行、失败、blocked 和 stale 只能作为 qualifier，
+> 不能扩张这四态。六阶段节点派生只认当前有效阶段批准，canonical 聚合状态本身不得创建下游节点。
 
 ## 1. 需求状态机
 
@@ -24,7 +26,7 @@ blocked
 archived
 ```
 
-主流程：
+Requirement canonical 聚合流程（不是主画布节点派生顺序）：
 
 ```text
 draft
@@ -73,7 +75,7 @@ submitted_for_review -> changes_requested -> draft
 | submitted_for_review | 评审打回（changes_requested） | changes_requested |
 | changes_requested | 提出人根据评审意见修改需求 | draft |
 | ready_for_design | 设计 Agent 开始设计 | designing |
-| designing | 全部功能点设计通过并冻结 | ready_for_dev |
+| designing | Requirement design/split 当前批准，且拆分产出的任务均 ready | ready_for_dev |
 | ready_for_dev | 任一关联任务开始开发 | developing |
 | developing | 全部任务进入验证阶段 | verifying |
 | verifying | 全部功能点 done | done |
@@ -92,6 +94,9 @@ submitted_for_review -> changes_requested -> draft
 - archived 只能由显式 archive 动作触发，且只能从 done 或 draft 进入。
 
 ## 2. 功能点状态机
+
+Feature 状态只汇总设计产物到后续 Task 覆盖的进度，用于详情与审计；Feature 不是主画布节点，其状态不替代
+Requirement design/split 的当前有效批准，也不能直接派生任何主流程节点。
 
 状态枚举：
 
@@ -290,13 +295,14 @@ context_stale
 
 ```text
 draft
- -> submitted_for_review
+ -> Requirement split 当前有效批准（原子释放）
  -> ready
  -> claimed
  -> in_progress
  -> changeset_submitted
- -> ci_running
- -> code_reviewing / testing（并行）
+ -> ci_running（项目要求 CI 时）
+ -> code_reviewing（Task development 阶段待审核）
+ -> testing（development 当前批准后）
  -> passed
  -> done
 ```
@@ -305,22 +311,21 @@ draft
 
 | 当前状态 | 触发动作/条件 | 目标状态 |
 |---|---|---|
-| draft | 提交任务契约评审 | submitted_for_review |
-| submitted_for_review | 评审通过 | ready |
-| submitted_for_review | 评审打回 | changes_requested |
-| changes_requested | 修改任务契约 | draft |
+| draft/changes_requested | 所属全部 Requirement split 当前有效批准 | ready |
+| changes_requested | 在原 Requirement split 节点整改任务契约 | draft |
 | ready | Agent 领取任务（claim，建立租约） | claimed |
 | claimed | `POST /tasks/{id}/start` | in_progress |
-| in_progress | 提交 ChangeSet | changeset_submitted |
+| in_progress | 提交 ChangeSet（只生成代码/Git/CI 证据，不创建 ReviewRound） | changeset_submitted |
 | changeset_submitted | CI 触发 | ci_running |
-| ci_running | CI 通过，代码评审与测试并行开始 | code_reviewing / testing（推导展示，见下） |
+| changeset_submitted / ci_running | development Evidence Gate 满足并提交 Task development 评审 | code_reviewing |
 | ci_running | CI 失败（ChangeSet 置 ci_failed，保留租约） | in_progress |
+| code_reviewing | Task development 当前 ReviewRound approved | testing（ChangeSet 投影 approved） |
+| code_reviewing | Task development ReviewRound changes_requested/rejected | review_failed（ChangeSet 投影打回） |
 | testing | required test 失败 | test_failed |
-| code_reviewing | 代码评审打回 | review_failed |
 | test_failed | 修复后提交新 ChangeSet（保留租约，旧 ChangeSet 置 superseded） | in_progress |
 | review_failed | 修复后提交新 ChangeSet（保留租约，旧 ChangeSet 置 superseded） | in_progress |
-| code_reviewing / testing | 评审 approved 且全部 required tests 通过 | passed |
-| passed | `complete` 命令，服务端裁决通过 | done |
+| testing | required tests 全部通过且 Task verification 当前批准 | passed |
+| passed | Task acceptance 当前 Revision 由独立 reviewer 批准，服务端原子裁决通过 | done |
 | 任意活跃状态* | 被依赖/资源阻塞（持久化 previous_status） | blocked |
 | blocked | 阻塞解除 | previous_status |
 | 任意活跃状态* | 上下文快照过期（持久化 previous_status） | context_stale |
@@ -329,15 +334,20 @@ draft
 
 \* 活跃状态指 draft/submitted_for_review/changes_requested/ready/claimed/in_progress/changeset_submitted/ci_running/code_reviewing/testing/test_failed/review_failed。
 
-### 并行评审与测试的展示状态推导
+`submitted_for_review`、`changes_requested` 继续保留在 canonical 枚举中，以读取迁移前数据并完成历史 open
+Task ReviewRound；新流程不再创建独立 TaskContract ReviewRound。任务拆分阶段的单一 Revision 固化全部
+TaskContract，split 批准事务把关联 `draft/changes_requested` Task 原子释放到 `ready`。
 
-code_reviewing 与 testing 可以并行进行。服务端按以下优先级推导任务展示状态：
+### 顺序阶段与展示状态推导
 
-1. 任一失败 → 对应的 test_failed / review_failed；
-2. 否则评审未完成 → code_reviewing；
-3. 否则测试未完成 → testing；
-4. 全部通过 → passed；
-5. `complete` 命令裁决通过 → done。
+ChangeSet 只是 development 节点的证据，不创建独立 ReviewRound；代码审核只发生在 Task development
+ReviewRound。该阶段当前批准后才首次派生 testing，二者不并行：
+
+1. development 打回 → `review_failed`，原代码编写节点重新开放整改；
+2. development 待审核 → `code_reviewing`；
+3. development 当前批准、verification 未批准 → `testing`；
+4. verification 当前批准 → `passed`；
+5. Task acceptance 独立批准事务裁决通过 → `done`。
 
 ### 状态机规则
 
@@ -347,11 +357,12 @@ code_reviewing 与 testing 可以并行进行。服务端按以下优先级推�
 
 ### 任务完成规则
 
-任务不能直接更新为 done。服务端必须检查：
+任务不能直接更新为 done，也不需要 acceptance 之后再调用 `complete_task`。独立 reviewer 批准当前
+Task acceptance Revision 时，服务端在同一事务内必须检查：
 
 - 至少一个有效 ChangeSet；
 - 任务关联的 required tests 均通过；
-- 最新代码评审 approved；
+- Task development ReviewRound 当前有效批准（其结论已投影到当前 ChangeSet）；
 - 无 open 的 critical/high Issue；
 - 无未解决 blocker；
 - 基于的 Context Snapshot 未过期，或已确认兼容；
@@ -373,15 +384,13 @@ approved
 superseded
 ```
 
-主流程：
+主流程（新流程）：
 
 ```text
 created
  -> submitted
- -> ci_running
- -> ci_passed
- -> code_reviewing
- -> approved
+ -> ci_running -> ci_passed（项目要求 CI 时）
+ -> approved（Task development 当前批准的投影）
 ```
 
 ### 转移表
@@ -392,13 +401,16 @@ created
 | submitted | CI 触发 | ci_running |
 | ci_running | CI 通过 | ci_passed |
 | ci_running | CI 失败 | ci_failed |
-| ci_passed | 进入代码评审 | code_reviewing |
-| code_reviewing | 评审通过 | approved |
-| code_reviewing | 评审打回 | changes_requested |
+| submitted / ci_passed | Task development 当前 ReviewRound approved | approved |
+| submitted / ci_passed | Task development ReviewRound changes_requested/rejected | changes_requested |
 | ci_failed / changes_requested | 提交新 ChangeSet 替代 | superseded |
 | approved | 被更新的 ChangeSet 替代 | superseded |
 
-规则：失败/打回不回流。ChangeSet 一旦 ci_failed 或 changes_requested，不允许原地修改重跑；必须提交新 ChangeSet，旧的置 superseded。
+规则：ChangeSet 不创建独立 ReviewRound 或 review 工作项；新提交的 `review_status=pending` 只表示 Task
+development 尚无终态，随后投影该阶段的 approved/changes_requested/rejected。`code_reviewing` 状态及
+commented review status 只用于读取历史数据。
+失败/打回不回流：ChangeSet 一旦 ci_failed 或 changes_requested，不允许原地修改重跑；必须提交新 ChangeSet，
+旧的置 superseded。
 
 ## 7. TestRun 状态
 
@@ -460,7 +472,8 @@ open
 
 普通 Requirement、DesignDoc、Contract、Task 的 Review Issue 使用同一主链路，但由后续更高版本的
 不可变 Revision 和独立 approved Review 在一个事务内生成 Resolution、Verification 与三个状态事件，
-最终关闭旧 Issue。新一轮仍被打回时不得关闭旧 Issue；Feature 阶段聚合评审仍使用阶段快照整改协议。
+最终关闭旧 Issue。新一轮仍被打回时不得关闭旧 Issue；Requirement/Task 阶段评审同样必须基于新的不可变
+阶段 Revision 重提，不能复活旧批准。
 
 ## 10. ChangeRequest 状态机
 
@@ -479,13 +492,14 @@ created
 created -> rejected
 ```
 
-### 10.1 主画布 Feature Stage 派生状态
+### 10.1 主画布六阶段派生状态
 
-以下是 Canvas 投影状态，不替代 Feature/Task 的 canonical 状态机。对可见的功能点、编码、测试、验收
-节点，只有 Review `effectiveStatus=approved && isCurrent=true` 才派生 `done`；Evidence Gate 已齐全但
-尚未当前批准时为 `ready`，最新轮次 open 时为 `reviewing`，stale 时为 `context_stale`，打回/拒绝保持
-`changes_requested`/`rejected`。每个阶段只读取自身证据和 Review 真值，下游 done/passed/approved 不得
-回染上游节点。
+以下是 Canvas 投影状态，不替代 Requirement/Feature/Task 的 canonical 状态机。需求分析、需求设计、
+任务拆分作用于真实 Requirement；开发、测试、验收逐 Task 作用于真实 Task。只有 Review
+`effectiveStatus=approved && isCurrent=true` 才映射产品态 `approved`；无 open 轮次且可领取时为 `available`，
+最新轮次 open 时为 `pending_review`，打回/拒绝统一为 `changes_requested`。stale 是 fail-closed 阻塞原因，
+已合法派生节点保留并叠加 `blocked/context_stale`，不构成第五种审核结论。每个阶段只读取自身证据、
+Review 真值和前序 Gate；下游 done/passed/approved 不得回染上游节点。
 
 ## 11. 状态颜色映射
 
@@ -501,8 +515,8 @@ created -> rejected
 | context_stale / blocked / conflict / risk / change_pending | 橙色 |
 | cross_requirement / shared | 紫色 |
 
-Canvas Feature Stage 的 `ready` 表示“证据齐全、等待当前评审”，产品投影使用黄色待处理语义；它不同于
-可领取 Task 的 canonical `ready` 灰色状态。
+Canvas 阶段的 `available` 表示“可领取并完成本阶段产出”；它不同于可领取 Task 或 evidence 的 canonical
+`ready` 状态。active execution 由 worker busy 动画表达，不改变审核四态。
 
 ### 逐状态映射
 
@@ -539,7 +553,7 @@ Canvas Feature Stage 的 `ready` 表示“证据齐全、等待当前评审”�
 | Task | changes_requested / test_failed / review_failed | 红色 |
 | Task | blocked / context_stale | 橙色 |
 | ChangeSet | created / superseded | 灰色 |
-| ChangeSet | submitted / code_reviewing | 蓝色 |
+| ChangeSet | submitted / code_reviewing（后者仅历史兼容） | 蓝色 |
 | ChangeSet | ci_running | 黄色 |
 | ChangeSet | ci_passed / approved | 绿色 |
 | ChangeSet | ci_failed / changes_requested | 红色 |

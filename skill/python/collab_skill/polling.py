@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """轮询辅助：打回感知协议（SKILL.md §7 / 01_AGENT_WORKFLOW_PROTOCOL.md §2.5、§2.8）。
 
-提交 ChangeSet 或任一 ``submit_*_for_review`` 之后不得假定会通过，必须按
+提交任一阶段评审之后不得假定会通过，必须按
 指数退避节奏轮询：初始 30 秒，30s → 1m → 2m → 4m，上限 5 分钟。
 
 注意：长时间轮询期间仍须按租约协议每 30 分钟调用 ``heartbeat_lease``，
@@ -14,16 +14,19 @@ import time
 
 from .errors import CollabError, NotFoundError
 
-__all__ = ["PollingTimeout", "wait_for_action", "watch_reviews", "REJECTED_STATUSES"]
+__all__ = [
+    "PollingTimeout",
+    "wait_for_action",
+    "watch_development_review",
+    "watch_reviews",
+    "REJECTED_STATUSES",
+]
 
 #: 打回类状态（SKILL.md §7：发现即读 Issue 与评审意见，进入修复流程）
 REJECTED_STATUSES = frozenset({"test_failed", "review_failed", "changes_requested"})
 
-#: ChangeSet 评审终态
-_REVIEW_TERMINAL = frozenset({"approved", "changes_requested", "rejected"})
-
-#: 任务侧可视为评审已出结论的状态
-_TASK_TERMINAL = frozenset({"test_failed", "review_failed", "passed", "done"})
+#: Task development 阶段审核终态；stale 表示历史批准已失效，不能进入测试。
+_STAGE_REVIEW_TERMINAL = frozenset({"approved", "changes_requested", "rejected", "stale"})
 
 
 class PollingTimeout(CollabError):
@@ -43,7 +46,7 @@ def wait_for_action(client, task_id, until_status=None, predicate=None,
                     project_id=None, on_poll=None, sleep=None):
     """轮询 ``get_next_actions`` / ``get_task``，直到任务到达期望状态或被打回。
 
-    何时调用：submit_changeset / submit_*_for_review 之后（SKILL.md §7 打回感知协议）。
+    何时调用：阶段提交评审或其他 workflow command 之后（SKILL.md §7 打回感知协议）。
 
     :param client: CollabClient 实例。
     :param task_id: 任务 id。
@@ -112,16 +115,31 @@ def wait_for_action(client, task_id, until_status=None, predicate=None,
         interval = min(interval * 2, float(max_interval))
 
 
-def watch_reviews(client, task_id, initial=30, max_interval=300, timeout=3600,
-                  on_poll=None, sleep=None):
-    """轮询任务活跃 ChangeSet 的评审结论（SKILL.md §7 同款退避节奏）。
+def _development_review_status(review):
+    """将阶段摘要折叠为可执行结论；历史 approved 永远不能冒充当前批准。"""
+    review = review if isinstance(review, dict) else {}
+    effective = review.get("effectiveStatus")
+    latest = review.get("latestStatus")
+    is_current = review.get("isCurrent") is True
 
-    何时调用：submit_changeset 后等待评审 Agent 给出结论。
+    if (effective == "approved" or latest == "approved"):
+        return "approved" if is_current and effective == "approved" else "stale"
+    if effective in _STAGE_REVIEW_TERMINAL:
+        return effective
+    if latest in _STAGE_REVIEW_TERMINAL:
+        return latest
+    return effective or latest
 
-    :returns: dict：``{"taskId", "reviewStatus", "taskStatus", "approved", "changeset",
-        "rounds", "elapsedSeconds"}``。``reviewStatus`` 为
-        approved / changes_requested / rejected 之一时返回；任务状态先进入
-        test_failed / review_failed / passed / done 时也会返回。
+
+def watch_development_review(client, task_id, initial=30, max_interval=300, timeout=3600,
+                             on_poll=None, sleep=None):
+    """轮询 Task ``development`` 阶段的当前有效审核结论（SKILL.md §7 同款退避节奏）。
+
+    何时调用：submit_task_stage_review(..., "development") 后等待审核 Agent 给出结论。
+
+    :returns: dict：``{"taskId", "reviewStatus", "taskStatus", "approved", "stageReview",
+        "review", "rounds", "elapsedSeconds"}``。仅 ``effectiveStatus=approved`` 且
+        ``isCurrent=true`` 才返回 ``approved=true``；历史批准失效时返回 stale。
     :raises PollingTimeout: 超时未出结论。
     """
     sleep = sleep or time.sleep
@@ -131,33 +149,47 @@ def watch_reviews(client, task_id, initial=30, max_interval=300, timeout=3600,
 
     while True:
         rounds += 1
-        latest = None
-        page = client.list_changesets(task_id, page=1, page_size=1)
-        items = page.get("items") if isinstance(page, dict) else None
-        if items:
-            latest = items[0]
-        review_status = (latest or {}).get("reviewStatus")
+        summary = client.get_task_stage_review_summary(task_id, "development")
+        summary = summary if isinstance(summary, dict) else {}
+        review = summary.get("review")
+        review = review if isinstance(review, dict) else {}
+        review_status = _development_review_status(review)
         task = client.get_task(task_id)
         task_status = (task or {}).get("status") if isinstance(task, dict) else None
 
         if on_poll:
-            on_poll({"changeset": latest, "task": task})
+            on_poll({"stageReview": summary, "review": review, "task": task})
 
-        if review_status in _REVIEW_TERMINAL or task_status in _TASK_TERMINAL:
+        if review_status in _STAGE_REVIEW_TERMINAL:
             return {
                 "taskId": task_id,
                 "reviewStatus": review_status,
                 "taskStatus": task_status,
                 "approved": review_status == "approved",
-                "changeset": latest,
+                "stageReview": summary,
+                "review": review,
                 "rounds": rounds,
                 "elapsedSeconds": time.monotonic() - started,
             }
 
         if time.monotonic() - started + interval > timeout:
             raise PollingTimeout(
-                "轮询任务 %s 的评审结论超时（%ss），最后 reviewStatus=%s taskStatus=%s"
+                "轮询任务 %s 的 development 阶段审核超时（%ss），最后 reviewStatus=%s taskStatus=%s"
                 % (task_id, timeout, review_status, task_status)
             )
         sleep(interval)
         interval = min(interval * 2, float(max_interval))
+
+
+def watch_reviews(client, task_id, initial=30, max_interval=300, timeout=3600,
+                  on_poll=None, sleep=None):
+    """兼容别名；当前流程只轮询 Task development 阶段，不读取 ChangeSet.reviewStatus。"""
+    return watch_development_review(
+        client,
+        task_id,
+        initial=initial,
+        max_interval=max_interval,
+        timeout=timeout,
+        on_poll=on_poll,
+        sleep=sleep,
+    )

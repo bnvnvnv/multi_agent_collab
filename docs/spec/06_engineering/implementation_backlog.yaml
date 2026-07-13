@@ -245,8 +245,11 @@ epics:
         priority: P1
         dependencies: [TASK-030, TASK-040]
         acceptance:
-          - "POST /design-docs/{designId}/suggest-split 返回 by_api/by_data/by_layer 策略建议"
-          - "建议包含 impactAreas、依赖与理由"
+          - "Requirement design 当前批准后才能领取唯一 requirement_split 执行工作"
+          - "POST /design-docs/{designId}/suggest-split 基于结构化 impact/有效 Contract 返回开发 Task 建议"
+          - "建议包含 goal、boundary、completionCriteria、testRequirements、ImpactArea、依赖与理由"
+          - "缺少可靠来源时返回 409 且不生成 src/* 或独立测试 Task 占位草案"
+          - "Task 创建支持 featureIds 多选，Feature 本身不生成主流程节点"
       - id: TASK-121
         title: "复杂度评估与优先级排序"
         priority: P1

@@ -161,7 +161,7 @@ async function loadIssue(db: pg.Pool | pg.PoolClient, id: string, forUpdate = fa
 }
 
 function toIssue(r: Record<string, unknown>) {
-  return {
+  const issue = {
     id: r.id, seq: r.seq, projectId: r.project_id, title: r.title, description: r.description,
     sourceType: r.source_type, sourceId: r.source_id ?? null,
     severity: r.severity, maxSeverity: r.max_severity ?? r.severity, status: r.status,
@@ -170,6 +170,7 @@ function toIssue(r: Record<string, unknown>) {
     currentResolutionId: r.current_resolution_id ?? null,
     closedAt: r.closed_at ?? null,
   };
+  return Array.isArray(r.links) ? { ...issue, links: r.links } : issue;
 }
 
 function toResolution(r: Record<string, unknown>) {
@@ -812,17 +813,28 @@ issueRouter.get(
     await assertProjectRole(getPool(), req.auth, projectId, 'read');
     const p = parsePagination(req);
     const params: unknown[] = [projectId];
-    let where = `project_id = $1`;
+    let where = `issue.project_id = $1`;
     for (const key of ['status', 'severity', 'sourceType'] as const) {
       const v = typeof req.query[key] === 'string' ? (req.query[key] as string) : null;
       if (v) {
         params.push(v);
-        where += ` AND ${key === 'sourceType' ? 'source_type' : key} = $${params.length}`;
+        where += ` AND issue.${key === 'sourceType' ? 'source_type' : key} = $${params.length}`;
       }
     }
-    const total = (await getPool().query(`SELECT count(*)::int AS n FROM issues WHERE ${where}`, params)).rows[0].n;
+    const total = (await getPool().query(`SELECT count(*)::int AS n FROM issues issue WHERE ${where}`, params)).rows[0].n;
     const rows = await getPool().query(
-      `SELECT * FROM issues WHERE ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      `SELECT issue.*,
+              COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                  'targetType', link.target_type,
+                  'targetId', link.target_id,
+                  'relationType', link.relation_type
+                ) ORDER BY link.target_type, link.target_id, link.relation_type)
+                  FROM issue_links link
+                 WHERE link.issue_id = issue.id AND link.deleted_at IS NULL
+              ), '[]'::jsonb) AS links
+         FROM issues issue WHERE ${where}
+        ORDER BY issue.created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, p.pageSize, p.offset],
     );
     res.json(listResponse(rows.rows.map(toIssue), total, p));

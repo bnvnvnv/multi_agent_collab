@@ -240,17 +240,31 @@ async function revokeAttestation(attestationId: string, reason = 'test trust com
 
 describe('Issue：可信修复、独立复验与风险接受', () => {
   it('创建、过滤与详情返回结构化证据链', async () => {
-    const issue = await createIssue({ title: '过滤用例', severity: 'critical' });
+    const requirementResponse = await request(app)
+      .post('/api/v1/requirements')
+      .set(DEV_AUTH)
+      .send({ projectId, title: 'Issue list link target', markdown: '# Issue list link target' });
+    expect(requirementResponse.status).toBe(201);
+    const requirementId = String(requirementResponse.body.id);
+    const issue = await createIssue({
+      title: '过滤用例',
+      severity: 'critical',
+      links: [{ targetType: 'requirement', targetId: requirementId, relationType: 'stage:analysis' }],
+    });
     const list = await request(app)
       .get('/api/v1/issues')
       .query({ projectId, severity: 'critical', status: 'open' })
       .set(DEV_AUTH);
     expect(list.status).toBe(200);
-    expect(list.body.items.some((item: { id: string }) => item.id === issue.id)).toBe(true);
+    expect(list.body.items.find((item: { id: string }) => item.id === issue.id)).toMatchObject({
+      links: [{ targetType: 'requirement', targetId: requirementId, relationType: 'stage:analysis' }],
+    });
 
     const detail = await request(app).get(`/api/v1/issues/${issue.id}`).set(DEV_AUTH);
     expect(detail.status).toBe(200);
-    expect(detail.body.links).toEqual([]);
+    expect(detail.body.links).toEqual([
+      { targetType: 'requirement', targetId: requirementId, relationType: 'stage:analysis' },
+    ]);
     expect(detail.body.currentResolution).toBeNull();
     expect(detail.body.verifications).toEqual([]);
     expect(detail.body.riskAcceptances).toEqual([]);

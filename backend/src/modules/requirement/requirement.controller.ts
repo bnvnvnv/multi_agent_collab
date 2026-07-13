@@ -8,11 +8,10 @@ import { h, parseBody, parsePagination, listResponse, pathParam } from '../../co
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
 import { markTasksContextStale } from '../../common/context-stale.js';
-import { openReviewRound, toReviewRound } from '../review/review-rounds.js';
 
 export const requirementRouter = Router();
 
-/** 内容可编辑的状态（评审中/已定稿的需求内容不允许直接改，走 submit-review / Change Request）。 */
+/** 内容可编辑的状态（评审中/已定稿的需求内容不允许直接改，走 analysis stage / Change Request）。 */
 const EDITABLE_STATUSES = ['draft', 'clarifying', 'changes_requested'];
 
 const priorityEnum = z.enum(['low', 'medium', 'high', 'critical']);
@@ -284,48 +283,6 @@ requirementRouter.delete(
         payload: { deleted: true },
       });
       return { id: row.id, deleted: true };
-    });
-    res.json(result);
-  }),
-);
-
-requirementRouter.post(
-  '/requirements/:requirementId/submit-review',
-  h(async (req, res) => {
-    requireScope(req.auth, 'requirement', 'submit');
-    const result = await withTransaction(async (client) => {
-      const row = await loadRequirement(client, pathParam(req, 'requirementId'), true);
-      await assertProjectRole(client, req.auth, row.project_id, 'write');
-      await assertProjectCapability(client, req.auth, row.project_id, 'requirement:submit');
-      const target = assertTransition('requirement', row.status, 'submit_review');
-      const reviewRound = await openReviewRound(client, req.auth, {
-        projectId: row.project_id,
-        targetType: 'requirement',
-        targetId: row.id,
-        revisionNumber: row.version,
-      });
-      const updated = (
-        await client.query(
-          `UPDATE requirements SET status = $2, updated_by_account_id = $3, updated_by_api_key_id = $4,
-             updated_by_agent_id = $5, updated_at = now() WHERE id = $1 RETURNING *`,
-          [row.id, target, req.auth.accountId, req.auth.apiKeyId, req.auth.agentId],
-        )
-      ).rows[0];
-      await writeTimeline(client, req.auth, {
-        projectId: row.project_id,
-        eventType: 'requirement.submitted_for_review',
-        targetType: 'requirement',
-        targetId: row.id,
-        summary: `需求「${row.title}」提交评审`,
-        payload: {
-          fromStatus: row.status,
-          toStatus: target,
-          reviewRoundId: reviewRound.id,
-          revisionId: reviewRound.revision_id,
-          revisionNumber: reviewRound.revision_number,
-        },
-      });
-      return { ...toRequirement(updated), reviewRound: toReviewRound(reviewRound) };
     });
     res.json(result);
   }),

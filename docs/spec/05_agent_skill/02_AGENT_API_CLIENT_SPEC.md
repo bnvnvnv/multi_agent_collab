@@ -87,7 +87,7 @@ class CollabClient:
 
 ## 7. 方法签名建议
 
-与 `SKILL.md` v0.3 方法映射表保持一致：
+与 `SKILL.md` v0.4 方法映射表保持一致：
 
 ```python
 # 可信 Agent 身份
@@ -101,17 +101,14 @@ list_project_agent_roles(project_id)
 create_requirement(project_id, title, summary, markdown, structured_json, repository_ids=None)
 get_requirement(requirement_id)
 update_requirement(requirement_id, version, markdown, structured_json)
-submit_requirement_for_review(requirement_id)
 get_requirement_context(requirement_id)                   # GET /agent/requirements/{requirementId}/context
+submit_workflow_stage_review(scope_type, scope_id, stage, completion_summary=None, checklist=None, evidence_refs=None, structured_evidence=None)
+submit_requirement_stage_review(requirement_id, stage, completion_summary=None, checklist=None, evidence_refs=None, structured_evidence=None)
+get_requirement_stage_review_summary(requirement_id, stage)
+get_requirement_stage_gate(requirement_id, stage)
 create_feature(project_id, requirement_ids, title, summary, markdown, structured_json)
 get_feature(feature_id)
 update_feature(feature_id, version, markdown, structured_json)
-submit_feature_stage_review(feature_id, stage)
-get_feature_stage_review_summary(feature_id, stage)          # review.latestReviewRoundId 可直接恢复最新轮次
-get_feature_stage_gate(feature_id, stage)
-get_feature_stage_review_context(review_round_id)
-remediate_feature_stage_issue(feature_id, stage, issue_id, note)
-verify_feature_stage_issue_remediation(feature_id, stage, issue_id, remediation_id, passed, note=None)
 create_design_doc(project_id, feature_ids, title, summary, markdown, structured_json)
 get_design_doc(design_doc_id)
 update_design_doc(design_doc_id, version, markdown, structured_json)
@@ -125,8 +122,12 @@ freeze_contract(contract_id)
 
 # 任务与租约
 create_task(project_id, requirement_ids, feature_ids, design_doc_ids, title, goal, boundary, impact_areas, completion_criteria, contract_baseline_ids=None)
+update_task(task_id, version, ..., feature_ids=None, requirement_ids=None, design_doc_ids=None, contract_links=None)
+delete_task(task_id, version, idempotency_key=None)        # DELETE JSON body + Idempotency-Key
 get_task_gates(task_id)                                   # GET /tasks/{id}/gates
-submit_task_for_review(task_id)
+submit_task_stage_review(task_id, stage, completion_summary=None, checklist=None, evidence_refs=None, structured_evidence=None)
+get_task_stage_review_summary(task_id, stage)
+get_task_stage_gate(task_id, stage)
 add_task_dependency(task_id, depends_on_task_id)          # POST /tasks/{id}/dependencies
 claim_task(task_id, lease_minutes=120)
 start_task(task_id)                                       # POST /tasks/{id}/start
@@ -134,14 +135,14 @@ heartbeat_lease(task_id)                                  # POST /tasks/{id}/lea
 release_task(task_id, reason=None)                        # POST /tasks/{id}/release
 reopen_task(task_id, reason)                              # POST /tasks/{id}/reopen
 get_task(task_id)
-complete_task(task_id)
+complete_task(task_id)                                  # deprecated，仅旧客户端兼容；六阶段主流程不调用
 get_context_package(task_id)                              # 含 runnerAttestations 最小可信链
 get_next_actions(task_id)                                 # GET /agent/tasks/{taskId}/next-actions
 
-# Agent 工作池（assignmentKind 只在响应 item.extra 中，由服务端派生）
+# Agent 工作池（真实 scope/stage/target 只从服务端响应读取）
 get_work_queue(project_id, work_types=None, readiness=None)
 claim_next_work(project_id, work_types=None, target_id=None, lease_minutes=None, note=None)
-require_work_assignment_kind(work, expected_kind)         # 本地精确四值校验，不发请求
+claim_review_assignment(project_id, target_id, review_round_id, lease_minutes=60, note=None)
 complete_work_assignment(assignment_id)
 heartbeat_work_assignment(assignment_id, lease_minutes=60)
 release_work_assignment(assignment_id)
@@ -157,7 +158,7 @@ list_test_runs(task_id)                                   # GET /tasks/{id}/test
 submit_test_evidence(test_run_id, evidence_type, content) # POST /test-runs/{id}/evidences
 
 # 评审与 Issue
-get_current_review_round(target_type, target_id, target_stage=None)  # Feature 必须传 target_stage
+get_current_review_round(target_type, target_id, target_stage=None)  # Feature/ChangeSet 当前轮次在本地拒绝
 list_reviews(target_type, target_id, page=1, page_size=20, target_stage=None)
 submit_review(review_round_id, status, comments=None, comments_json=None)
 create_issue(project_id, task_id, title, description, severity, source)
@@ -194,15 +195,27 @@ get_conflicts(project_id)                                 # GET /graph/projects/
 get_timeline(project_id=None, actor_account_id=None, actor_api_key_id=None, from_time=None, to_time=None, page=1, page_size=20)
 ```
 
-`WORK_ASSIGNMENT_KINDS` 和本地 `require_work_assignment_kind` 的唯一合法值为
-`task_test`、`verification_stage_close`、`acceptance_stage_close`、`task_complete`。后端领取请求只支持
-`workTypes + targetId`，不支持 `assignmentKind` 参数；Client 不得把该字段拼进请求体。领取后若本地校验
-失败，必须使用响应中已有的 assignmentId 显式 release，不能继续执行错误种类的领域命令。
+工作池项必须携带可机器判定的真实目标：Requirement 只允许 `analysis/design/split`，Task 只允许
+`development/verification/acceptance`；Review 工作还必须携带 `reviewRoundId`。后端领取请求只支持工作池
+公开的过滤字段，Client 不得把展示文案或 prompt 解析成目标参数。领取后发现 scope/stage 不符合当前角色时，
+必须使用响应中的 assignmentId 显式 release，不能继续执行错误领域命令。
+
+`get_current_review_round` 只接受 Requirement analysis（不传 stage）、Requirement design/split、Task
+development/verification/acceptance 以及无 stage 的 DesignDoc/Contract。Migration 043/044 已永久关闭并禁止
+Feature/ChangeSet open ReviewRound，客户端必须在网络请求前拒绝；迁移前关闭历史仅通过 `list_reviews` 和
+三个 Feature 历史审计 GET 读取。
+
+`submit_workflow_stage_review` 只接受两组合法组合：Requirement 的 `analysis/design/split` 和 Task 的
+`development/verification/acceptance`。非 analysis 的四个可选参数序列化为
+`completionSummary/checklist/evidenceRefs/structuredEvidence`；所有参数均为 `None` 时不发送 request body。
+任一字段出现时，服务端把该对象固化到 `snapshot.stageSubmission` 并纳入证据 hash。客户端不得把这些字段
+当作领域 Gate 的替代物。Requirement analysis 直接绑定原生 Requirement Revision；Client 应在发请求前拒绝
+附加完成证据，并提示调用方先用 `update_requirement` 写入 Markdown/structuredJson、生成新版本后再提交。
 
 队列 readiness 由领域 evidence 和当前 active assignment 共同派生；
 `blockedBy.code=PRIOR_WORK_ASSIGNMENT_ACTIVE` 在前序 assignment 完成、释放或过期后解除，不要求查询或
-证明历史 completed receipt。claim 响应的 `item.extra.assignmentKind` 是客户端职责真源；项目自定义
-test/acceptance prompt 即使遗漏 `{{instructions}}` 也会被服务端追加系统强制步骤，但 Client 不能只信 prompt。
+证明历史 completed receipt。claim 响应的结构化 scope/stage/target 是客户端职责真源；项目自定义 prompt
+即使遗漏 `{{instructions}}` 也会被服务端追加系统强制步骤，但 Client 不能只信 prompt。
 
 非开发 assignment 的默认领取 TTL 为 60 分钟。长耗时工作调用
 `heartbeat_work_assignment(assignment_id, lease_minutes=60)`，客户端为每次逻辑心跳生成一个

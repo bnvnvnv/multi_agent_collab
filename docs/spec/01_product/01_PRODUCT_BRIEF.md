@@ -89,7 +89,7 @@ Agent 通过 API Key 和 Skill 调用系统，主要动作包括：
 - ChangeSet；
 - commit / PR；
 - 测试通过；
-- 代码评审通过；
+- Task development 对抗评审当前有效通过；
 - 无未关闭阻塞 Issue；
 - 基于当前有效上下文。
 

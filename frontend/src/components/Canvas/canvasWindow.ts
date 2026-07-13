@@ -1,4 +1,9 @@
-import type { CanvasData, CanvasEdgeDto, CanvasNodeDto } from '../../api/types';
+import type {
+  CanvasData,
+  CanvasEdgeDto,
+  CanvasNodeDto,
+  WorkflowReviewStage,
+} from '../../api/types';
 
 export const DEFAULT_CANVAS_NODE_LIMIT = 300;
 export const MAX_CANVAS_NODE_LIMIT = 2_000;
@@ -15,6 +20,37 @@ const ENTITY_TYPE_ALIASES: Record<string, string> = {
 export function canonicalCanvasEntityType(entityType: string): string {
   const normalized = entityType.trim().toLowerCase();
   return ENTITY_TYPE_ALIASES[normalized] ?? normalized;
+}
+
+export interface CanvasProjectionFocusTarget {
+  entityType: string;
+  entityId: string;
+}
+
+/** Map fact entities used by drawers/search to their concrete six-stage canvas projections. */
+export function canvasProjectionFocusTarget(
+  entityType: string,
+  entityId: string,
+  workflowStage?: WorkflowReviewStage,
+): CanvasProjectionFocusTarget {
+  const type = canonicalCanvasEntityType(entityType);
+  if (type === 'requirement') {
+    const projectedType = workflowStage === 'design'
+      ? 'requirement_design_phase'
+      : workflowStage === 'split'
+        ? 'task_split_phase'
+        : 'requirement_analysis_phase';
+    return { entityType: projectedType, entityId };
+  }
+  if (type === 'task') {
+    const projectedType = workflowStage === 'verification'
+      ? 'verification_phase'
+      : workflowStage === 'acceptance'
+        ? 'acceptance_phase'
+        : 'task';
+    return { entityType: projectedType, entityId };
+  }
+  return { entityType: type, entityId };
 }
 
 /**
@@ -78,10 +114,33 @@ export interface CanvasEntryViewport {
   zoom: number;
 }
 
+export interface CanvasReadableFitViewOptions {
+  minZoom: number;
+  maxZoom: number;
+  padding: number;
+  duration: number;
+}
+
+/** Minimum scale at which workflow card copy, references and workstations remain legible. */
+export function canvasReadableZoom(viewportWidth: number): number {
+  if (viewportWidth <= 720) return 0.86;
+  if (viewportWidth <= 1_100) return 0.74;
+  return 0.8;
+}
+
+/** Keep the native Fit View action readable; the remainder stays reachable by panning. */
+export function canvasReadableFitViewOptions(viewportWidth: number): CanvasReadableFitViewOptions {
+  return {
+    minZoom: canvasReadableZoom(viewportWidth),
+    maxZoom: 1.1,
+    padding: 0.1,
+    duration: 400,
+  };
+}
+
 /**
  * Keep the first workflow stage readable and leave the next stage visibly entering from the
- * right. The full five-stage overview remains available through the controls, but is not forced
- * into a tiny initial fit.
+ * right. The full six-stage topology remains pannable without forcing cards into a tiny fit.
  */
 export function canvasEntryViewport(
   node: Pick<CanvasNodeDto, 'entityType' | 'position'>,
@@ -89,7 +148,7 @@ export function canvasEntryViewport(
   sizeOf: (entityType: string) => { width: number; height: number },
 ): CanvasEntryViewport {
   const compact = viewport.width <= 720;
-  const zoom = compact ? 0.86 : viewport.width <= 1_100 ? 0.74 : 0.8;
+  const zoom = canvasReadableZoom(viewport.width);
   const leftInset = compact ? 18 : 32;
   const toolbarClearance = compact ? 52 : 56;
   const availableHeight = Math.max(1, viewport.height - toolbarClearance);

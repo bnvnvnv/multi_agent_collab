@@ -4,7 +4,7 @@ import type { Express } from 'express';
 import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/setup.js';
 import { getPool } from '../../database/db.js';
 import { assertProjectCapability, hashApiKey, type AuthContext } from '../../common/auth.js';
-import { approveFeatureStage, submitReviewDecision } from '../../test/helpers.js';
+import { submitReviewDecision } from '../../test/helpers.js';
 
 let app: Express;
 let projectId: string;
@@ -207,7 +207,7 @@ async function createTrustedAgent(
     'design:read', 'design:create', 'design:update', 'design:submit', 'design:freeze',
     'contract:read',
     'contract:create', 'contract:approve', 'task:create', 'task:approve',
-    'review:create', 'test_case:create', 'test_run:create',
+    'review:read', 'review:create', 'test_case:create', 'test_run:create',
   ];
   const key = await request(app)
     .post(`/api/v1/agent-identities/${identity.body.id}/api-keys`)
@@ -501,30 +501,50 @@ describe('可信 Agent Identity 与 RBAC', () => {
     });
     expect(forbiddenRequirement.status).toBe(403);
 
+    const prematureFeature = await request(app).post('/api/v1/features').set(analyst.auth).send({
+      projectId, title: 'RBAC feature', requirementIds: [requirement.body.id],
+    });
+    expect(prematureFeature.status).toBe(409);
+    expect(prematureFeature.body.code).toBe('REQUIREMENT_ANALYSIS_NOT_APPROVED');
+
+    const retiredSubmission = await request(app)
+      .post(`/api/v1/requirements/${requirement.body.id}/submit-review`)
+      .set(analyst.auth);
+    expect(retiredSubmission.status).toBe(404);
+
+    const unclaimedSubmission = await request(app)
+      .post(`/api/v1/requirements/${requirement.body.id}/stages/analysis/submit-review`)
+      .set(analyst.auth)
+      .send({});
+    expect(unclaimedSubmission.status).toBe(403);
+
+    const claimedAnalysis = await request(app)
+      .post('/api/v1/agent/work-queue/claim-next')
+      .set(analyst.auth)
+      .send({ projectId, workTypes: ['analysis'], targetId: requirement.body.id });
+    expect(claimedAnalysis.status).toBe(200);
+    const requirementSubmitted = await request(app)
+      .post(`/api/v1/requirements/${requirement.body.id}/stages/analysis/submit-review`)
+      .set(analyst.auth)
+      .send({});
+    expect(requirementSubmitted.status).toBe(201);
+    const reviewerActor = { accountId: stageReviewer.identity.accountId, auth: stageReviewer.auth };
+    const claimedReview = await request(app)
+      .post('/api/v1/agent/work-queue/claim-next')
+      .set(stageReviewer.auth)
+      .send({ projectId, workTypes: ['review'], targetId: requirement.body.id });
+    expect(claimedReview.status).toBe(200);
+    expect(claimedReview.body.item.extra.reviewRoundId).toBe(requirementSubmitted.body.reviewRound.id);
+    await submitReviewDecision(app, reviewerActor, requirementSubmitted.body.reviewRound.id);
+    const reviewReceipt = await request(app)
+      .post(`/api/v1/agent/work-queue/assignments/${claimedReview.body.claim.assignmentId}/complete`)
+      .set(stageReviewer.auth);
+    expect(reviewReceipt.status).toBe(200);
+
     const feature = await request(app).post('/api/v1/features').set(analyst.auth).send({
       projectId, title: 'RBAC feature', requirementIds: [requirement.body.id],
     });
     expect(feature.status).toBe(201);
-
-    const stageBlocked = await request(app).post('/api/v1/design-docs').set(architect.auth).send({
-      projectId, title: 'stage-blocked design', markdown: '# blocked', featureIds: [feature.body.id],
-    });
-    expect(stageBlocked.status).toBe(409);
-    expect(stageBlocked.body.code).toBe('FEATURE_STAGE_GATE_BLOCKED');
-
-    const requirementSubmitted = await request(app)
-      .post(`/api/v1/requirements/${requirement.body.id}/submit-review`)
-      .set(analyst.auth);
-    expect(requirementSubmitted.status).toBe(200);
-    const reviewerActor = { accountId: stageReviewer.identity.accountId, auth: stageReviewer.auth };
-    await submitReviewDecision(app, reviewerActor, requirementSubmitted.body.reviewRound.id);
-    await approveFeatureStage(
-      app,
-      reviewerActor,
-      feature.body.id,
-      'feature',
-      { accountId: analyst.identity.accountId, auth: analyst.auth },
-    );
 
     const design = await request(app).post('/api/v1/design-docs').set(architect.auth).send({
       projectId, title: 'RBAC design', markdown: '# design', featureIds: [feature.body.id],

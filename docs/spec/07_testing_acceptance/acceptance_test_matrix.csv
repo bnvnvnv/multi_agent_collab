@@ -1,16 +1,16 @@
 id,priority,category,scenario,steps_summary,expected_result
 AC-001,P0,Auth,API Key 鉴权,无 Key、无效 Key、Scope 不足、有效 Key 请求,401/403/成功均符合预期，Key 不明文入库
 AC-002,P0,Requirement,创建需求,POST /requirements,生成需求、版本、时间线、画布节点
-AC-003,P0,Feature,功能点拆分,POST /features 关联 requirement,功能点可查询并出现在图谱
+AC-003,P0,Feature,设计阶段功能点产物,analysis 批准后 POST /features 关联 requirement,功能点作为版本化设计产物可查询并用于 Task 覆盖但不生成主画布节点
 AC-004,P0,Contract,契约冻结,创建 contract 后 freeze，再尝试修改,冻结成功，修改返回 CONTRACT_FROZEN
-AC-005,P0,Task,任务契约校验,创建缺少 impactAreas 的任务并提交评审,返回校验失败
+AC-005,P0,Task,任务契约校验,创建缺少可写 path 影响范围的任务并提交 Requirement split 评审,split 证据门禁返回校验失败且不创建逐 Task ReviewRound
 AC-006,P0,Task,任务领取,ready task 调用 claim,生成 lease 和 context snapshot
 AC-006-1,P0,Task,并发领取与租约回收,Agent A/B 同时 claim 同一 ready 任务；A 停止心跳直至租约到期；B 重新 claim,后到者返回 409 TASK_ALREADY_CLAIMED；租约到期发 task.lease_expired 事件、任务回 ready；B 成功 claim
 AC-007,P0,Agent,Context Package,GET /agent/tasks/{id}/context-package,返回完整上下文和版本
-AC-008,P0,ChangeSet,提交 ChangeSet,POST /tasks/{id}/changesets,绑定 task/context/commit，状态变化
+AC-008,P0,ChangeSet,提交 development 代码证据,POST /tasks/{id}/changesets,绑定 task/context/commit 且状态变化；响应无 reviewRound、reviewStatus=pending、无 target=changeset review 工作
 AC-009,P0,Test,测试失败,POST failed test run,生成 Issue，任务变红
-AC-010,P0,Review,评审打回,POST review changes_requested,生成 Issue，任务 review_failed
-AC-011,P0,Task,完成检查,缺少测试/评审时 complete,返回 COMPLETION_CHECK_FAILED
+AC-010,P0,Review,development 评审打回,提交 Task development ReviewRound 后 POST review changes_requested,原开发节点生成 Issue 且任务 review_failed；ChangeSet 投影打回而不创建独立审核
+AC-011,P0,Task,完成检查,缺少 required 测试或 Task development 当前批准时尝试 acceptance 批准,完成门禁拒绝且 Task 不进入 done
 AC-012,P0,Requirement,需求状态汇总,所有任务 done,需求 done
 AC-013,P0,Canvas,画布展示,GET /canvas,包含节点边和正确颜色
 AC-014,P0,Timeline,时间线,查询 task timeline,包含关键事件和 actor
@@ -19,9 +19,9 @@ AC-101,P1,Conflict,影响范围冲突,两个 active task 修改同一 API,生成
 AC-102,P1,Context,上下文过期,Contract 变更后旧 snapshot 提交,返回 stale 或标记
 AC-103,P1,Change,Change Request 流程,对冻结对象发起 Change Request 并接受,生成变更请求、受影响任务被标记、上下文标记过期
 AC-104,P1,Realtime,实时刷新,任务状态变化后观察画布,画布节点状态无需手动刷新即可更新
-AC-105,P1,Canvas,Q 版小人四态动画,任务依次进入 in_progress、test_failed/review_failed、done 并将节点移出视口,in_progress 时节点小人 busy 动画；失败态时 error 动画；done 瞬间 celebrate 后回 idle；视口外动画暂停
+AC-105,P1,Canvas,Q 版小人四态动画,阶段依次出现 active assignment、changes_requested、current approved 并将节点移出视口,active execution 时节点小人 busy 动画；原节点打回时 error 动画；current approved 首次跃迁时 celebrate 后回 idle；视口外动画暂停
 AC-106,P1,Realtime,人类多人实时协作,两个浏览器会话打开同一画布：查看在线列表、A 编辑设计文档、A 拖拽节点,双端在线用户列表互见；B 端节点显示软锁头像；A 拖拽后 B 端 2 秒内同步位置；SSE 使用一次性 stream token 鉴权
 AC-107,P1,TestEnv,测试环境子系统,Agent 领取环境、调用一次性凭证接口、应用快照、停止续约等待租约过期,领取成功且响应不含明文凭证；凭证一次性获取（二次被拒）；快照应用成功；租约过期后环境回收并回到 available
-AC-108,P1,TaskSplit,任务拆分建议,对已批准设计文档调用 POST 拆分建议接口,返回任务草案列表，每个草案含 goal/boundary/completionCriteria
+AC-108,P1,TaskSplit,任务拆分建议,design 当前批准并领取 split 工作后分别对有/无可靠来源的 DesignDoc 调用 POST 拆分建议接口,可靠来源返回含 goal/boundary/completionCriteria/testRequirements 的开发 Task 草案并支持多 Feature；无来源返回 409 且无 src/* 或测试 Task 占位
 API-CONF-001,P1,Conflict,冲突检测查询,两个任务声明重叠 impact area 后 GET /graph/projects/{id}/conflicts,返回冲突列表，包含任务 id 和重叠 impact area
 API-CONF-002,P1,Conflict,ChangeSet 超范围警告,提交 changedAreas 超出任务声明范围的 ChangeSet,返回警告并记录，可在任务详情查看

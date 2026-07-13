@@ -9,8 +9,8 @@ describe('场景 6：影响范围冲突', () => {
   it('两个任务均声明 api:POST:/pay 且进入 active，系统检测冲突并可在画布冲突视图查看', async () => {
     const ctx = await newProject('s6');
     const requirement = await createRequirement(ctx, '冲突检测需求');
-    const feature = await createFeature(ctx, [requirement.id], '支付接口');
     await approveRequirement(ctx, requirement.id);
+    const feature = await createFeature(ctx, [requirement.id], '支付接口');
     const design = await prepareMinimalFeatureDesign(ctx, feature.id, '冲突检测场景');
 
     // 1. 任务 A：影响 api:POST:/pay，approve → ready（active）

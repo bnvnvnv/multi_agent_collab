@@ -2,9 +2,10 @@ import type pg from 'pg';
 import type { AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
 
-import type { FeatureReviewStage } from './feature-stage-review.js';
-
 export type ReviewRoundTarget = 'requirement' | 'feature' | 'design_doc' | 'contract' | 'task' | 'changeset';
+export type ReviewTargetStage =
+  | 'analysis' | 'design' | 'split'
+  | 'feature' | 'development' | 'verification' | 'acceptance';
 
 interface RevisionMapping {
   table: string;
@@ -66,7 +67,7 @@ async function resolveRevision(
   targetType: ReviewRoundTarget,
   targetId: string,
   revisionNumber: number,
-  targetStage?: FeatureReviewStage,
+  targetStage?: ReviewTargetStage,
 ): Promise<string> {
   if (targetType === 'changeset') {
     if (revisionNumber !== 1) throw Errors.versionConflict(revisionNumber, 1);
@@ -89,6 +90,21 @@ async function resolveRevision(
         targetId,
         targetStage,
         revisionNumber,
+      });
+    }
+    return revision.id as string;
+  }
+  if ((targetType === 'requirement' || targetType === 'task') && targetStage) {
+    const revision = (
+      await client.query(
+        `SELECT id FROM workflow_stage_revisions
+          WHERE scope_type = $1 AND scope_id = $2 AND stage = $3 AND revision_number = $4`,
+        [targetType, targetId, targetStage, revisionNumber],
+      )
+    ).rows[0];
+    if (!revision) {
+      throw Errors.conflict('REVISION_NOT_FOUND', '工作流阶段的不可变 Revision 不存在', {
+        targetType, targetId, targetStage, revisionNumber,
       });
     }
     return revision.id as string;
@@ -139,10 +155,17 @@ export async function openReviewRound(
     projectId: string;
     targetType: ReviewRoundTarget;
     targetId: string;
-    targetStage?: FeatureReviewStage;
+    targetStage?: ReviewTargetStage;
     revisionNumber: number;
   },
 ) {
+  if (input.targetType === 'changeset') {
+    throw Errors.conflict(
+      'CHANGESET_REVIEW_RETIRED',
+      'ChangeSet 是代码证据，代码审核必须使用 Task development 阶段评审',
+      { changesetId: input.targetId, targetStage: 'development' },
+    );
+  }
   const existing = (
     await client.query(
       `SELECT * FROM review_rounds
@@ -159,8 +182,15 @@ export async function openReviewRound(
       roundNumber: existing.round_number,
     });
   }
-  if ((input.targetType === 'feature') !== Boolean(input.targetStage)) {
-    throw Errors.validation('targetStage 仅用于且必须用于功能点阶段评审', {
+  const stageAllowed = input.targetType === 'feature'
+    ? ['feature', 'design', 'development', 'verification', 'acceptance'].includes(input.targetStage ?? '')
+    : input.targetType === 'requirement'
+      ? !input.targetStage || ['analysis', 'design', 'split'].includes(input.targetStage)
+      : input.targetType === 'task'
+        ? !input.targetStage || ['development', 'verification', 'acceptance'].includes(input.targetStage)
+        : !input.targetStage;
+  if (!stageAllowed) {
+    throw Errors.validation('targetStage 与评审目标类型不匹配', {
       targetType: input.targetType,
       targetStage: input.targetStage ?? null,
     });
@@ -194,7 +224,7 @@ export async function openReviewRound(
       ],
     )
   ).rows[0];
-  if (input.targetType !== 'feature' && input.targetType !== 'changeset') {
+  if (input.targetType !== 'feature' && !input.targetStage) {
     const unresolvedAtCurrentRevision = await client.query(
       `SELECT issue.id
          FROM issues issue
@@ -258,7 +288,7 @@ export async function loadOpenReviewRound(
   targetType: ReviewRoundTarget,
   targetId: string,
   forUpdate = false,
-  targetStage: FeatureReviewStage | null = null,
+  targetStage: ReviewTargetStage | null = null,
 ) {
   const row = (
     await db.query(

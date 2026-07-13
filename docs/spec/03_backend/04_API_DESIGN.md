@@ -1,6 +1,6 @@
 # API 设计说明
 
-> 版本：v0.5
+> 版本：v0.6
 
 ## 1. API 原则
 
@@ -14,7 +14,7 @@
 - 所有关键写操作写入 TimelineEvent；
 - 所有创建操作返回 `201`，所有操作定义 `400/401/403/404/409` 错误响应（统一 ErrorResponse，含 code/message/details）；
 - 评审结论必须通过 `ReviewRound` 绑定不可变 Revision；
-- 任务评审、领取和完成共享服务端 Gate，并可通过查询接口解释失败原因。
+- 任务领取和完成共享服务端 Gate，并可通过查询接口解释失败原因；TaskContract 完整性由 Requirement split 统一裁决。
 
 ## 2. 请求头与鉴权
 
@@ -91,9 +91,10 @@ POST /tasks/{id}/dependencies
 POST /test-runs/{id}/evidences
 POST /reviews
 GET /review-rounds/current?targetType=&targetId=&targetStage=
-GET /features/{id}/stages/{stage}/review-summary
-GET /features/{id}/stages/{stage}/gate
-GET /review-rounds/{reviewRoundId}/feature-stage-context
+GET /requirements/{id}/stages/{stage}/review-summary
+GET /requirements/{id}/stages/{stage}/gate
+GET /tasks/{id}/stages/{stage}/review-summary
+GET /tasks/{id}/stages/{stage}/gate
 GET /tasks/{id}/gates
 GET /agent/work-queue
 POST/GET /issues、GET /issues/{id}
@@ -106,25 +107,22 @@ POST/GET /change-requests、GET /change-requests/{id}
 用于状态流转。
 
 ```text
-/requirements/{id}/submit-review        （返回当前 Revision 的 open Review Round）
-/features/{id}/stages/{stage}/submit-review
-                                            （服务端固化阶段事实快照；targetType=feature，targetId 为真实 Feature id）
-/features/{id}/stages/{stage}/issues/{issueId}/remediate
-                                            （贡献者声明整改并固化当前证据 hash；Issue 进入 fixing）
-/features/{id}/stages/{stage}/issues/{issueId}/verify-remediation
-                                            （独立主体复核同一整改快照；通过后仍须重新提交原阶段评审）
+/requirements/{id}/stages/{stage}/submit-review
+                                            （唯一 Requirement 阶段提交入口；stage=analysis|design|split，
+                                             要求精确执行占用，固化阶段事实）
+/tasks/{id}/stages/{stage}/submit-review
+                                            （stage=development|verification|acceptance，固化 Task 阶段事实）
 /design-docs/{id}/submit-review         （返回当前 Revision 的 open Review Round）
 /design-docs/{id}/freeze
 /contracts/{id}/submit-review           （Contract 独立评审）
 /contracts/{id}/freeze                  （返回活动 Contract Baseline，不增加 version）
-/tasks/{id}/submit-review               （review Gate 要求至少一个非 read 的有效 path ImpactArea）
 /reviews                                （携带 reviewRoundId；非 commented 结论关闭轮次并流转目标）
 /tasks/{id}/claim
 /tasks/{id}/start
 /tasks/{id}/release
 /tasks/{id}/lease/heartbeat
 /tasks/{id}/changesets      （即提交 ChangeSet，替代旧的 /tasks/{id}/submit-changeset）
-/tasks/{id}/complete
+/tasks/{id}/complete                    （deprecated，仅旧客户端兼容；主流程由 acceptance Review approved 原子完成）
 /tasks/{id}/reopen
 /agent/work-queue/claim-next
 /agent/work-queue/assignments/{assignmentId}/complete
@@ -140,80 +138,70 @@ POST/GET /change-requests、GET /change-requests/{id}
 /change-requests/{id}/close
 ```
 
-Feature 主流程阶段评审使用 `feature_stage_revisions`，stage 固定为
-`feature/design/development/verification/acceptance`。Revision 保存服务端观察到的结构化事实快照、
-`evidence_hash`、提交人 principal 三元组，以及前序有效批准轮次。ReviewRound 使用真实
-`target_type=feature + target_id=Feature.id + target_stage`；不得以 `development_phase:*` 等 Canvas
-synthetic id 作为目标。`design` Stage 仍是强制 Gate，但主画布只把它聚合到 Requirement 根节点，不物化
-`design_phase`。评审打回生成关联到原 Feature 和 Review 的 Issue，但不修改 Feature 状态，也不创建主画布节点。
-Feature 阶段 Issue 使用 `issue_links.relation_type=stage:{stage}` 保存原阶段；Graph/Canvas 投影不得先折算为
-Task 集合再广播。`stage:design` 进入对应 `designGates[].issues` 和 Requirement 根节点问题摘要，其他
-`stage:*` 只进入同 Feature 的对应阶段。非阶段 Issue 按可信 `source_type` 分流，禁止跨阶段重复展示。
-其中普通 `source_type=review` Issue 必须解析其 ReviewRound 的不可变目标：Requirement 目标只进入真实
-Requirement 根节点，DesignDoc/Contract 目标只进入其关联 Feature 的 design Gate；这三类目标禁止经
-`context.taskIds` 扩散到 Requirement 下其他 Feature。显式 `stage:*` 链接拥有更高优先级。
-`latestApprovedFeatureStage` 只有在最新轮次 approved、证据 hash 未过期且前序批准链仍一致时才通过，供后续
-设计领取、验证、验收和完成命令作为服务端门禁复用。
+主流程阶段评审使用 Requirement/Task 两类真实作用域：
+
+| 阶段 | Review 目标 | 不可变证据载体 | 前序当前有效批准 |
+|---|---|---|---|
+| `analysis` | Requirement | 当前 `requirement_version` | 无 |
+| `design` | Requirement + `target_stage=design` | `workflow_stage_revision` | 同 Requirement `analysis` |
+| `split` | Requirement + `target_stage=split` | `workflow_stage_revision` | 同 Requirement `design` |
+| `development` | Task + `target_stage=development` | `workflow_stage_revision` | Task 所属 Requirement `split` |
+| `verification` | Task + `target_stage=verification` | `workflow_stage_revision` | 同 Task `development` |
+| `acceptance` | Task + `target_stage=acceptance` | `workflow_stage_revision` | 同 Task `verification` |
+
+`analysis` 路由复用 Requirement 原生 submit-review 和不可变版本；其余五个阶段在提交时保存服务端观察到的
+结构化 snapshot、`evidence_hash`、贡献者 principal 三元组，以及前序有效批准轮次。ReviewRound 必须指向
+真实 Requirement/Task 及其阶段 Revision；`requirement_design_phase:*`、`verification_phase:*` 等 Canvas
+synthetic id 不是 API 目标。
 
 阶段顺序及证据口径固定如下：
 
-1. `feature`：关联 Requirement 当前 Revision 已评审通过，功能点事实完整；
-2. `design`：DesignDoc 与每个 Contract 先分别完成自身评审，随后冻结 DesignDoc，并为每个 Contract
-   冻结活动 Baseline；全部事实齐备后才提交 Feature `design` 阶段评审；
-3. `development`：Feature 下全部开发工作项均有当前 ChangeSet、可信 Git Verification、commit 和已批准
-   代码评审后，才提交阶段评审；批准有效后才能创建 TestRun；
-4. `verification`：每个工作项至少有 required TestCase，且当前 ChangeSet 上每个 required TestCase 的
-   最新 TestRun 均通过后提交；批准有效后才开放完整验收；
-5. `acceptance`：服务端以项目级批量查询逐 Task 重算完整 Task Completion Gate，至少检查当前有效
-   ChangeSet、可信 Git Verification、当前 ChangeSet 批准 Review、required TestCase 最新执行、项目 CI/
-   机器验收策略、Context Snapshot、硬依赖、high/critical Issue、冲突和活动 Contract Baseline；再检查
-   Feature/Task high/critical Issue、`stage:acceptance` Issue 与 Feature 下任一 open Conflict。不得以
-   `task.status=done`、历史完成回执或局部分页结果替代。全部通过后由验收 Agent 提交，再由独立评审人
-   批准；只有当前 acceptance 批准有效时，任务和上层需求才允许完成。
+1. `analysis`：Requirement 当前 Revision 明确目标、范围、非目标、约束和验收口径；
+2. `design`：DesignDoc 与每个 Contract 分别通过自身评审并冻结，Feature 作为该设计 Revision 的版本化、
+   结构化产物一并固化；Feature 不进入主画布，也不单独承担主流程 Gate；
+3. `split`：固化真实 Task Revision、Task 到 Feature 的覆盖、影响范围、依赖、Contract Baseline、边界和
+   逐 Task 完成标准；拆分评审当前有效后，才首次派生 N 个 Task 分支；
+4. `development`：单个 Task 的当前 ChangeSet、可信 Git Verification、commit 和 CI（如要求）齐备后提交；
+   该 Task development ReviewRound 本身就是唯一代码审核，不存在前置的 ChangeSet ReviewRound；
+5. `verification`：同一 Task 恰好一个测试阶段，其中可包含多个 required/optional TestCase；当前 ChangeSet
+   上全部 required TestCase 的最新 TestRun 满足门禁后提交；
+6. `acceptance`：对同一 Task 重算完整 Completion Gate，至少检查当前 ChangeSet、可信 Git Verification、
+   Task development 当前有效批准、required TestCase 最新执行、CI/机器验收策略、Context Snapshot、硬依赖、Issue、冲突
+   和活动 Contract Baseline。全部通过并获得当前有效 acceptance 批准后，Task 才允许完成；全部 Task
+   验收通过后 Requirement 才能完成。
 
-`GET .../gate` 只回答“前序阶段批准是否允许进入该阶段”，不能证明本阶段证据已完整。
-`GET .../review-summary` 必须同时返回 `entryGate` 与实时重算的 `evidenceGate`；UI 用后者解释节点为何
-`problem`，至少展示未满足的 Task Completion、high/critical Issue 和 open Conflict，不能只在提交时返回
-409。`submit-review` 会在事务中再次计算本阶段 Evidence Gate 并固化快照。`review-summary.review.latestStatus`
-仅是数据库中最新轮次的历史结论；自动化必须读取 `isCurrent`、`effectiveStatus` 和 `invalidReason`，
-不得把已因证据变化或前序批准变化而变成 `stale` 的 approved 当成放行凭证。
+`GET .../gate` 回答前序阶段是否有当前有效批准，不能替代本阶段 Evidence Gate。`review-summary` 返回历史
+`latestStatus` 以及 `isCurrent/effectiveStatus`；自动化只能把
+`effectiveStatus=approved && isCurrent=true` 当作放行凭证。提交和批准时都必须重新核对前序批准链与当前
+evidence hash；证据或前序批准变化后，旧 approved 变为 `stale`，不得自动复活。
 
-Canvas 对 `feature/development/verification/acceptance` 使用同一 fail-closed 映射：仅
-`effectiveStatus=approved && isCurrent=true` 返回 `done`；Evidence Gate 已齐全但未形成当前有效批准时返回
-`ready`；最新轮次 open 时返回 `reviewing`；stale 返回 `context_stale`；changes_requested/rejected 保持
-原结论。投影不得用下游 Task done、TestRun passed 或后续阶段 approved 覆盖当前阶段 Review 真值，
-`aggregatedStatus` 也必须从该阶段结果派生。
+产品审核状态统一映射为四态：无 open 轮次且可执行为 `available`，open 轮次为 `pending_review`，当前有效
+批准为 `approved`，`changes_requested/rejected` 都展示为 `changes_requested`。active assignment/lease
+是与审核状态正交的执行占用，由 worker busy 状态表达，不增加第五种审核结论。Task/evidence 的 canonical
+`ready` 仍用于内部工作流，不得直接作为 Canvas 产品审核状态返回。
+
+主画布首次只物化需求分析节点。分析批准后首次派生需求设计，设计批准后首次派生任务拆分，拆分批准后
+首次派生每个真实 Task 的代码编写节点，development 批准后首次派生该 Task 的测试节点，测试批准后首次派生该 Task
+的验收节点。已合法派生的节点在上游 stale 后必须保留身份和坐标、保持四态审核生命周期，并叠加
+`blocked/context_stale` qualifier。
+含 N 个已派生 Task 的完整投影固定为 `3 + 3N` 节点、`2 + 3N` 条 `workflow_next` 边。
 
 Canvas 物化缓存键为 `(project_graph_revision, projection_version)`；当前语义版本固定为
-`CANVAS_PROJECTION_VERSION=3`。任一缓存版本不是 v3 时，读取路径必须在项目锁内重物化，不能继续返回
-旧阶段、旧 Issue 归属、旧 acceptance readiness 或旧根节点布局。
+`CANVAS_PROJECTION_VERSION=5`。任一旧版本必须在项目锁内重物化，不能继续返回 Feature 主节点、旧阶段
+Issue 归属、旧 acceptance readiness 或旧布局列。
 
-主画布 Requirement 节点的 workflow 数据返回逐 Feature `designGates` 摘要，调用方通过真实
-`featureId + stage=design` 进入 review-summary、gate 和提交/决策流程。Feature、编码、测试、验收节点的
-`detailTarget` 一律是所属真实 Feature；Drawer 通过 `GET /tasks?projectId=&featureId=` 加载全部 Agent
-工作项及其证据入口。服务端和客户端都禁止选取任意首个 Task 作为阶段详情的隐式代表。
+需求分析、需求设计和任务拆分节点的 `detailTarget` 都指向真实 Requirement，并携带对应 stage；开发、
+测试和验收节点一律指向所属真实 Task。Feature 只在需求设计详情内展示；服务端和客户端都禁止用 Feature
+或任意首个 Task 代理阶段详情。
 
-独立评审人先调用 `GET /review-rounds/{reviewRoundId}/feature-stage-context` 读取 Review Round 绑定的
-不可变 snapshot、hash 与 contributors，再通过 `POST /reviews` 给出结论。阶段 Issue 的修复者调用
-`remediate` 固化整改快照，另一隔离主体调用 `verify-remediation`；若期间证据变化，复核会 fail closed。
-复核通过只解决该 Issue，不恢复旧 Review Round，贡献者必须在同一个 Feature/stage 上创建新轮次。
+评审人通过 ReviewRound 读取其绑定的不可变 Revision/snapshot/hash/contributors，再调用 `POST /reviews`。
+负面结论生成关联原 Requirement/Task、原 stage 与 Review 的 Issue，不改变节点身份。整改发生在原作用域和
+原阶段，修复后创建新 Revision 和新 ReviewRound；旧批准与旧快照永不恢复，也不得生成“打回”节点。
 
-Agent 工作池中 `workType` 只是工种，`test` 与 `acceptance` 不能直接决定领域动作。服务端在
-`WorkItem.extra.assignmentKind` 返回以下精确职责：
-
-| assignmentKind | workType | 目标 | 回执前必须完成 |
-|---|---|---|---|
-| `task_test` | `test` | Task | 持有人为当前 ChangeSet 创建 required TestCase 或提交 TestRun，且全部 required 最新结果通过 |
-| `verification_stage_close` | `test` | Feature | 持有人提交 Feature verification Review Round；回执不等待评审结论 |
-| `acceptance_stage_close` | `acceptance` | Feature | 持有人提交 Feature acceptance Review Round；回执不等待评审结论 |
-| `task_complete` | `acceptance` | Task | acceptance 摘要仍 current/approved 后调用 `complete_task`，Task 已为 done |
-
-正常执行顺序为：逐 Task 领取 `task_test`、补齐测试领域证据并完成回执；领取 Feature
-`verification_stage_close`、提交阶段评审并完成回执；独立 reviewer 批准；领取 Feature
-`acceptance_stage_close`、提交阶段评审并完成回执；独立 reviewer 批准且摘要
-`isCurrent=true/effectiveStatus=approved`；最后逐 Task 领取 `task_complete`，执行 `complete_task` 后显式
-完成 assignment。`complete_work_assignment` 只是验证并关闭执行回执，不能替代阶段评审、独立批准或
-Task workflow command。
+Agent 工作池中的 `workType` 只是工种，不能决定业务阶段。工作项必须明确真实 `scopeType + scopeId + stage`：
+需求分析、需求设计、任务拆分分别作用于同一 Requirement；编码、测试、验收分别作用于同一 Task；对抗评审
+作用于该阶段的 open ReviewRound。阶段 `submit-review` 成功时原子关闭对应 execution assignment；这不能
+替代独立 `POST /reviews`。批准 Task acceptance 的同一事务会完成 Task，不存在额外主流程完成命令。
 
 非开发 assignment 也是有界租约。长耗时工作必须调用
 `POST /agent/work-queue/assignments/{assignmentId}/heartbeat` 续期；命令只允许领取时的精确
@@ -221,15 +209,14 @@ Account/API Key/Agent Principal 调用，并重新检查对应工种能力。每
 `expiresAt`，写入 `work.heartbeat` Timeline/Audit，并受 `Idempotency-Key` 保护。已过期、completed 或
 released 的 assignment 不能续期；过期后必须从工作池重新领取，禁止复活历史占用。
 
-工作池 readiness 以当前领域 evidence 为事实源，并额外检查前序工作是否仍被 active assignment 占用：
-verification 收口检查同 Feature 的 Task `task_test`，acceptance 收口检查 Feature
-`verification_stage_close`，Task 最终完成检查其 Feature `acceptance_stage_close`。存在有效租约时返回
-`blockedBy.code=PRIOR_WORK_ASSIGNMENT_ACTIVE`；assignment 完成、主动释放或租约过期后该占用解除，并按
-当前 evidence 重新开放。服务端不要求存在历史 completed receipt，客户端也不得用回执历史替代 evidence。
+工作池 readiness 以当前领域 evidence 和前序当前有效批准为事实源，并额外检查同一阶段是否已有 active
+assignment。存在有效租约时返回 `blockedBy.code=PRIOR_WORK_ASSIGNMENT_ACTIVE`；assignment 完成、主动
+释放或租约过期后占用解除，再按当前证据重新开放。服务端不以历史 completed receipt 代替 ReviewRound、
+Evidence Gate 或前序批准，客户端也不得自行这样推导。
 
-项目自定义 `test` / `acceptance` prompt 建议保留 `{{instructions}}`，由服务端在该位置注入四类职责的
-强制步骤；若模板遗漏占位符，runtime 必须把渲染后的“系统强制执行步骤”追加到 prompt 末尾，不能让
-自定义模板静默覆盖安全流程。`item.extra.assignmentKind` 始终是机器可判定职责，prompt 不是协议真源。
+项目自定义 prompt 建议保留 `{{instructions}}`，由服务端注入该工作项的真实 scope、stage、前序 Gate、
+产出要求和提交命令；模板遗漏占位符时，runtime 必须把“系统强制执行步骤”追加到 prompt 末尾。prompt
+不是协议真源，Agent 必须以工作项结构化目标和服务端 Gate 为准。
 
 Issue 命令不接受仅由客户端自报的修复/验证结论：
 
@@ -276,16 +263,25 @@ Content-Type: application/json
 {"reviewRoundId":"...","status":"approved|changes_requested|rejected|commented"}
 ```
 
-`reviewRoundId` 是权威目标；兼容的 targetType/targetId/targetVersion 如同时提供必须一致。`commented` 只追加意见，不关闭轮次；其余结论关闭轮次并由服务端推进需求、设计、Contract、任务或 ChangeSet。四类旧 direct approve 端点不存在。
+`reviewRoundId` 是权威目标；兼容的 targetType/targetId/targetVersion 如同时提供必须一致。`commented` 只追加意见，
+不关闭轮次；其余结论关闭轮次并由服务端推进需求、设计、Contract 或 Requirement/Task 工作流阶段。四类旧
+direct approve 端点不存在。ChangeSet 提交不创建 ReviewRound；Task development 阶段承担唯一代码审核，
+其终态结论投影到当前 ChangeSet 的 `status/reviewStatus`。
 
-Requirement、DesignDoc、Contract、Task 的负面 Review 自动生成 Issue。目标必须先产生更新的不可变
+Requirement、DesignDoc、Contract、工作流阶段及历史 Task 的负面 Review 自动生成 Issue。目标必须先产生更新的不可变
 Revision 才能重提；新 ReviewRound 以 `remediationIssueIds` / `remediationIssueCount` 固化同目标较旧
 负面 Review 的待整改 Issue。若新轮独立评审 approved，服务端在同一事务中以新 Revision/hash 作为
 Resolution 证据、以 approved Review 作为 trusted Verification 证据，并按 resolved → verified → closed
 记录 Timeline 后关闭这些 Issue；若新轮再次 changes_requested/rejected，旧 Issue 保持未关闭并为当前
-负面 Review 新建 Issue。Feature 阶段聚合评审继续使用其专用阶段快照整改协议，ChangeSet 使用代码/执行证据协议。
+负面 Review 新建 Issue。Requirement/Task 阶段 Review 必须保留原 stage 链接；ChangeSet 仅作为 Task
+development Revision 中的代码/Git/CI 证据。
 
-`GET /tasks/{id}/gates` 返回 `review`、`claim`、`completion` 三组相同结构的裁决：`passed`、逐项 `checks` 和 `missingConditions`。命令端点与 Agent next-actions 使用同一 Gate 实现，调用方不得自行复制一套放行规则。
+TaskContract 不再单独 `submit-review`；Requirement split Revision 固化全部 TaskContract 并统一接受对抗评审。
+服务端在 split 当前批准事务中把关联 `draft/changes_requested` Task 原子释放到 `ready`。历史无 stage 的
+Task ReviewRound 与通用 `POST /reviews` 决策仍可读取和闭合，但不得用于创建新流程门禁。
+
+`GET /tasks/{id}/gates` 返回 `claim`、`completion` 两组相同结构的裁决：`passed`、逐项 `checks` 和
+`missingConditions`。命令端点与 Agent next-actions 使用同一 Gate 实现，调用方不得自行复制放行规则。
 
 ### 4.4 Graph API
 
@@ -311,12 +307,12 @@ PATCH /canvas/nodes/{id}      （保存节点位置）
 
 `canvas_nodes.position_locked` 是服务端视图状态，不由客户端任意写入：
 
-- 新物化节点为 `false`；常规投影刷新和新增 Feature 会重算所有未锁定节点，使完整分支保持同一行并让
+- 新物化节点为 `false`；常规投影刷新和新增 Task 分支会重算所有未锁定节点，使完整分支保持同一行并让
   未锁定 Requirement 根节点垂直居中；
 - `PATCH /canvas/nodes/{id}` 只要提交 `x` 或 `y`，就原子保存坐标并把该节点锁定；只更新尺寸、折叠或
   z-index 不改变锁；
 - `PATCH /canvas/views/{id}/layout` 中提交坐标的每个节点均锁定；
-- 后续常规投影刷新保留锁定坐标，不能因状态、证据或新增 Feature 覆盖用户布局。
+- 后续常规投影刷新保留锁定坐标，不能因状态、证据或新增 Task 分支覆盖用户布局。
 
 ### 4.6 Timeline API
 
@@ -326,7 +322,16 @@ GET /timeline?projectId=&targetType=&targetId=&actorAccountId=&actorApiKeyId=&fr
 
 ### 4.7 任务拆分建议 API
 
-用于任务拆分建议引擎（设计见 `02_architecture/09_TASK_SPLITTING_DESIGN.md`）。拆分建议返回的任务草案包含 goal / boundary（inScope/outOfScope）/ completionCriteria，与任务契约模型对齐，可直接用于 `POST /tasks` 创建任务。
+用于任务拆分建议引擎（设计见 `02_architecture/09_TASK_SPLITTING_DESIGN.md`）。拆分工作只能在 Requirement
+`design` 当前有效批准后领取。Feature 是该 design Revision 的结构化产物，不是拆分节点；创建 Task 时通过
+`featureIds` 显式覆盖一个或多个 Feature。
+
+建议草案包含 `goal`、`boundary`、`completionCriteria`、`testRequirements`、语义 ImpactArea 与依赖提示。
+建议本身不创建 Task，也不包含由执行 Agent 才能确认的仓库 path、Feature 覆盖和 Contract Baseline；这些字段
+必须在 `POST /tasks` 或 split 提交评审前补齐。每个 Task 的测试要求在其唯一测试节点内展开为多个 TestCase，
+不生成独立测试 Task。DesignDoc 同时缺少结构化 impact 和非 deprecated Contract 时返回
+`409 WORKFLOW_STAGE_EVIDENCE_INCOMPLETE`，`missingConditions` 含 `structured_design_or_contract`，且不返回
+`src/*` 占位建议。
 
 ```text
 POST /design-docs/{id}/suggest-split     （生成任务拆分建议，按策略分组并给出推荐策略）
@@ -408,23 +413,28 @@ POST /api/v1/tasks/{taskId}/claim
 - 任务状态变为 claimed；
 - 写入 TimelineEvent。
 
-### 6.2 完成任务
+### 6.2 Task Acceptance 自动完成与兼容接口
+
+标准六阶段主流程在独立 reviewer 批准当前 Task acceptance ReviewRound 时，于同一事务重算以下门禁并将
+Task 置为 `done`。新客户端不得在批准后再编排完成命令。
+
+旧客户端兼容端点仍保留，但不属于标准主流程：
 
 ```http
 POST /api/v1/tasks/{taskId}/complete
 ```
 
-服务端检查：
+acceptance 批准事务与兼容端点都必须检查：
 
 - 最新 ChangeSet 有效；
 - Required TestRun 均通过；
-- ChangeSet 当前 Review Round approved；
+- Task development ReviewRound 当前有效批准（ChangeSet `reviewStatus=approved` 只是该结论的投影）；
 - 所有关联 Issue 均已通过可信复验关闭，或存在授权治理角色的结构化 RiskAcceptance；
 - ContextSnapshot 未过期；
 - 依赖任务完成；
 - Contract Baseline 仍有效。
 
-成功后：
+acceptance 批准成功后：
 
 - 任务状态变为 done；
 - 写入 TimelineEvent；

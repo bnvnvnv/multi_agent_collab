@@ -11,31 +11,32 @@ import { Errors } from '../../common/errors.js';
 import { h, parseBody, pathParam } from '../../common/http.js';
 import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { performClaim, sweepExpiredLease } from '../task/task.controller.js';
-import { evaluateTaskClaimGate, evaluateTaskCompletionGate } from '../task/task-gates.js';
+import { evaluateTaskClaimGate } from '../task/task-gates.js';
 import {
-  evaluateFeatureStageEvidenceGate,
-  evaluateFeatureStageEntryGate,
-  getFeatureStageReviewSummary,
-  latestApprovedFeatureStage,
-  type FeatureReviewStage,
-} from '../review/feature-stage-review.js';
+  evaluateWorkflowStageEvidenceGate,
+  evaluateWorkflowStageEntryGate,
+  getWorkflowStageReviewSummary,
+  latestApprovedWorkflowStage,
+  type WorkflowReviewStage,
+  type WorkflowScopeType,
+} from '../review/workflow-stage-review.js';
 import { DEFAULT_WORK_PROMPTS, WORK_TYPES, WORK_TYPE_LABELS, renderPrompt, type WorkType } from './prompts.js';
 
 export const workQueueRouter = Router();
 
 /**
- * Agent 工作池（UI 设计系统 §9.1，产品决策 D3）：执行工作与产品功能点分层，
+ * Agent 工作池：节点工作与底层工程事实分层，
  * GET /agent/work-queue 是任务池页面的数据源，POST /agent/work-queue/claim-next
  * 是"给我下一件活"的原子领取——人与 Agent 走同一 API。
  *
  * 派生源（不落表，读时计算）：
- *   analysis   = 尚未提交评审的 Requirement
- *   design     = 等待方案设计/修订的 Feature
- *   dev        = status'ready' 的 TaskContract
+ *   analysis   = Requirement 需求分析
+ *   design     = Requirement 需求设计（Feature/Design/Contract 为产物）
+ *   split      = Requirement 任务拆分（N 个 Task 为产物）
+ *   dev        = Task 代码编写
  *   review     = 所有 open ReviewRound（按 review_isolation 排除自评）
- *   test       = Task 级测试执行 + Feature 级 verification 阶段收口
- *   acceptance = Feature 级 acceptance 阶段收口 + 批准后的 Task 最终完成
- *   split      = 设计已批且等待拆分 TaskContract 的 Feature
+ *   test       = Task 测试（一个节点聚合多个 TestCase/TestRun）
+ *   acceptance = Task 验收
  *   triage     = open 且无主的 Issue
  * 占用：dev 走任务租约；其余走 work_assignments（work_key 唯一活跃 + TTL，读时惰性过期）。
  */
@@ -69,14 +70,7 @@ interface WorkPermission {
   capability: string;
 }
 
-const FEATURE_ANALYSIS_PERMISSION: WorkPermission = {
-  resource: 'feature',
-  action: 'update',
-  capability: 'feature:update',
-};
-
-function workPermission(workType: WorkType, targetType?: WorkItem['ref']['type']): WorkPermission {
-  if (workType === 'analysis' && targetType === 'feature') return FEATURE_ANALYSIS_PERMISSION;
+function workPermission(workType: WorkType, _targetType?: WorkItem['ref']['type']): WorkPermission {
   const [resource, action] = WORK_SCOPE_REQUIREMENTS[workType];
   return { resource, action, capability: WORK_CAPABILITIES[workType] };
 }
@@ -152,14 +146,6 @@ async function canClaimWorkType(
   projectId: string,
   workType: WorkType,
 ): Promise<boolean> {
-  if (workType === 'analysis') {
-    const permissions = [workPermission('analysis', 'requirement'), workPermission('analysis', 'feature')];
-    const allowed = await Promise.all(permissions.map(async (permission) => (
-      hasScope(auth, permission.resource, permission.action)
-      && await hasProjectCapability(db, auth, projectId, permission.capability)
-    )));
-    return allowed.some(Boolean);
-  }
   const permission = workPermission(workType);
   if (!hasScope(auth, permission.resource, permission.action)) return false;
   if (!(await hasProjectCapability(db, auth, projectId, permission.capability))) return false;
@@ -180,10 +166,10 @@ async function canClaimWorkItem(
 }
 
 async function claimableWorkTypes(db: Queryable, auth: AuthContext, projectId: string): Promise<WorkType[]> {
-  const allowed = await Promise.all(WORK_TYPES.map(async (workType) => ({
-    workType,
-    allowed: await canClaimWorkType(db, auth, projectId, workType),
-  })));
+  const allowed: Array<{ workType: WorkType; allowed: boolean }> = [];
+  for (const workType of WORK_TYPES) {
+    allowed.push({ workType, allowed: await canClaimWorkType(db, auth, projectId, workType) });
+  }
   return allowed.filter((entry) => entry.allowed).map((entry) => entry.workType);
 }
 
@@ -193,15 +179,11 @@ async function assertCanClaimWorkType(
   projectId: string,
   workType: WorkType,
 ): Promise<void> {
-  if (workType === 'analysis') {
-    if (await canClaimWorkType(db, auth, projectId, workType)) return;
-    throw Errors.forbidden('当前 Principal 缺少需求或功能点分析能力');
-  }
   const permission = workPermission(workType);
   requireScope(auth, permission.resource, permission.action);
   await assertProjectCapability(db, auth, projectId, permission.capability);
   if (workType === 'acceptance' && !(await acceptanceAssignmentRole(db, auth, projectId))) {
-    throw Errors.forbidden('只有未绑定 Account reviewer 或绑定的 acceptor/reviewer Agent 可以领取完整验收');
+    throw Errors.forbidden('只有未绑定 Account reviewer 或绑定的 acceptor/reviewer Agent 可以领取验收');
   }
 }
 
@@ -216,7 +198,7 @@ async function assertCanClaimWorkItem(
   requireScope(auth, permission.resource, permission.action);
   await assertProjectCapability(db, auth, projectId, permission.capability);
   if (workType === 'acceptance' && !(await acceptanceAssignmentRole(db, auth, projectId))) {
-    throw Errors.forbidden('只有未绑定 Account reviewer 或绑定的 acceptor/reviewer Agent 可以领取完整验收');
+    throw Errors.forbidden('只有未绑定 Account reviewer 或绑定的 acceptor/reviewer Agent 可以领取验收');
   }
 }
 
@@ -286,7 +268,7 @@ export async function sweepProject(client: pg.PoolClient, auth: AuthContext, pro
 
 /** 评审轮次和交付证据按 Revision 隔离，避免旧占用阻塞新一轮返工。 */
 function workKeyOf(workType: WorkType, targetId: string, revisionId?: string): string {
-  return ['review', 'test', 'acceptance'].includes(workType) && revisionId
+  return workType === 'review' && revisionId
     ? `${workType}:${targetId}:${revisionId}`
     : `${workType}:${targetId}`;
 }
@@ -326,225 +308,86 @@ async function buildQueue(
     item.notClaimableReason = 'held';
   };
 
-  const appendFeatureStageCloseItems = async (
-    workType: 'test' | 'acceptance',
-    stage: 'verification' | 'acceptance',
-  ) => {
-    const features = (
-      await db.query(
-        `SELECT feature.id, feature.seq, feature.title, feature.status, feature.updated_at
-           FROM features feature
-          WHERE feature.project_id = $1 AND feature.deleted_at IS NULL
-            AND feature.status NOT IN ('done','deprecated')
-            AND EXISTS (
-              SELECT 1 FROM feature_tasks link
-               JOIN tasks task ON task.id = link.task_id AND task.deleted_at IS NULL
-               WHERE link.feature_id = feature.id AND link.deleted_at IS NULL
-            )
-          ORDER BY feature.updated_at`,
-        [projectId],
-      )
-    ).rows;
-    const permitted = await canClaimWorkItem(db, auth, projectId, workType, 'feature');
-    for (const feature of features) {
-      if (await latestApprovedFeatureStage(db, feature.id as string, stage)) continue;
-      const openRound = (
-        await db.query(
-          `SELECT 1 FROM review_rounds
-            WHERE target_type = 'feature' AND target_id = $1 AND target_stage = $2 AND status = 'open'
-            LIMIT 1`,
-          [feature.id, stage],
-        )
-      ).rows[0];
-      if (openRound) continue;
-
-      // 只有前序阶段当前有效时才出现本阶段收口，避免工作池同时铺开未来阶段。
-      const entryGate = await evaluateFeatureStageEntryGate(db, feature.id as string, stage);
-      if (!entryGate.allowed) continue;
-      const evidenceGate = await evaluateFeatureStageEvidenceGate(db, feature.id as string, stage);
-      const blockedBy: Array<Record<string, unknown>> = evidenceGate.blockers.map((blocker) => ({
-        code: blocker.code,
-        message: blocker.message,
-        ...(blocker.details ?? {}),
-      }));
-      const activePriorAssignments = stage === 'verification'
-        ? (
-            await db.query(
-              `SELECT assignment.id, assignment.target_id
-                 FROM work_assignments assignment
-                 JOIN feature_tasks link ON link.task_id = assignment.target_id AND link.deleted_at IS NULL
-                WHERE link.feature_id = $1 AND assignment.project_id = $2
-                  AND assignment.work_type = 'test' AND assignment.target_type = 'task'
-                  AND assignment.status = 'active' AND assignment.expires_at > now()`,
-              [feature.id, projectId],
-            )
-          ).rows
-        : (
-            await db.query(
-              `SELECT assignment.id, assignment.target_id
-                 FROM work_assignments assignment
-                WHERE assignment.project_id = $2 AND assignment.target_id = $1
-                  AND assignment.work_type = 'test' AND assignment.target_type = 'feature'
-                  AND assignment.status = 'active' AND assignment.expires_at > now()`,
-              [feature.id, projectId],
-            )
-          ).rows;
-      if (activePriorAssignments.length > 0) {
-        blockedBy.push({
-          code: 'PRIOR_WORK_ASSIGNMENT_ACTIVE',
-          message: stage === 'verification' ? '仍有 Task 测试工作未关闭' : '测试阶段收口工作尚未关闭',
-          assignmentIds: activePriorAssignments.map((assignment) => assignment.id),
-        });
-      }
-      const ready = evidenceGate.allowed && activePriorAssignments.length === 0;
-      const summary = await getFeatureStageReviewSummary(db, feature.id as string, stage);
-      const item: WorkItem = {
-        workType,
-        ref: { type: 'feature', id: feature.id, seq: feature.seq },
-        title: feature.title,
-        priority: null,
-        status: feature.status,
-        readiness: ready ? 'ready' : 'blocked',
-        claimableByMe: ready && permitted,
-        ...(!ready
-          ? { notClaimableReason: 'blocked' as const, blockedBy }
-          : !permitted
-            ? { notClaimableReason: 'forbidden' as const }
-            : {}),
-        since: feature.updated_at,
-        extra: {
-          assignmentKind: stage === 'verification' ? 'verification_stage_close' : 'acceptance_stage_close',
-          targetStage: stage,
-          gateChecks: evidenceGate.checks,
-          effectiveStatus: summary.effectiveStatus,
-          isCurrent: summary.isCurrent,
-          invalidReason: summary.invalidReason,
-        },
-      };
-      applyHold(item, workKeyOf(workType, feature.id as string));
-      items.push(item);
-    }
-  };
-
-  // ---- analysis：需求内容仍在分析/返工，尚未进入独立评审 ----
-  const analysisRows = (
+  // Requirement 上只派生当前最前面的未通过阶段；Feature 只是 design 产物。
+  const requirementRows = (
     await db.query(
       `SELECT id, seq, title, priority, status, updated_at FROM requirements
-       WHERE project_id = $1 AND deleted_at IS NULL
-         AND status IN ('draft','clarifying','changes_requested')
+       WHERE project_id = $1 AND deleted_at IS NULL AND status NOT IN ('done','archived')
        ORDER BY created_at`,
       [projectId],
     )
   ).rows;
-  for (const requirement of analysisRows) {
-    const permitted = await canClaimWorkItem(db, auth, projectId, 'analysis', 'requirement');
-    const item: WorkItem = {
-      workType: 'analysis',
-      ref: { type: 'requirement', id: requirement.id, seq: requirement.seq },
-      title: requirement.title,
-      priority: requirement.priority,
-      status: requirement.status,
-      readiness: 'ready',
-      claimableByMe: permitted,
-      ...(!permitted ? { notClaimableReason: 'forbidden' as const } : {}),
-      since: requirement.updated_at,
-    };
-    applyHold(item, workKeyOf('analysis', requirement.id));
-    items.push(item);
+  const requirementStages: Array<{ workType: 'analysis' | 'design' | 'split'; stage: WorkflowReviewStage }> = [
+    { workType: 'analysis', stage: 'analysis' },
+    { workType: 'design', stage: 'design' },
+    { workType: 'split', stage: 'split' },
+  ];
+  for (const requirement of requirementRows) {
+    for (const { workType, stage } of requirementStages) {
+      if (await latestApprovedWorkflowStage(db, 'requirement', requirement.id as string, stage)) continue;
+      const gate = await evaluateWorkflowStageEntryGate(db, 'requirement', requirement.id as string, stage);
+      if (!gate.allowed) break;
+      const openRound = (
+        await db.query(
+          `SELECT 1 FROM review_rounds
+            WHERE target_type = 'requirement' AND target_id = $1
+              AND target_stage IS NOT DISTINCT FROM $2 AND status = 'open' LIMIT 1`,
+          [requirement.id, stage === 'analysis' ? null : stage],
+        )
+      ).rows[0];
+      if (openRound) break;
+      const permitted = await canClaimWorkItem(db, auth, projectId, workType, 'requirement');
+      const summary = await getWorkflowStageReviewSummary(db, 'requirement', requirement.id as string, stage);
+      const item: WorkItem = {
+        workType,
+        ref: { type: 'requirement', id: requirement.id, seq: requirement.seq },
+        title: requirement.title,
+        priority: requirement.priority,
+        status: String(summary.effectiveStatus ?? 'available'),
+        readiness: 'ready',
+        claimableByMe: permitted,
+        ...(!permitted ? { notClaimableReason: 'forbidden' as const } : {}),
+        since: summary.closedAt ?? summary.submittedAt ?? requirement.updated_at,
+        extra: {
+          assignmentKind: `requirement_${stage}`,
+          targetStage: stage,
+          effectiveStatus: summary.effectiveStatus,
+          isCurrent: summary.isCurrent,
+          rounds: summary.rounds,
+        },
+      };
+      applyHold(item, workKeyOf(workType, requirement.id as string));
+      items.push(item);
+      break;
+    }
   }
 
-  // ---- analysis：功能点边界尚未提交，或当前阶段批准已因事实变化失效 ----
-  const featureAnalysisRows = (
-    await db.query(
-      `SELECT feature.id, feature.seq, feature.title, feature.status, feature.updated_at
-         FROM features feature
-        WHERE feature.project_id = $1 AND feature.deleted_at IS NULL
-          AND feature.status NOT IN ('done','deprecated')
-          AND NOT EXISTS (
-            SELECT 1 FROM review_rounds round
-             WHERE round.target_type = 'feature' AND round.target_id = feature.id
-               AND round.target_stage = 'feature' AND round.status = 'open'
-          )
-        ORDER BY feature.created_at`,
-      [projectId],
-    )
-  ).rows;
-  const canAnalyzeFeature = await canClaimWorkItem(db, auth, projectId, 'analysis', 'feature');
-  for (const feature of featureAnalysisRows) {
-    if (await latestApprovedFeatureStage(db, feature.id as string, 'feature')) continue;
-    const gate = await evaluateFeatureStageEntryGate(db, feature.id as string, 'feature');
-    const blockedBy = gate.blockers.map((blocker) => ({
-      code: blocker.code,
-      message: blocker.message,
-      ...(blocker.details ?? {}),
-    }));
-    const blocked = !gate.allowed;
-    const item: WorkItem = {
-      workType: 'analysis',
-      ref: { type: 'feature', id: feature.id, seq: feature.seq },
-      title: feature.title,
-      priority: null,
-      status: feature.status,
-      readiness: blocked ? 'blocked' : 'ready',
-      claimableByMe: !blocked && canAnalyzeFeature,
-      ...(blocked
-        ? { notClaimableReason: 'blocked' as const, blockedBy }
-        : !canAnalyzeFeature
-          ? { notClaimableReason: 'forbidden' as const }
-          : {}),
-      since: feature.updated_at,
-    };
-    applyHold(item, workKeyOf('analysis', feature.id));
-    items.push(item);
-  }
-
-  // ---- design：功能点等待新建设计，或设计被打回后等待修订 ----
-  const designRows = (
-    await db.query(
-      `SELECT f.id, f.seq, f.title, f.status, f.updated_at,
-              COALESCE(
-                jsonb_agg(jsonb_build_object('id', d.id, 'title', d.title, 'status', d.status, 'version', d.version))
-                  FILTER (WHERE d.id IS NOT NULL), '[]'::jsonb
-              ) AS design_docs
-       FROM features f
-       LEFT JOIN feature_design_docs fd
-         ON fd.feature_id = f.id AND fd.deleted_at IS NULL
-       LEFT JOIN design_docs d
-         ON d.id = fd.design_doc_id AND d.deleted_at IS NULL AND d.status <> 'deprecated'
-       WHERE f.project_id = $1 AND f.deleted_at IS NULL AND f.status IN ('ready_for_design','designing')
-       GROUP BY f.id
-       ORDER BY f.updated_at`,
-      [projectId],
-    )
-  ).rows;
-  for (const feature of designRows) {
-    // 方案设计只能承接已通过且证据仍有效的“功能点”阶段，不把状态字段当评审事实。
-    if (!(await latestApprovedFeatureStage(db, feature.id as string, 'feature'))) continue;
-    const item: WorkItem = {
-      workType: 'design',
-      ref: { type: 'feature', id: feature.id, seq: feature.seq },
-      title: feature.title,
-      priority: null,
-      status: feature.status,
-      readiness: 'ready',
-      claimableByMe: true,
-      since: feature.updated_at,
-      extra: { designDocs: feature.design_docs ?? [] },
-    };
-    applyHold(item, workKeyOf('design', feature.id));
-    items.push(item);
-  }
-
-  // ---- dev：ready 任务（就绪/有阻塞） ----
+  // ---- dev：任务拆分已批准后，每个 Task 派生一个代码编写节点 ----
   const readyTasks = (
     await db.query(
       `SELECT id, seq, title, priority, status, updated_at FROM tasks
-       WHERE project_id = $1 AND deleted_at IS NULL AND status = 'ready' ORDER BY created_at`,
+       WHERE project_id = $1 AND deleted_at IS NULL
+         AND status IN ('ready','test_failed','review_failed') ORDER BY created_at`,
       [projectId],
     )
   ).rows;
   for (const t of readyTasks) {
+    const approved = await latestApprovedWorkflowStage(db, 'task', t.id as string, 'development');
+    if (approved && t.status === 'ready') continue;
+    const entryGate = await evaluateWorkflowStageEntryGate(db, 'task', t.id as string, 'development');
+    if (!entryGate.allowed) continue;
+    const openRound = (
+      await db.query(
+        `SELECT 1 FROM review_rounds
+          WHERE target_type = 'task' AND target_id = $1 AND target_stage = 'development'
+            AND status = 'open' LIMIT 1`,
+        [t.id],
+      )
+    ).rows[0];
+    if (openRound) continue;
     const gate = await evaluateTaskClaimGate(db, t.id as string);
+    const permitted = await canClaimWorkItem(db, auth, projectId, 'dev', 'task');
+    const summary = await getWorkflowStageReviewSummary(db, 'task', t.id as string, 'development');
     const blockedBy: Array<Record<string, unknown>> = gate.checks
       .filter((check) => !check.passed)
       .map((check) => ({ code: check.code, ...(check.details ?? {}) }));
@@ -554,11 +397,24 @@ async function buildQueue(
       ref: { type: 'task', id: t.id, seq: t.seq },
       title: t.title,
       priority: t.priority,
-      status: t.status,
+      status: ['test_failed', 'review_failed'].includes(String(t.status))
+        ? String(t.status)
+        : String(summary.effectiveStatus ?? 'available'),
       readiness: blocked ? 'blocked' : 'ready',
-      claimableByMe: !blocked,
-      ...(blocked ? { notClaimableReason: 'blocked' as const, blockedBy } : {}),
-      since: t.updated_at,
+      claimableByMe: !blocked && permitted,
+      ...(blocked
+        ? { notClaimableReason: 'blocked' as const, blockedBy }
+        : !permitted
+          ? { notClaimableReason: 'forbidden' as const }
+          : {}),
+      since: summary.closedAt ?? summary.submittedAt ?? t.updated_at,
+      extra: {
+        assignmentKind: 'task_development',
+        targetStage: 'development',
+        effectiveStatus: summary.effectiveStatus,
+        isCurrent: summary.isCurrent,
+        rounds: summary.rounds,
+      },
     });
   }
 
@@ -595,7 +451,17 @@ async function buildQueue(
     `SELECT rr.id AS review_round_id, rr.target_type, rr.target_id, rr.target_stage,
             rr.revision_number, rr.submitted_at,
             rr.submitted_by_account_id, rr.submitted_by_api_key_id, rr.submitted_by_agent_id,
-            stage_revision.contributor_principals_json,
+            COALESCE(
+              workflow_revision.contributor_principals_json,
+              stage_revision.contributor_principals_json,
+              CASE WHEN requirement_revision.id IS NOT NULL THEN jsonb_build_array(jsonb_build_object(
+                'accountId', requirement_revision.created_by_account_id,
+                'apiKeyId', requirement_revision.created_by_api_key_id,
+                'agentId', requirement_revision.created_by_agent_id,
+                'sourceType', 'requirement_revision',
+                'sourceId', requirement_revision.id
+              )) END
+            ) AS contributor_principals_json,
             COALESCE(requirement.title, feature.title, design.title, contract.name, task.title, changeset.diff_summary) AS title,
             COALESCE(requirement.seq, feature.seq, task.seq, changeset.seq, rr.revision_number) AS seq,
             COALESCE(requirement.priority, task.priority, delivery_task.priority) AS priority,
@@ -614,6 +480,12 @@ async function buildQueue(
        ON rr.target_type = 'feature' AND feature.id = rr.target_id AND feature.deleted_at IS NULL
      LEFT JOIN feature_stage_revisions stage_revision
        ON rr.target_type = 'feature' AND stage_revision.id = rr.revision_id
+     LEFT JOIN workflow_stage_revisions workflow_revision
+       ON rr.target_type IN ('requirement','task') AND rr.target_stage IS NOT NULL
+      AND workflow_revision.id = rr.revision_id
+     LEFT JOIN requirement_versions requirement_revision
+       ON rr.target_type = 'requirement' AND rr.target_stage IS NULL
+      AND requirement_revision.id = rr.revision_id AND requirement_revision.requirement_id = rr.target_id
      LEFT JOIN design_docs design
        ON rr.target_type = 'design_doc' AND design.id = rr.target_id AND design.deleted_at IS NULL
      LEFT JOIN contracts contract
@@ -625,6 +497,7 @@ async function buildQueue(
      LEFT JOIN tasks delivery_task
        ON delivery_task.id = COALESCE(task.id, changeset.task_id) AND delivery_task.deleted_at IS NULL
      WHERE rr.project_id = $1 AND rr.status = 'open'
+       AND rr.target_type NOT IN ('feature', 'changeset')
        AND COALESCE(requirement.id, feature.id, design.id, contract.id, task.id, changeset.id) IS NOT NULL
      ORDER BY rr.submitted_at`,
     [projectId],
@@ -670,7 +543,7 @@ async function buildQueue(
     items.push(item);
   }
 
-  // ---- test：开发阶段已批后的测试设计/执行；零用例也必须可领取以创建首批 TestCase ----
+  // ---- test：每个 Task 代码编写批准后派生唯一测试节点 ----
   const testRows = await db.query(
     `SELECT t.id, t.seq, t.title, t.priority, t.status, t.updated_at, cs.id AS changeset_id,
             cs.submitted_by_account_id, cs.submitted_by_api_key_id, cs.submitted_by_agent_id,
@@ -682,7 +555,7 @@ async function buildQueue(
        ORDER BY c.submitted_at DESC LIMIT 1
      ) cs ON true
      WHERE t.project_id = $1 AND t.deleted_at IS NULL
-       AND t.status IN ('code_reviewing','testing','passed')
+       AND t.status IN ('code_reviewing','testing','test_failed','review_failed','passed')
      ORDER BY t.updated_at`,
     [projectId],
   );
@@ -703,17 +576,24 @@ async function buildQueue(
     const runStatus = new Map(latestRuns.rows.map((r) => [`${r.test_case_id}:${r.changeset_id}`, r.status as string]));
     for (const r of testRows.rows) {
       const featureIds = (r.feature_ids ?? []) as string[];
-      if (featureIds.length === 0) continue;
-      const developmentApprovals = await Promise.all(
-        featureIds.map((featureId) => latestApprovedFeatureStage(db, featureId, 'development')),
-      );
-      if (developmentApprovals.some((approval) => !approval)) continue;
+      if (await latestApprovedWorkflowStage(db, 'task', r.id as string, 'verification')) continue;
+      const entryGate = await evaluateWorkflowStageEntryGate(db, 'task', r.id as string, 'verification');
+      if (!entryGate.allowed) continue;
+      const openRound = (
+        await db.query(
+          `SELECT 1 FROM review_rounds
+            WHERE target_type = 'task' AND target_id = $1 AND target_stage = 'verification'
+              AND status = 'open' LIMIT 1`,
+          [r.id],
+        )
+      ).rows[0];
+      if (openRound) continue;
       const taskCases = cases.rows.filter((c) => c.task_id === r.id);
       const pending = taskCases
         .filter((c) => runStatus.get(`${c.id}:${r.changeset_id}`) !== 'passed')
         .map((c) => ({ id: c.id, title: c.title }));
-      // 零用例时需要一个入口来创建首批 TestCase；已有用例全绿后由 Feature 级收口接棒。
-      if (taskCases.length > 0 && pending.length === 0) continue;
+      const summary = await getWorkflowStageReviewSummary(db, 'task', r.id as string, 'verification');
+      const permitted = await canClaimWorkItem(db, auth, projectId, 'test', 'task');
       const self = isSameActor(isolation, {
         accountId: r.submitted_by_account_id, apiKeyId: r.submitted_by_api_key_id, agentId: r.submitted_by_agent_id,
       }, auth);
@@ -722,33 +602,37 @@ async function buildQueue(
         ref: { type: 'task', id: r.id, seq: r.seq },
         title: r.title,
         priority: r.priority,
-        status: r.status,
+        status: ['test_failed', 'review_failed'].includes(String(r.status))
+          ? String(r.status)
+          : String(summary.effectiveStatus ?? 'available'),
         readiness: 'ready',
-        claimableByMe: !self,
-        ...(self ? { notClaimableReason: 'self' as const } : {}),
-        since: r.updated_at,
+        claimableByMe: !self && permitted,
+        ...(self
+          ? { notClaimableReason: 'self' as const }
+          : !permitted
+            ? { notClaimableReason: 'forbidden' as const }
+            : {}),
+        since: summary.closedAt ?? summary.submittedAt ?? r.updated_at,
         task: { id: r.id, seq: r.seq, title: r.title },
         extra: {
-          assignmentKind: 'task_test',
+          assignmentKind: 'task_verification',
+          targetStage: 'verification',
           changesetId: r.changeset_id,
           featureIds,
           requiredCaseCount: taskCases.length,
           pendingCases: pending,
+          effectiveStatus: summary.effectiveStatus,
+          isCurrent: summary.isCurrent,
+          rounds: summary.rounds,
         },
       };
-      applyHold(item, workKeyOf('test', r.id, r.changeset_id));
+      applyHold(item, workKeyOf('test', r.id));
       if (item.readiness === 'held' && self) item.notClaimableReason = 'self';
       items.push(item);
     }
   }
 
-  // 每个 Feature 只派生一个测试阶段收口工作；其职责是聚合 Task 证据并提交 verification 评审。
-  await appendFeatureStageCloseItems('test', 'verification');
-
-  // 每个 Feature 只派生一个完整验收阶段收口；批准前不允许出现 Task 最终完成工作。
-  await appendFeatureStageCloseItems('acceptance', 'acceptance');
-
-  // ---- acceptance：Feature acceptance 当前有效批准后，逐 Task 执行最终 complete ----
+  // ---- acceptance：每个 Task 测试批准后派生唯一验收节点 ----
   const acceptanceRows = (
     await db.query(
       `SELECT t.id, t.seq, t.title, t.priority, t.status, t.updated_at,
@@ -765,38 +649,27 @@ async function buildQueue(
     )
   ).rows;
   for (const task of acceptanceRows) {
-    const featureIds = (
+    if (await latestApprovedWorkflowStage(db, 'task', task.id as string, 'acceptance')) continue;
+    const entryGate = await evaluateWorkflowStageEntryGate(db, 'task', task.id as string, 'acceptance');
+    if (!entryGate.allowed) continue;
+    const openRound = (
       await db.query(
-        `SELECT feature_id FROM feature_tasks
-          WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
+        `SELECT 1 FROM review_rounds
+          WHERE target_type = 'task' AND target_id = $1 AND target_stage = 'acceptance'
+            AND status = 'open' LIMIT 1`,
         [task.id],
       )
-    ).rows.map((row) => row.feature_id as string);
-    if (featureIds.length === 0) continue;
-    const acceptanceApprovals = await Promise.all(
-      featureIds.map((featureId) => latestApprovedFeatureStage(db, featureId, 'acceptance')),
-    );
-    if (acceptanceApprovals.some((approval) => !approval)) continue;
-    const gate = await evaluateTaskCompletionGate(db, task.id as string);
-    const blockedBy: Array<Record<string, unknown>> = gate.checks
-      .filter((check) => !check.passed)
-      .map((check) => ({ code: check.code, ...(check.details ?? {}) }));
-    const activeStageAssignments = (
-      await db.query(
-        `SELECT id, target_id FROM work_assignments
-          WHERE project_id = $1 AND work_type = 'acceptance' AND target_type = 'feature'
-            AND target_id = ANY($2::uuid[]) AND status = 'active' AND expires_at > now()`,
-        [projectId, featureIds],
-      )
-    ).rows;
-    if (activeStageAssignments.length > 0) {
-      blockedBy.push({
-        code: 'PRIOR_WORK_ASSIGNMENT_ACTIVE',
-        assignmentIds: activeStageAssignments.map((assignment) => assignment.id),
-        featureIds: activeStageAssignments.map((assignment) => assignment.target_id),
-      });
-    }
-    const ready = gate.passed && activeStageAssignments.length === 0;
+    ).rows[0];
+    if (openRound) continue;
+    const gate = await evaluateWorkflowStageEvidenceGate(db, 'task', task.id as string, 'acceptance');
+    const blockedBy: Array<Record<string, unknown>> = gate.blockers.map((blocker) => ({
+      code: blocker.code,
+      message: blocker.message,
+      ...(blocker.details ?? {}),
+    }));
+    const ready = gate.allowed;
+    const summary = await getWorkflowStageReviewSummary(db, 'task', task.id as string, 'acceptance');
+    const permitted = await canClaimWorkItem(db, auth, projectId, 'acceptance', 'task');
     const self = isSameActor(isolation, {
       accountId: task.submitted_by_account_id,
       apiKeyId: task.submitted_by_api_key_id,
@@ -807,52 +680,30 @@ async function buildQueue(
       ref: { type: 'task', id: task.id, seq: task.seq },
       title: task.title,
       priority: task.priority,
-      status: task.status,
+      status: String(summary.effectiveStatus ?? 'available'),
       readiness: ready ? 'ready' : 'blocked',
-      claimableByMe: ready && !self,
+      claimableByMe: ready && !self && permitted,
       ...(self
         ? { notClaimableReason: 'self' as const }
         : !ready
           ? { notClaimableReason: 'blocked' as const, blockedBy }
+          : !permitted
+            ? { notClaimableReason: 'forbidden' as const }
           : {}),
-      since: task.updated_at,
+      since: summary.closedAt ?? summary.submittedAt ?? task.updated_at,
       task: { id: task.id, seq: task.seq, title: task.title },
       extra: {
-        assignmentKind: 'task_complete',
+        assignmentKind: 'task_acceptance',
         targetStage: 'acceptance',
         changesetId: task.changeset_id,
-        featureIds,
         gateChecks: gate.checks,
-        featureApprovals: acceptanceApprovals,
+        effectiveStatus: summary.effectiveStatus,
+        isCurrent: summary.isCurrent,
+        rounds: summary.rounds,
       },
     };
-    applyHold(item, workKeyOf('acceptance', task.id, task.changeset_id));
+    applyHold(item, workKeyOf('acceptance', task.id));
     if (item.readiness === 'held' && self) item.notClaimableReason = 'self';
-    items.push(item);
-  }
-
-  // ---- split：设计已批 / 拆分中，且没有未完成任务的功能点（含 reopen 回池）----
-  const splitRows = await db.query(
-    `SELECT f.id, f.seq, f.title, f.status, f.updated_at FROM features f
-     WHERE f.project_id = $1 AND f.deleted_at IS NULL AND f.status IN ('design_approved','task_splitting')
-       AND NOT EXISTS (
-         SELECT 1 FROM feature_tasks ft JOIN tasks t ON t.id = ft.task_id AND t.deleted_at IS NULL
-         WHERE ft.feature_id = f.id AND ft.deleted_at IS NULL AND t.status <> 'done')
-     ORDER BY f.updated_at`,
-    [projectId],
-  );
-  for (const f of splitRows.rows) {
-    const item: WorkItem = {
-      workType: 'split',
-      ref: { type: 'feature', id: f.id, seq: f.seq },
-      title: f.title,
-      priority: null,
-      status: f.status,
-      readiness: 'ready',
-      claimableByMe: true,
-      since: f.updated_at,
-    };
-    applyHold(item, workKeyOf('split', f.id));
     items.push(item);
   }
 
@@ -887,16 +738,20 @@ async function buildQueue(
     const workType = assignment.work_type as WorkType;
     if (!WORK_TYPES.includes(workType) || workType === 'dev') continue;
     const targetType = assignment.target_type as WorkItem['ref']['type'];
+    // Feature-stage APIs are historical compatibility only. Neither an open round nor an
+    // old held assignment may reintroduce Feature as a main six-stage work-queue item.
+    if (targetType === 'feature') continue;
     if (!(targetType in REF_READ_RESOURCE)) continue;
     const target = await loadAssignmentTarget(db, targetType, assignment.target_id as string);
     if (!target) continue;
     const holder = holderOf(auth, assignment);
     const revisionId = workRevisionId(assignment.work_key as string);
-    const assignmentKind = workType === 'test'
-      ? targetType === 'feature' ? 'verification_stage_close' : 'task_test'
-      : workType === 'acceptance'
-        ? targetType === 'feature' ? 'acceptance_stage_close' : 'task_complete'
-        : null;
+    const assignmentKind = workType === 'analysis' ? 'requirement_analysis'
+      : workType === 'design' ? 'requirement_design'
+        : workType === 'split' ? 'requirement_split'
+          : workType === 'test' ? 'task_verification'
+            : workType === 'acceptance' ? 'task_acceptance'
+              : null;
     let extra: Record<string, unknown> = { revisionId, ...(assignmentKind ? { assignmentKind } : {}) };
     if (workType === 'review' && revisionId) {
       const round = (
@@ -921,32 +776,40 @@ async function buildQueue(
           remediationIssueIds: round.remediation_issue_ids ?? [],
           remediationIssueCount: round.remediation_issue_count ?? 0,
         };
-        if (round.target_type === 'feature' && round.target_stage) {
-          const summary = await getFeatureStageReviewSummary(
-            db,
-            assignment.target_id as string,
-            round.target_stage as FeatureReviewStage,
+        const workflowStage = round.target_type === 'requirement'
+          ? (round.target_stage ?? 'analysis') as WorkflowReviewStage
+          : round.target_type === 'task' && round.target_stage
+            ? round.target_stage as WorkflowReviewStage
+            : null;
+        if (workflowStage) {
+          const summary = await getWorkflowStageReviewSummary(
+            db, round.target_type as WorkflowScopeType, assignment.target_id as string, workflowStage,
           );
           extra = {
             ...extra,
             effectiveStatus: summary.effectiveStatus,
             isCurrent: summary.isCurrent,
-            invalidReason: summary.invalidReason,
           };
         }
       }
-    } else if ((workType === 'test' || workType === 'acceptance') && targetType === 'feature') {
-      const stage: FeatureReviewStage = workType === 'test' ? 'verification' : 'acceptance';
-      const summary = await getFeatureStageReviewSummary(db, assignment.target_id as string, stage);
+    } else if (
+      assignmentKind
+      && (targetType === 'requirement' || targetType === 'task')
+      && ['analysis', 'design', 'split', 'test', 'acceptance'].includes(workType)
+    ) {
+      const scopeType: WorkflowScopeType = targetType === 'requirement' ? 'requirement' : 'task';
+      const stage: WorkflowReviewStage = workType === 'analysis' ? 'analysis'
+        : workType === 'design' ? 'design'
+          : workType === 'split' ? 'split'
+            : workType === 'test' ? 'verification'
+              : 'acceptance';
+      const summary = await getWorkflowStageReviewSummary(db, scopeType, assignment.target_id as string, stage);
       extra = {
         ...extra,
         targetStage: stage,
         effectiveStatus: summary.effectiveStatus,
         isCurrent: summary.isCurrent,
-        invalidReason: summary.invalidReason,
       };
-    } else if ((workType === 'test' || workType === 'acceptance') && revisionId) {
-      extra = { ...extra, changesetId: revisionId };
     }
     items.push({
       workType,
@@ -1019,6 +882,14 @@ function refLabel(item: WorkItem): string {
 function contextRefFor(item: WorkItem): string {
   if (
     item.workType === 'review'
+    && (item.ref.type === 'requirement' || item.ref.type === 'task')
+    && item.extra?.reviewRoundId
+    && (item.ref.type === 'requirement' || item.extra?.targetStage)
+  ) {
+    return `/api/v1/review-rounds/${String(item.extra.reviewRoundId)}/workflow-stage-context`;
+  }
+  if (
+    item.workType === 'review'
     && item.ref.type === 'feature'
     && item.extra?.targetStage
     && item.extra?.reviewRoundId
@@ -1033,10 +904,9 @@ function contextRefFor(item: WorkItem): string {
   return `/api/v1/${resource}/${item.ref.id}`;
 }
 
-function assignmentInstructions(item: WorkItem, assignmentId: string): string | undefined {
+function assignmentInstructions(item: WorkItem): string | undefined {
   const kind = item.extra?.assignmentKind;
-  const receipt = `/api/v1/agent/work-queue/assignments/${assignmentId}/complete`;
-  if (kind === 'task_test') {
+  if (kind === 'task_verification') {
     const changesetId = String(item.extra?.changesetId ?? '');
     const requiredCount = Number(item.extra?.requiredCaseCount ?? 0);
     const pendingCases = Array.isArray(item.extra?.pendingCases)
@@ -1047,26 +917,13 @@ function assignmentInstructions(item: WorkItem, assignmentId: string): string | 
       ? `当前没有 required TestCase，先 POST /api/v1/tasks/${item.ref.id}/test-cases 创建覆盖正常、边界和失败路径的用例；`
       : `检查现有 required TestCase，必要时补充缺失场景；`}
 3. 对当前 ChangeSet 逐条执行 required TestCase${pendingCases.length > 0 ? `（当前待执行：${pendingCases.join('、')}）` : ''}，并 POST /api/v1/tasks/${item.ref.id}/test-runs 提交真实结果与证据。失败必须保留 Issue，不得用旧 ChangeSet 结果冒充；
-4. 本 Principal 至少创建过一条 required TestCase 或提交过一条当前 ChangeSet TestRun，且全部 required 用例最新结果为 passed 后，POST ${receipt}。本工作只负责 Task 测试，不提交 Feature verification 评审。`;
+4. 全部 required 用例对当前 ChangeSet 的最新结果为 passed 后，POST /api/v1/tasks/${item.ref.id}/stages/verification/submit-review；成功创建评审轮时执行占用原子完成。评审打回后重新领取，仍在原测试节点补充/重跑用例并重提。`;
   }
-  if (kind === 'verification_stage_close') {
-    return `1. GET /api/v1/features/${item.ref.id}/stages/verification/gate 与 /review-summary，核对所有开发工作项均有 required TestCase，且当前 ChangeSet 最新 TestRun 全绿；
-2. 聚合测试用例、执行结果、失败整改与证据，不新增“单用例流程节点”；
-3. POST /api/v1/features/${item.ref.id}/stages/verification/submit-review 提交唯一的“测试用例”阶段评审，不得自行批准；
-4. 评审轮成功创建后 POST ${receipt}。独立 reviewer 会从 review 工作池领取；打回后仍在本 Feature 阶段整改并重提。`;
-  }
-  if (kind === 'acceptance_stage_close') {
-    return `1. GET /api/v1/features/${item.ref.id}/stages/acceptance/gate 与 /review-summary，确认 verification 批准的 effectiveStatus=approved 且 isCurrent=true；
-2. 聚合全部开发工作项的 ChangeSet、代码评审、测试、Issue、冲突和完成证据，执行功能点级完整验收；
-3. POST /api/v1/features/${item.ref.id}/stages/acceptance/submit-review 提交唯一的“完整验收”阶段评审，不得自行批准；
-4. 评审轮成功创建后 POST ${receipt}。打回只在原 Feature acceptance 阶段整改并重提。`;
-  }
-  if (kind === 'task_complete') {
-    const featureIds = Array.isArray(item.extra?.featureIds) ? (item.extra.featureIds as string[]) : [];
-    return `1. 逐一 GET ${featureIds.map((id) => `/api/v1/features/${id}/stages/acceptance/review-summary`).join('、')}，确认 effectiveStatus=approved 且 isCurrent=true；
-2. 再核对 TASK-${item.ref.seq} 的当前 ChangeSet、测试、代码评审、Issue、冲突与上下文快照均满足完成门；
-3. POST /api/v1/tasks/${item.ref.id}/complete 完成开发工作项；
-4. 业务命令成功后 POST ${receipt} 关闭本次 Agent 工作占用。`;
+  if (kind === 'task_acceptance') {
+    return `1. GET /api/v1/tasks/${item.ref.id}/stages/acceptance/review-summary，确认测试节点批准仍当前有效；
+2. 核对 TASK-${item.ref.seq} 的验收标准、当前 ChangeSet、代码评审、全部测试证据、Issue、冲突、Contract Baseline 与上下文快照；
+3. POST /api/v1/tasks/${item.ref.id}/stages/acceptance/submit-review 提交验收 Revision，body 应包含 completionSummary、checklist 与必要的 evidenceRefs，不得自行批准；
+4. 评审轮创建时执行占用原子完成。独立 reviewer 批准时服务端自动完成 Task；打回后由新 Agent 重新领取，在原验收节点补充 completionSummary/证据再重提，不得为了改变哈希而重开已经通过的测试节点。`;
   }
   return undefined;
 }
@@ -1081,26 +938,40 @@ function workRevisionId(workKey: string): string | null {
   return parts.length >= 3 ? parts.at(-1) ?? null : null;
 }
 
-async function featureStageSubmissionOutcome(
+function assignmentWorkflowStage(workType: WorkType): WorkflowReviewStage | null {
+  if (workType === 'analysis') return 'analysis';
+  if (workType === 'design') return 'design';
+  if (workType === 'split') return 'split';
+  if (workType === 'test') return 'verification';
+  if (workType === 'acceptance') return 'acceptance';
+  return null;
+}
+
+async function workflowStageSubmissionOutcome(
   db: Queryable,
   assignment: Record<string, unknown>,
-  stage: 'verification' | 'acceptance',
+  stage: WorkflowReviewStage,
 ): Promise<WorkOutcome> {
+  const scopeType: WorkflowScopeType = ['analysis', 'design', 'split'].includes(stage) ? 'requirement' : 'task';
+  if (assignment.target_type !== scopeType) {
+    return { passed: false, details: { reason: 'assignment_target_mismatch', scopeType, stage } };
+  }
   const row = (
     await db.query(
       `SELECT round.id AS review_round_id, round.status AS review_status,
-              revision.id AS revision_id, revision.revision_number,
-              (round.submitted_at >= $3
-               AND round.submitted_by_account_id = $4
-               AND round.submitted_by_api_key_id IS NOT DISTINCT FROM $5::uuid
-               AND round.submitted_by_agent_id IS NOT DISTINCT FROM $6::uuid) AS submitted_by_holder
+              round.revision_id, round.revision_number,
+              (round.submitted_at >= $4
+               AND round.submitted_by_account_id = $5
+               AND round.submitted_by_api_key_id IS NOT DISTINCT FROM $6::uuid
+               AND round.submitted_by_agent_id IS NOT DISTINCT FROM $7::uuid) AS submitted_by_holder
          FROM review_rounds round
-         JOIN feature_stage_revisions revision ON revision.id = round.revision_id
-        WHERE round.target_type = 'feature' AND round.target_id = $1 AND round.target_stage = $2
+        WHERE round.target_type = $1 AND round.target_id = $2
+          AND round.target_stage IS NOT DISTINCT FROM $3
         ORDER BY round.round_number DESC LIMIT 1`,
       [
+        scopeType,
         assignment.target_id,
-        stage,
+        stage === 'analysis' ? null : stage,
         assignment.created_at,
         assignment.account_id,
         assignment.api_key_id,
@@ -1111,6 +982,7 @@ async function featureStageSubmissionOutcome(
   return {
     passed: Boolean(row) && row.submitted_by_holder === true,
     details: {
+      scopeType,
       stage,
       reviewRoundId: row?.review_round_id ?? null,
       reviewStatus: row?.review_status ?? null,
@@ -1128,205 +1000,36 @@ async function featureStageSubmissionOutcome(
 async function evaluateAssignmentOutcome(db: Queryable, assignment: Record<string, unknown>): Promise<WorkOutcome> {
   const workType = assignment.work_type as WorkType;
   const targetId = assignment.target_id as string;
-  if (workType === 'analysis') {
-    if (assignment.target_type === 'feature') {
-      const row = (
-        await db.query(
-          `SELECT feature.status, round.id AS review_round_id, round.status AS review_status,
-                  round.revision_id, round.revision_number,
-                  (round.submitted_at >= $2
-                   AND round.submitted_by_account_id = $3
-                   AND round.submitted_by_api_key_id = $4
-                   AND round.submitted_by_agent_id IS NOT DISTINCT FROM $5::uuid) AS submitted_by_holder
-             FROM features feature
-             LEFT JOIN LATERAL (
-               SELECT candidate.* FROM review_rounds candidate
-                WHERE candidate.target_type = 'feature' AND candidate.target_id = feature.id
-                  AND candidate.target_stage = 'feature'
-                ORDER BY candidate.round_number DESC LIMIT 1
-             ) round ON true
-            WHERE feature.id = $1 AND feature.deleted_at IS NULL`,
-          [targetId, assignment.created_at, assignment.account_id, assignment.api_key_id, assignment.agent_id],
-        )
-      ).rows[0];
-      return {
-        passed: Boolean(row) && row.submitted_by_holder === true,
-        details: {
-          status: row?.status ?? null,
-          reviewRoundId: row?.review_round_id ?? null,
-          reviewStatus: row?.review_status ?? null,
-          revisionId: row?.revision_id ?? null,
-          revisionNumber: row?.revision_number ?? null,
-          submittedByHolder: row?.submitted_by_holder ?? false,
-        },
-      };
-    }
-    const row = (
-      await db.query(
-        `SELECT requirement.status, round.id AS review_round_id, round.status AS review_status,
-                round.revision_id, round.revision_number,
-                (round.submitted_at >= $2
-                 AND round.submitted_by_account_id = $3
-                 AND round.submitted_by_api_key_id = $4
-                 AND round.submitted_by_agent_id IS NOT DISTINCT FROM $5::uuid) AS submitted_by_holder
-           FROM requirements requirement
-           LEFT JOIN LATERAL (
-             SELECT candidate.* FROM review_rounds candidate
-              WHERE candidate.target_type = 'requirement' AND candidate.target_id = requirement.id
-              ORDER BY candidate.round_number DESC LIMIT 1
-           ) round ON true
-          WHERE requirement.id = $1 AND requirement.deleted_at IS NULL`,
-        [targetId, assignment.created_at, assignment.account_id, assignment.api_key_id, assignment.agent_id],
-      )
-    ).rows[0];
-    const pending = ['draft', 'clarifying', 'changes_requested'];
-    return {
-      passed: Boolean(row) && !pending.includes(row.status) && row.submitted_by_holder === true,
-      details: {
-        status: row?.status ?? null,
-        reviewRoundId: row?.review_round_id ?? null,
-        reviewStatus: row?.review_status ?? null,
-        revisionId: row?.revision_id ?? null,
-        revisionNumber: row?.revision_number ?? null,
-        submittedByHolder: row?.submitted_by_holder ?? false,
-      },
-    };
-  }
-  if (workType === 'design') {
-    const row = (
-      await db.query(
-        `SELECT f.status,
-                count(d.id)::int AS design_count,
-                count(d.id) FILTER (WHERE d.status IN ('draft','changes_requested','change_pending'))::int AS pending_count,
-                count(d.id) FILTER (
-                  WHERE latest_round.submitted_at >= $2
-                    AND latest_round.submitted_by_account_id = $3
-                    AND latest_round.submitted_by_api_key_id = $4
-                    AND latest_round.submitted_by_agent_id IS NOT DISTINCT FROM $5::uuid
-                )::int AS holder_current_round_count,
-                max(CASE WHEN stage_round.submitted_at >= $2
-                           AND stage_round.submitted_by_account_id = $3
-                           AND stage_round.submitted_by_api_key_id = $4
-                           AND stage_round.submitted_by_agent_id IS NOT DISTINCT FROM $5::uuid
-                         THEN 1 ELSE 0 END)::int AS holder_stage_round_count
-         FROM features f
-         LEFT JOIN feature_design_docs fd ON fd.feature_id = f.id AND fd.deleted_at IS NULL
-         LEFT JOIN design_docs d ON d.id = fd.design_doc_id AND d.deleted_at IS NULL AND d.status <> 'deprecated'
-         LEFT JOIN LATERAL (
-           SELECT candidate.* FROM review_rounds candidate
-            WHERE candidate.target_type = 'design_doc' AND candidate.target_id = d.id
-            ORDER BY candidate.round_number DESC LIMIT 1
-         ) latest_round ON true
-         LEFT JOIN LATERAL (
-           SELECT candidate.* FROM review_rounds candidate
-            WHERE candidate.target_type = 'feature' AND candidate.target_id = f.id
-              AND candidate.target_stage = 'design'
-            ORDER BY candidate.round_number DESC LIMIT 1
-         ) stage_round ON true
-         WHERE f.id = $1 AND f.deleted_at IS NULL GROUP BY f.id`,
-        [targetId, assignment.created_at, assignment.account_id, assignment.api_key_id, assignment.agent_id],
-      )
-    ).rows[0];
-    return {
-      passed: Boolean(row) && row.design_count > 0 && row.pending_count === 0
-        && row.holder_current_round_count > 0 && row.holder_stage_round_count > 0,
-      details: {
-        status: row?.status ?? null,
-        designCount: row?.design_count ?? 0,
-        pendingDesignCount: row?.pending_count ?? 0,
-        holderCurrentRoundCount: row?.holder_current_round_count ?? 0,
-        holderStageRoundCount: row?.holder_stage_round_count ?? 0,
-      },
-    };
-  }
+  const workflowStage = assignmentWorkflowStage(workType);
+  if (workflowStage) return workflowStageSubmissionOutcome(db, assignment, workflowStage);
   if (workType === 'review') {
     const reviewRoundId = workRevisionId(assignment.work_key as string);
     const row = reviewRoundId
-      ? (await db.query(`SELECT id, status FROM review_rounds WHERE id = $1`, [reviewRoundId])).rows[0]
+      ? (await db.query(
+          `SELECT round.id, round.status,
+                  review.reviewed_by_account_id, review.reviewed_by_api_key_id,
+                  review.reviewed_by_agent_id,
+                  (review.reviewed_by_account_id = $2
+                   AND review.reviewed_by_api_key_id IS NOT DISTINCT FROM $3::uuid
+                   AND review.reviewed_by_agent_id IS NOT DISTINCT FROM $4::uuid) AS decided_by_holder
+             FROM review_rounds round
+             LEFT JOIN LATERAL (
+               SELECT candidate.* FROM reviews candidate
+                WHERE candidate.review_round_id = round.id
+                  AND candidate.status IN ('approved','changes_requested','rejected')
+                ORDER BY candidate.created_at DESC, candidate.id DESC LIMIT 1
+             ) review ON true
+            WHERE round.id = $1`,
+          [reviewRoundId, assignment.account_id, assignment.api_key_id, assignment.agent_id],
+        )).rows[0]
       : null;
-    return { passed: Boolean(row) && row.status !== 'open', details: { reviewRoundId: row?.id ?? null, status: row?.status ?? null } };
-  }
-  if (workType === 'test') {
-    if (assignment.target_type === 'feature') {
-      return featureStageSubmissionOutcome(db, assignment, 'verification');
-    }
-    const changesetId = workRevisionId(assignment.work_key as string);
-    const row = (
-      await db.query(
-        `SELECT count(*)::int AS required_count,
-                count(*) FILTER (WHERE latest.status = 'passed')::int AS passed_count,
-                EXISTS (
-                  SELECT 1 FROM changesets current_changeset
-                   WHERE current_changeset.id = $2 AND current_changeset.task_id = $1
-                     AND current_changeset.status <> 'superseded'
-                ) AS changeset_current,
-                EXISTS (
-                  SELECT 1 FROM test_cases contributed_case
-                   WHERE contributed_case.task_id = $1
-                     AND contributed_case.is_required AND contributed_case.status = 'active'
-                     AND contributed_case.created_at >= $3
-                     AND contributed_case.created_by_account_id = $4
-                     AND contributed_case.created_by_api_key_id IS NOT DISTINCT FROM $5::uuid
-                     AND contributed_case.created_by_agent_id IS NOT DISTINCT FROM $6::uuid
-                  UNION ALL
-                  SELECT 1 FROM test_runs contributed_run
-                  JOIN test_cases contributed_case ON contributed_case.id = contributed_run.test_case_id
-                   WHERE contributed_run.task_id = $1 AND contributed_run.changeset_id = $2
-                     AND contributed_case.is_required AND contributed_case.status = 'active'
-                     AND contributed_run.executed_at >= $3
-                     AND contributed_run.executed_by_account_id = $4
-                     AND contributed_run.executed_by_api_key_id IS NOT DISTINCT FROM $5::uuid
-                     AND contributed_run.executed_by_agent_id IS NOT DISTINCT FROM $6::uuid
-                ) AS holder_contributed
-         FROM test_cases tc
-         LEFT JOIN LATERAL (
-           SELECT tr.status FROM test_runs tr
-           WHERE tr.test_case_id = tc.id AND tr.changeset_id = $2
-           ORDER BY tr.executed_at DESC LIMIT 1
-         ) latest ON true
-         WHERE tc.task_id = $1 AND tc.is_required AND tc.status = 'active'`,
-        [
-          targetId,
-          changesetId,
-          assignment.created_at,
-          assignment.account_id,
-          assignment.api_key_id,
-          assignment.agent_id,
-        ],
-      )
-    ).rows[0];
     return {
-      passed: Boolean(changesetId) && row.changeset_current === true && row.required_count > 0
-        && row.required_count === row.passed_count && row.holder_contributed === true,
+      passed: Boolean(row) && row.status !== 'open' && row.decided_by_holder === true,
       details: {
-        changesetId,
-        requiredCount: row.required_count,
-        passedCount: row.passed_count,
-        changesetCurrent: row.changeset_current === true,
-        holderContributed: row.holder_contributed === true,
+        reviewRoundId: row?.id ?? null,
+        status: row?.status ?? null,
+        decidedByHolder: row?.decided_by_holder ?? false,
       },
-    };
-  }
-  if (workType === 'acceptance') {
-    if (assignment.target_type === 'feature') {
-      return featureStageSubmissionOutcome(db, assignment, 'acceptance');
-    }
-    const row = (await db.query(`SELECT status FROM tasks WHERE id = $1 AND deleted_at IS NULL`, [targetId])).rows[0];
-    return { passed: row?.status === 'done', details: { status: row?.status ?? null } };
-  }
-  if (workType === 'split') {
-    const row = (
-      await db.query(
-        `SELECT count(*)::int AS task_count,
-                count(*) FILTER (WHERE t.status IN ('draft','changes_requested'))::int AS pending_count
-         FROM feature_tasks ft JOIN tasks t ON t.id = ft.task_id AND t.deleted_at IS NULL
-         WHERE ft.feature_id = $1 AND ft.deleted_at IS NULL`,
-        [targetId],
-      )
-    ).rows[0];
-    return {
-      passed: row.task_count > 0 && row.pending_count === 0,
-      details: { taskCount: row.task_count, pendingTaskCount: row.pending_count },
     };
   }
   if (workType === 'triage') {
@@ -1423,7 +1126,8 @@ workQueueRouter.post(
           // SKIP LOCKED：并发 claim-next 各拿各的，锁不到就试下一条
           const locked = (
             await client.query(
-              `SELECT * FROM tasks WHERE id = $1 AND deleted_at IS NULL AND status = 'ready' FOR UPDATE SKIP LOCKED`,
+              `SELECT * FROM tasks WHERE id = $1 AND deleted_at IS NULL
+                 AND status IN ('ready','test_failed','review_failed') FOR UPDATE SKIP LOCKED`,
               [item.ref.id],
             )
           ).rows[0];
@@ -1460,7 +1164,7 @@ workQueueRouter.post(
         // 非 dev 工种：登记轻量占用，唯一活跃索引闭并发（冲突→试下一条）
         const revisionId = item.workType === 'review'
           ? item.extra?.reviewRoundId as string | undefined
-          : item.extra?.changesetId as string | undefined;
+          : undefined;
         const workKey = workKeyOf(item.workType, item.ref.id, revisionId);
         const inserted = (
           await client.query(
@@ -1498,7 +1202,7 @@ workQueueRouter.post(
             ? (item.extra.featureIds as string[]).join(',')
             : undefined,
           assignmentKind: item.extra?.assignmentKind as string | undefined,
-          instructions: assignmentInstructions(item, inserted.id as string),
+          instructions: assignmentInstructions(item),
         };
         const contextRef = contextRefFor(item);
         vars.contextRef = contextRef;

@@ -596,7 +596,7 @@ async function claimTask(taskId: string, agentIdentityId: string): Promise<boole
 
 自动布局与用户布局遵循以下边界：
 
-- 未拖拽节点保持 `position_locked=false`，新增 Feature 或投影刷新可自动调整其位置并重新居中未锁定根节点；
+- 未拖拽节点保持 `position_locked=false`，新增 Task 分支或投影刷新可自动调整其位置并重新居中未锁定根链；
 - 显式保存整张布局时，提交坐标的节点全部锁定；
 - 常规投影刷新不得覆盖锁定坐标；实时状态、证据或人员变化只能刷新节点内容；
 - 自动重排导致的权威坐标随 Canvas 投影重新拉取或 resync 收敛，不能伪造业务状态事件。

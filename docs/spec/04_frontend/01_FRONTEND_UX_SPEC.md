@@ -1,12 +1,12 @@
 # 前端 UX 设计规范
 
-版本：v0.6
-日期：2026-07-12
+版本：v0.7
+日期：2026-07-13
 
 ## 1. 前端目标
 
 前端是多 Agent 研发协作驾驶舱，不是普通任务看板。用户第一眼必须看清需求当前位于哪个阶段、
-哪个功能点被阻塞、哪些 Agent 正在处理、评审是否通过，以及证据是否足以进入下一阶段。
+哪个开发任务或阶段被阻塞、哪些 Agent 正在处理、评审是否通过，以及证据是否足以派生下一节点。
 
 画布是事实图谱的产品化投影，不是事实源。前端不得为了简化展示而删除、合并或改写底层事实关系。
 
@@ -15,14 +15,14 @@
 | 界面术语 | 含义 | 禁止混淆 |
 |---|---|---|
 | 需求 | 用户提出并最终验收的目标，对应 Requirement | 不是 Agent 可领取工作项 |
-| 功能点 | 需求拆出的产品/工程能力，对应 Feature | 主面板不得再称“任务” |
-| 阶段 | 主画布中的功能点、编码实现、测试用例和完整验收；方案设计 Gate 折叠在需求根节点 | 阶段节点是投影，不是新的事实实体 |
-| Agent 工作项 | Agent 可领取并执行的设计、开发、测试、评审、验收、分诊或拆分工作 | 不等同于功能点 |
-| TaskContract | 结构化执行契约和事实对象，可承载开发等 Agent 工作 | 主画布不为每个 TaskContract 单独建节点 |
+| 功能点 | 需求设计阶段产出的版本化结构化能力，对应 Feature | 是设计产物，不是主画布节点或 Agent 工作占用 |
+| 开发任务 | 任务拆分阶段产出的真实 Task/TaskContract，声明覆盖 Feature、边界和验收标准 | 是主画布交付分支的代码编写节点 |
+| 阶段 | 需求分析、需求设计、任务拆分、代码编写、测试、验收六个主画布阶段 | 阶段投影不是新的事实实体 |
+| Agent 工作项 | Agent 对上述任一节点或其对抗评审的可领取执行占用 | 不等同于画布上的开发 Task |
 | 证据 | DesignDoc、Contract、ChangeSet、Commit、TestCase、TestRun、Review、Issue 等事实 | 主画布聚合展示，专项视图仍可逐项审计 |
 
 导航、按钮、队列标题和空态统一使用“Agent 工作池”，禁止再使用“任务池”。`TASK-n` 仍可作为
-TaskContract 的短编号，但不得以“任务”指代功能点。
+TaskContract 的短编号；“任务”只表示需求拆分出的真实开发 Task，不再指代 Feature 或任意 Agent Assignment。
 
 ## 3. 页面与导航
 
@@ -50,37 +50,38 @@ App
 主画布只表达以下产品流程，顺序和文案固定：
 
 ```text
-需求与方案设计 -> 功能点 -> 编码实现 -> 测试用例 -> 完整验收
+需求分析 -> 需求设计 -> 任务拆分 -> 开发任务 A -> 测试 A -> 验收 A
+                             ├-> 开发任务 B -> 测试 B -> 验收 B
+                             └-> ...
 ```
 
-- “需求与方案设计”根节点每个需求只出现一次；
-- 每个功能点占一条横向阶段泳道；
-- 每个功能点恰好对应一个功能点节点、一个编码实现节点、一个测试用例节点和一个完整验收节点；
-- 方案设计仍是 Feature 的版本化事实和强制 Gate，但不生成 `design_phase` 可见节点；根节点聚合展示各
-  功能点方案 Gate，编码节点展示自己的方案前置 Gate；
-- 对含 N 个功能点的需求，主画布节点数固定为 `1 + 4N`，`workflow_next` 边数固定为 `4N`；
-- 一个“测试用例”阶段节点内部可以包含很多 TestCase 和 TestRun，禁止一个用例铺一个主节点；
-- TaskContract、ChangeSet、Commit、TestCase、TestRun、Review、Issue 不在主画布逐项铺开；
+- 每个 Requirement 恰好一个需求分析、需求设计和任务拆分节点，前三阶段严格一对一；
+- Feature 在需求设计节点内以版本化结构化清单展示，不生成主画布节点；
+- 任务拆分节点展示每个 Task 覆盖哪些 Feature、依赖关系、边界和验收标准；拆分批准后派生 N 个真实 Task；
+- 每个 Task 恰好对应一个代码编写节点、一个测试节点和一个验收节点，三者严格一对一；
+- N 个 Task 完整派生后，主画布节点数固定为 `3 + 3N`，`workflow_next` 边数固定为 `2 + 3N`；
+- 一个 Task 测试节点内部可以包含很多 TestCase 和 TestRun，禁止一个用例铺一个主节点；
+- ChangeSet、Commit、TestCase、TestRun、Review、Issue 不在主画布逐项铺开；
 - Repository、Contract、Decision 和 ChangeRequest 通过详情、徽章或专项视图访问；
-- 主流程节点使用后端聚合状态，前端不得从局部已加载事实自行推导阶段是否完成。
-- 功能点、编码、测试和验收节点只有 `review.effectiveStatus=approved && review.isCurrent=true` 才显示
-  `done`、绿色与 celebrate；证据齐全但未评审显示 `ready`，open 显示 `reviewing`，stale 或打回在原
-  节点显示失效/失败。前端不得用下游状态把当前节点回染为完成；
-- 画布上方固定显示五阶段导航轨道；它是视口控制而非事实节点，桌面和 390px 都必须一次看全，点击只定位现有阶段节点。
+- 主流程节点使用后端聚合状态，前端不得从局部已加载事实自行推导阶段是否完成；
+- 前序只有 `effectiveStatus=approved && isCurrent=true` 才首次派生下一阶段。曾合法派生的节点在上游 stale
+  后继续保留身份与坐标、保持四态审核生命周期，并叠加 `blocked/context_stale` qualifier，不得从画布消失；
+- 审核四态固定为待领取、待审核、审核通过、审核不通过；active execution 通过工位 busy 独立表达；
+- 画布上方固定显示六阶段导航轨道；它是视口控制而非事实节点，桌面和 390px 都必须一次看全，点击只定位现有阶段节点。
 
 ### 4.2 阶段内聚合
 
 每个主流程节点必须在一屏内提供以下摘要：
 
-- 阶段名称、功能点短编号和标题；
+- 阶段名称、Requirement/Task 短编号和标题；
 - 当前语义状态及阻塞/打回原因入口；
 - Agent 工位及正在执行的工作类型；
 - 关键计数，例如设计文档、工作项、测试通过数、未关闭问题；
 - 对抗评审摘要：当前轮次、最新结论、未解决意见数；
 - 最近更新时间。
 
-“需求与方案设计”节点必须区分 Requirement Review 与各 Feature 的 design Review，不得把多个目标的
-`latestRound` 合成为一轮伪评审；节点可显示需求评审摘要和“方案通过 x/y”，完整 Gate 明细进入详情抽屉。
+需求设计节点展示本轮 DesignDoc、Contract 与 Feature 产物计数；任务拆分节点展示 Task 数和 Feature
+覆盖。每个节点的 Review 摘要只对应自己的不可变阶段 Revision，不得跨阶段合并 `latestRound`。
 
 单击节点后，详情抽屉按以下固定页签展示聚合内容：
 
@@ -91,13 +92,11 @@ App
 投影阶段节点本身不是可编辑事实。节点点击和命令必须作用于服务端返回的 `detailTarget`，不能使用
 合成阶段 ID 猜测底层对象。
 
-- Requirement Drawer 展示每个 Feature 的 design Gate、设计/契约计数、Review 当前有效性和失效原因；
-  每行必须提供真实 `featureId + stage=design` 的评审入口；
-- 功能点、编码、测试、验收 Drawer 均以所属 Feature 为聚合目标，分页列出全部 Agent 工作项及各自证据链；
-- 工作项列表必须显示“已加载 X / 共 Y”、加载/错误/重试状态和“加载更多”；翻页去重并保持已加载项，
-  `hasMore=true` 时不得把当前页误表述为 Feature 全量证据，也不得从当前页本地推导阶段 Gate；
-- 禁止自动打开第一个 Task 或把它的 ChangeSet/TestRun/Review 冒充整个阶段证据。只有用户明确选择某条
-  Agent 工作项后才打开 Task 详情，并保留返回 Feature 聚合视图的路径。
+- 需求分析、需求设计、任务拆分节点的 Drawer 均打开真实 Requirement，并定位对应阶段页签；
+- 需求设计页签展示版本化 Feature 产物，任务拆分页签展示 Task Revision、Feature 覆盖和逐 Task 验收标准；
+- 开发、测试、验收节点的 Drawer 必须打开服务端 `detailTarget` 指定的真实 Task，列出该 Task 的完整证据链；
+- 列表必须显示“已加载 X / 共 Y”、加载/错误/重试和“加载更多”，不得用局部分页推导 Gate；
+- 禁止用 Feature 或任意首个 Task 代理当前节点；任务分支的三个节点始终指向同一真实 Task。
 
 ### 4.3 评审与打回
 
@@ -114,13 +113,12 @@ App
 
 ### 4.4 完成规则的界面表达
 
-- 某阶段只有在必需产出、Agent 工作项齐全且当前 Review 同时满足
-  `effectiveStatus=approved && isCurrent=true` 后才显示完成；
-- 证据 Gate 通过但尚无当前有效批准时显示 `ready`；open 轮次显示 `reviewing`；stale、changes_requested
-  或 rejected 均 fail closed，并在原节点显示原因；
+- 某阶段只有在必需产出齐全且当前 Review 满足 `effectiveStatus=approved && isCurrent=true` 后才显示审核通过；
+- 无 active execution 且可执行时显示 `available/待领取`；执行完成并创建 open ReviewRound 后显示
+  `pending_review/待审核`；打回显示 `changes_requested/审核不通过`；
 - 每个节点只呈现自己的阶段真值，下游 Task done、测试 passed 或验收 approved 不得把上游节点改绿；
-- “完整验收”必须展示该功能点所有必要工作项和证据的验收结果；
-- 所有功能点完成完整验收后，需求才可显示完成；
+- Task 验收必须展示该 Task 覆盖 Feature 的验收标准和完整证据；
+- 所有 Task 验收当前批准有效后，需求才可显示完成；
 - 完成、打回和重新打开都来自 workflow command 的服务端结果，前端不得本地模拟状态。
 
 ## 5. 主工作台结构
@@ -130,15 +128,15 @@ App
 │ 顶栏：项目 / 全局搜索 / 创建 / 在线主体 / 主题 / 账户             │
 ├──────────────┬─────────────────────────────────────────────────────┤
 │ 需求与筛选栏  │ 办公室式无限画布                                   │
-│ 状态/Agent    │ 需求入口 + 每功能点一条横向研发流水线               │
+│ 状态/Agent    │ 三节点需求链 + 每开发任务一条横向交付流水线          │
 │ 问题/冲突     │ 工位人物、评审轮次、证据计数和阻塞原因              │
 ├──────────────┴─────────────────────────────────────────────────────┤
 │ 实时事件 / 缩放 / 重新布局 / 当前视图                              │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-左侧筛选支持功能点、阶段状态、Agent、仓库、待评审、冲突、上下文过期和未关闭问题。搜索结果可定位
-需求、功能点、Agent 工作项、commit、测试失败、评审意见和 Agent，但定位事实对象时应聚焦其所属阶段，
+左侧筛选支持 Feature、开发任务、阶段状态、Agent、仓库、待评审、冲突、上下文过期和未关闭问题。搜索结果可定位
+需求、Feature、Task、commit、测试失败、评审意见和 Agent，但定位事实对象时应聚焦其所属阶段，
 并在详情抽屉中选中对应记录。
 
 ## 6. 节点交互
@@ -156,7 +154,7 @@ App
 - 展开态展示最多三个工位、关键计数及最新评审摘要；
 - 节点拖动只保存视图坐标，不改变业务关系；坐标 PATCH 后该节点进入用户锁定状态；
 - 业务关系只能通过相应业务命令创建；
-- 未拖拽节点在新增 Feature 或投影刷新时随完整泳道自动重排，未锁定需求根节点持续垂直居中；项目总览
+- 未拖拽节点在新 Task 分支首次派生或投影刷新时随完整泳道自动重排，未锁定需求三节点链持续垂直居中；项目总览
   的多个 Requirement 根节点必须按稳定顺序保持至少一个泳道节距，理想中点相同时也不得重叠；
 - “保存布局”会锁定本次提交坐标的节点，后续投影刷新不得覆盖这些坐标。
 
@@ -164,21 +162,19 @@ App
 
 ### 7.1 需求/功能点详情
 
-Requirement 详情展示 Markdown、结构化验收标准、版本，以及逐 Feature design Gate 明细和真实 design
-Review 入口。Feature 详情聚合全部 Agent 工作项、阶段门禁、证据、评审轮次、问题和时间线；阶段面板
-必须分别展示 `entryGate` 与 `evidenceGate`，验收节点因 Task Completion、high/critical Issue 或 open
-Conflict 变红时必须直接列出服务端 blocker，不能只在提交后显示 409。界面中的
-功能点列表和主画布泳道可以相互定位，Task 只作为明确下钻后的独立详情。
+Requirement 详情展示 Markdown、结构化验收标准、需求分析 Revision、需求设计产出的 Feature/DesignDoc/
+Contract，以及任务拆分 Revision。Feature 只在设计产物和 Task 覆盖表中定位，不是主画布跳转目标。Task
+详情聚合开发、测试、验收的 entry/evidence Gate、ChangeSet、TestCase/TestRun、评审、问题和时间线；
+high/critical Issue 或 open Conflict 必须直接展示服务端 blocker，不能只在命令提交后显示 409。
 
 ### 7.2 Agent 工作项详情
 
 展示目标、边界、ImpactArea、依赖、领取与租约、Context Snapshot、Contract Baseline、ChangeSet、
 TestCase/TestRun、Review、Issue、时间线及当前允许的 workflow command。
 
-`test` 和 `acceptance` 卡片必须显示 `extra.assignmentKind` 对应的明确职责，不能只显示工种。Task 测试、
-Feature 测试阶段收口、Feature 验收阶段收口、Task 最终完成分别使用 `task_test`、
-`verification_stage_close`、`acceptance_stage_close`、`task_complete`；领取、目标链接和完成按钮必须绑定
-该精确值。阶段收口回执成功只表示 Review Round 已提交，UI 仍显示“等待独立评审”，不能提前显示通过。
+`analysis/design/split/dev/test/acceptance/review` 卡片必须显示明确阶段与真实 Requirement/Task 目标，不能只
+显示工种。执行 assignment 完成只表示本阶段产出已提交；创建 ReviewRound 后 UI 进入“待审核”，不能提前
+显示审核通过。Reviewer 的 active assignment 只让审核工位 busy，不改变节点的待审核状态。
 
 ### 7.3 专项审计视图
 
@@ -204,7 +200,7 @@ Account、Agent Identity 和 API Key label，前端永不展示裸 API Key。
 | 视觉档位 | 典型语义 | 必须同时显示 |
 |---|---|---|
 | 草稿灰 | draft | “草稿”文本 |
-| 进行黄 | ready / developing / in_progress / testing / reviewing | 当前动作、待评审原因和 busy/idle 工位 |
+| 进行黄 | available / developing / in_progress / testing / reviewing | 当前动作、待评审原因和 busy/idle 工位 |
 | 完成绿 | done / approved / frozen / passed | “已通过”及证据计数 |
 | 问题红 | test_failed / review_failed / changes_requested / 高危 Issue | 原因入口和 error 工位 |
 | 阻塞橙 | blocked / conflict / context_stale | 阻塞类型、责任主体和恢复动作 |
@@ -232,9 +228,9 @@ Account、Agent Identity 和 API Key label，前端永不展示裸 API Key。
 - 红色/橙色节点必须能直接看到原因、证据和下一动作；
 - 1280x800 和 390x844 下不得出现文字逐字换行、核心控件重叠或页面级横向溢出；
 - 键盘可完成搜索、聚焦节点、打开/关闭抽屉和执行允许的命令；节点 Enter/Space 必须复用鼠标单击的
-  激活逻辑，同时设置相同选中节点、阶段轨道、`detailTarget` 和 Drawer 状态，Feature 节点不得退化为
-  只高亮相邻边或丢失“Requirement 根 + Feature 四节点”的完整分支；
-- 主画布截图必须清楚辨认五阶段顺序、每功能点一对一泳道、人物坐姿、电脑、桌椅和四态差异；
-- 同一功能点存在多 TestCase、多轮 Review 或多 Issue 时，主画布节点数不得因此增长；
+  激活逻辑，同时设置相同选中节点、阶段轨道、`detailTarget` 和 Drawer 状态；任务分支聚焦必须沿
+  `workflow_next` 保留三节点 Requirement 公共链和选中 Task 的开发/测试/验收，不扩散到兄弟 Task；
+- 主画布截图必须清楚辨认六阶段顺序、每 Task 一对一交付泳道、人物坐姿、电脑、桌椅和四态差异；
+- 同一 Task 存在多 TestCase、多轮 Review 或多 Issue 时，主画布节点数不得因此增长；
 - 评审打回后原节点状态和轮次必须更新，不得出现新的打回节点；
 - 列表页、Agent 工作池、主画布、详情和专项审计视图之间可双向定位。

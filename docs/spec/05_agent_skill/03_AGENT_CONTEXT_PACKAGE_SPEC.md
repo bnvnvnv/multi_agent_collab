@@ -111,9 +111,12 @@ Context Package 是 Agent 执行任务前必须读取的完整上下文。它也
 }
 ```
 
+兼容检查名 `code_review_approved` 指 Task development ReviewRound 当前有效批准；ChangeSet 自身不创建
+ReviewRound，`changeset.reviewStatus=approved` 只是 development 结论的投影。
+
 字段说明：
 
-- `mustPassChecks`：complete_task 前必须全部满足的检查项（v0.2 起替代旧字段名 `requiredChecks`）；
+- `mustPassChecks`：提交/批准 Task acceptance 前必须全部满足的检查项（v0.2 起替代旧字段名 `requiredChecks`）；
 - `contextVersions`：见第 4 节；Contract 项还必须核对 `baselineId` 与 `contentHash`；
 - `requiredTestCaseIds` / `knownRisks` / `openQuestions`：扩展字段，服务端 v0.2 起返回。
 
@@ -143,7 +146,7 @@ Context Package 是 Agent 执行任务前必须读取的完整上下文。它也
 
 1. 读取目标 open Review Round 的 revisionId/revisionNumber；
 2. 对照 requirement/design/task/contract 与 Contract Baseline hash；
-3. 检查 ChangeSet 是否满足任务契约；
+3. 评审 Task development 时，检查其 Revision 固化的 ChangeSet 是否满足任务契约，并检出指定 commit；
 4. 核对 `runnerAttestations[].trustStatus`、subject commit 和对应 CI Run/TestRun；
 5. 提交 review。
 

@@ -23,6 +23,9 @@ import {
 
 const ENTITY_ICONS: Record<string, LucideIcon> = {
   requirement: Flag,
+  requirement_analysis_phase: ClipboardList,
+  requirement_design_phase: PenTool,
+  task_split_phase: Puzzle,
   repository: Package,
   feature: Puzzle,
   design_doc: PenTool,

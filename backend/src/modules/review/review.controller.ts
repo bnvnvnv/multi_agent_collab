@@ -9,7 +9,6 @@ import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition, type StateObjectType } from '../../common/state-machine.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { insertIssue } from '../issue/issue.controller.js';
-import { recomputeDeliveryStatus } from '../changeset/delivery-status.js';
 import {
   closeReviewRound,
   loadOpenReviewRound,
@@ -19,19 +18,32 @@ import {
 } from './review-rounds.js';
 import {
   FEATURE_REVIEW_STAGES,
-  FEATURE_STAGE_LABELS,
-  applyFeatureStageReviewDecision,
-  assertFeatureStageReviewDecisionCurrent,
-  assertFeatureStageReviewerIndependent,
   type FeatureReviewStage,
 } from './feature-stage-review.js';
 import { closeApprovedReviewRemediations } from './review-issue-remediation.js';
+import {
+  WORKFLOW_STAGE_LABELS,
+  applyWorkflowStageReviewDecision,
+  assertWorkflowStageReviewDecisionCurrent,
+  assertWorkflowStageReviewerIndependent,
+  type WorkflowReviewStage,
+} from './workflow-stage-review.js';
 
 export const reviewRouter = Router();
 
 const targetTypeEnum = z.enum(['task', 'changeset', 'requirement', 'feature', 'design_doc', 'contract']);
-const targetStageEnum = z.enum(FEATURE_REVIEW_STAGES);
+const ALL_REVIEW_STAGES = [
+  'analysis', 'feature', 'design', 'split', 'development', 'verification', 'acceptance',
+] as const;
+const targetStageEnum = z.enum(ALL_REVIEW_STAGES);
 const reviewStatusEnum = z.enum(['commented', 'approved', 'changes_requested', 'rejected']);
+
+function targetStageAllowed(targetType: string, targetStage: string | null): boolean {
+  if (targetType === 'feature') return Boolean(targetStage && FEATURE_REVIEW_STAGES.includes(targetStage as FeatureReviewStage));
+  if (targetType === 'requirement') return targetStage == null || ['analysis', 'design', 'split'].includes(targetStage);
+  if (targetType === 'task') return targetStage == null || ['development', 'verification', 'acceptance'].includes(targetStage);
+  return targetStage == null;
+}
 
 /** 评审目标 → 表与特性映射（changeset 无版本列、无软删除）。 */
 const TARGET_TABLES: Record<string, { table: string; versioned: boolean; softDelete: boolean }> = {
@@ -91,6 +103,50 @@ function reviewIssueOwner(target: Record<string, unknown>): { accountId: string 
   return { accountId: null, agentId: null };
 }
 
+async function assertReviewAssignmentClaim(
+  client: pg.PoolClient,
+  auth: { accountId: string; apiKeyId: string; agentId: string | null },
+  reviewRound: Record<string, unknown>,
+): Promise<void> {
+  const workKey = `review:${String(reviewRound.target_id)}:${String(reviewRound.id)}`;
+  const assignment = (
+    await client.query(
+      `SELECT id, account_id, api_key_id, agent_id FROM work_assignments
+        WHERE project_id = $1 AND work_type = 'review' AND work_key = $2
+          AND target_type = $3 AND target_id = $4
+          AND status = 'active' AND expires_at > now()
+        FOR UPDATE`,
+      [
+        reviewRound.project_id,
+        workKey,
+        reviewRound.target_type,
+        reviewRound.target_id,
+      ],
+    )
+  ).rows[0];
+  if (assignment && (
+    assignment.account_id !== auth.accountId
+    || assignment.api_key_id !== auth.apiKeyId
+    || (assignment.agent_id ?? null) !== (auth.agentId ?? null)
+  )) {
+    throw Errors.forbidden('当前评审轮次已由其他 Principal 领取，不能代替持有人提交结论', {
+      reviewRoundId: reviewRound.id,
+      projectId: reviewRound.project_id,
+      assignmentId: assignment.id,
+      workKey,
+    });
+  }
+  if (!assignment && auth.agentId) {
+    throw Errors.forbidden('Agent 必须先领取当前评审轮次，且工作占用 Principal 必须精确匹配', {
+      reviewRoundId: reviewRound.id,
+      projectId: reviewRound.project_id,
+      targetType: reviewRound.target_type,
+      targetId: reviewRound.target_id,
+      workKey,
+    });
+  }
+}
+
 reviewRouter.post(
   '/reviews',
   h(async (req, res) => {
@@ -111,13 +167,29 @@ reviewRouter.post(
     );
     const { result } = await withIdempotency(req, 'review:create', async (client) => {
       const reviewRound = await loadReviewRound(client, body.reviewRoundId, true);
+      const targetType = reviewRound.target_type as ReviewRoundTarget;
+      await assertProjectRole(client, req.auth, reviewRound.project_id, 'write');
+      await assertProjectCapability(client, req.auth, reviewRound.project_id, 'review:create');
+      if (targetType === 'changeset') {
+        throw Errors.conflict(
+          'CHANGESET_REVIEW_RETIRED',
+          'ChangeSet 独立评审已退役，请评审对应 Task 的 development 阶段',
+          { changesetId: reviewRound.target_id, reviewRoundId: reviewRound.id },
+        );
+      }
+      if (targetType === 'feature') {
+        throw Errors.conflict(
+          'FEATURE_STAGE_REVIEW_RETIRED',
+          'Feature 是需求设计的结构化产物，不再作为独立评审阶段；历史轮次仅供审计读取',
+          { featureId: reviewRound.target_id, reviewRoundId: reviewRound.id },
+        );
+      }
       if (reviewRound.status !== 'open') {
         throw Errors.invalidState('评审轮次已经结束', {
           reviewRoundId: reviewRound.id,
           status: reviewRound.status,
         });
       }
-      const targetType = reviewRound.target_type as ReviewRoundTarget;
       if (!TARGET_TABLES[targetType]) {
         throw Errors.conflict('INVALID_REVIEW_TARGET', '评审轮次的目标类型无效', { targetType });
       }
@@ -142,11 +214,13 @@ reviewRouter.post(
           reviewRoundId: reviewRound.id,
         });
       }
-      await assertProjectRole(client, req.auth, reviewRound.project_id, 'write');
-      await assertProjectCapability(client, req.auth, reviewRound.project_id, 'review:create');
-      if (TARGET_TABLES[targetType].versioned && target.version !== reviewRound.revision_number) {
+      const isWorkflowStage = (targetType === 'requirement' || targetType === 'task')
+        && reviewRound.target_stage != null;
+      const isRequirementAnalysis = targetType === 'requirement' && reviewRound.target_stage == null;
+      if (TARGET_TABLES[targetType].versioned && !isWorkflowStage && target.version !== reviewRound.revision_number) {
         throw Errors.versionConflict(reviewRound.revision_number, target.version);
       }
+      await assertReviewAssignmentClaim(client, req.auth, reviewRound);
       await assertNotSameActor(
         client,
         reviewRound.project_id,
@@ -157,12 +231,10 @@ reviewRouter.post(
         },
         req.auth,
       );
-      if (targetType === 'feature') {
-        await assertFeatureStageReviewerIndependent(client, req.auth, reviewRound);
-        // Evidence drift must never be approved, but an independent reviewer still needs a
-        // terminal rejection path to close the stale round and return work to the same stage.
-        if (body.status === 'approved') {
-          await assertFeatureStageReviewDecisionCurrent(client, reviewRound);
+      if (isWorkflowStage || isRequirementAnalysis) {
+        await assertWorkflowStageReviewerIndependent(client, req.auth, reviewRound);
+        if (isWorkflowStage && body.status === 'approved') {
+          await assertWorkflowStageReviewDecisionCurrent(client, reviewRound);
         }
       }
 
@@ -192,10 +264,12 @@ reviewRouter.post(
       await writeTimeline(client, req.auth, {
         projectId: reviewRound.project_id,
         eventType: reviewEventType(body.status),
-        targetType: targetType === 'feature' ? 'feature' : targetType,
+        targetType,
         targetId: reviewRound.target_id,
-        summary: targetType === 'feature'
-          ? `评审功能点${FEATURE_STAGE_LABELS[reviewRound.target_stage as FeatureReviewStage]} Revision v${reviewRound.revision_number} 结论：${body.status}`
+        summary: isRequirementAnalysis
+            ? `评审需求分析 Revision v${reviewRound.revision_number} 结论：${body.status}`
+          : isWorkflowStage
+            ? `评审${WORKFLOW_STAGE_LABELS[reviewRound.target_stage as WorkflowReviewStage]} Revision v${reviewRound.revision_number} 结论：${body.status}`
           : `评审 ${targetType} Revision v${reviewRound.revision_number} 结论：${body.status}`,
         payload: {
           reviewId: review.id,
@@ -211,51 +285,14 @@ reviewRouter.post(
         return { ...toReview(review), reviewRound: toReviewRound(reviewRound) };
       }
 
-      if (targetType === 'feature') {
-        await applyFeatureStageReviewDecision(client, req.auth, {
-          feature: target,
+      if (isWorkflowStage) {
+        await applyWorkflowStageReviewDecision(client, req.auth, {
+          scope: target,
           review,
           reviewRound,
           status: body.status,
           comments: body.comments,
         });
-        if (body.status === 'approved' && reviewRound.target_stage === 'acceptance') {
-          await recomputeUpstreamStatus(client, req.auth, { featureId: target.id as string });
-        }
-      } else if (targetType === 'changeset') {
-        const deliveryTaskId = target.task_id as string;
-        const changesetStatus = body.status === 'approved' ? 'approved' : 'changes_requested';
-        await client.query(
-          `UPDATE changesets SET review_status = $2, status = $3, updated_at = now() WHERE id = $1`,
-          [target.id, body.status, changesetStatus],
-        );
-        await writeTimeline(client, req.auth, {
-          projectId: reviewRound.project_id,
-          eventType: 'changeset.reviewed',
-          targetType: 'changeset',
-          targetId: target.id,
-          summary: `ChangeSet 评审结论：${body.status}`,
-          payload: { reviewId: review.id, reviewRoundId: reviewRound.id, status: body.status },
-        });
-        if (body.status === 'changes_requested' || body.status === 'rejected') {
-          const task = (await client.query(`SELECT * FROM tasks WHERE id = $1`, [deliveryTaskId])).rows[0];
-          if (!task) throw Errors.notFound('任务', deliveryTaskId);
-          await insertIssue(client, req.auth, {
-            projectId: reviewRound.project_id,
-            title: `评审打回：任务「${task.title}」`,
-            description: body.comments ?? null,
-            sourceType: 'review',
-            sourceId: review.id,
-            severity: 'high',
-            ownerAccountId: task.assignee_account_id,
-            ownerAgentId: task.assignee_agent_id,
-            links: [
-              { targetType: 'task', targetId: deliveryTaskId },
-              { targetType: 'changeset', targetId: target.id as string },
-            ],
-          });
-        }
-        await recomputeDeliveryStatus(client, req.auth, deliveryTaskId);
       } else {
         const command = body.status === 'approved' ? 'approve' : 'request_changes';
         const next = assertTransition(targetType as StateObjectType, target.status, command);
@@ -350,8 +387,8 @@ reviewRouter.get(
       }),
       req.query,
     );
-    if ((query.targetType === 'feature') !== Boolean(query.targetStage)) {
-      throw Errors.validation('targetStage 仅用于且必须用于功能点阶段评审');
+    if (!targetStageAllowed(query.targetType, query.targetStage ?? null)) {
+      throw Errors.validation('targetStage 与评审目标类型不匹配');
     }
     const reviewRound = await loadOpenReviewRound(
       getPool(),
@@ -376,8 +413,8 @@ reviewRouter.get(
     if (!targetType || !targetId || !TARGET_TABLES[targetType]) {
       throw Errors.validation('缺少 targetType/targetId 查询参数');
     }
-    if ((targetType === 'feature') !== Boolean(targetStage)) {
-      throw Errors.validation('targetStage 仅用于且必须用于功能点阶段评审');
+    if (!targetStageAllowed(targetType, targetStage)) {
+      throw Errors.validation('targetStage 与评审目标类型不匹配');
     }
     const target = await loadTarget(getPool(), targetType, targetId);
     await assertProjectRole(getPool(), req.auth, target.project_id, 'read');

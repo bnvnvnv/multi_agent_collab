@@ -9,13 +9,14 @@ import { withIdempotency, writeTimeline } from '../../common/infra.js';
 import { assertTransition } from '../../common/state-machine.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { markTasksContextStale } from '../../common/context-stale.js';
+import { latestApprovedWorkflowStage } from '../review/workflow-stage-review.js';
 
 export const featureRouter = Router();
 
 /** 功能点内容不可再编辑的状态（状态本身主要由服务端推导）。 */
 const NON_EDITABLE_STATUSES = ['done', 'deprecated'];
 
-/** 需求已进入设计链路的状态：新功能点直接确认为 ready_for_design（07 §14.2 draft 行）。 */
+/** 功能点是需求设计的输出，只有需求分析当前版本批准后才能创建。 */
 const REQUIREMENT_DESIGN_PHASE = ['ready_for_design', 'designing', 'ready_for_dev', 'developing', 'verifying'];
 
 async function loadFeature(db: pg.Pool | pg.PoolClient, id: string, forUpdate = false) {
@@ -24,6 +25,32 @@ async function loadFeature(db: pg.Pool | pg.PoolClient, id: string, forUpdate = 
   ).rows[0];
   if (!row) throw Errors.notFound('功能点', id);
   return row;
+}
+
+async function assertFeatureAnalysisApproved(
+  db: pg.Pool | pg.PoolClient,
+  featureId: string,
+): Promise<void> {
+  const requirementIds = (
+    await db.query(
+      `SELECT requirement_id FROM requirement_features
+        WHERE feature_id = $1 AND deleted_at IS NULL ORDER BY requirement_id`,
+      [featureId],
+    )
+  ).rows.map((row) => String(row.requirement_id));
+  const blockedRequirementIds: string[] = [];
+  for (const requirementId of requirementIds) {
+    if (!(await latestApprovedWorkflowStage(db, 'requirement', requirementId, 'analysis'))) {
+      blockedRequirementIds.push(requirementId);
+    }
+  }
+  if (requirementIds.length === 0 || blockedRequirementIds.length > 0) {
+    throw Errors.conflict('WORKFLOW_STAGE_GATE_BLOCKED', '需求分析阶段尚未通过当前有效评审', {
+      featureId,
+      requirementIds,
+      blockedRequirementIds,
+    });
+  }
 }
 
 async function writeVersionSnapshot(
@@ -72,16 +99,28 @@ featureRouter.post(
     await assertProjectCapability(getPool(), req.auth, body.projectId, 'feature:create');
     const { result } = await withIdempotency(req, 'feature:create', async (client) => {
         const requirements = await client.query(
-          `SELECT id, status FROM requirements WHERE project_id = $1 AND deleted_at IS NULL AND id = ANY($2::uuid[])`,
+          `SELECT requirement.id, requirement.status
+             FROM requirements requirement
+            WHERE requirement.project_id = $1 AND requirement.deleted_at IS NULL
+              AND requirement.id = ANY($2::uuid[])`,
           [body.projectId, body.requirementIds],
         );
         if (requirements.rows.length !== new Set(body.requirementIds).size) {
           throw Errors.notFound('需求（部分 requirementIds 不属于该项目）');
         }
-        // 所属需求已 ready_for_design 及之后 → 功能点直接确认为 ready_for_design
-        const initialStatus = requirements.rows.some((r) => REQUIREMENT_DESIGN_PHASE.includes(r.status))
-          ? 'ready_for_design'
-          : 'draft';
+        const blockedRequirements: Array<{ id: string; status: string }> = [];
+        for (const requirement of requirements.rows) {
+          const approved = REQUIREMENT_DESIGN_PHASE.includes(requirement.status)
+            && Boolean(await latestApprovedWorkflowStage(client, 'requirement', requirement.id, 'analysis'));
+          if (!approved) blockedRequirements.push({ id: requirement.id, status: requirement.status });
+        }
+        if (blockedRequirements.length > 0) {
+          throw Errors.conflict(
+            'REQUIREMENT_ANALYSIS_NOT_APPROVED',
+            '需求分析通过前不能派生功能点',
+            { requirements: blockedRequirements },
+          );
+        }
         const row = (
           await client.query(
             `INSERT INTO features (project_id, title, summary, markdown, structured_json, status,
@@ -89,7 +128,7 @@ featureRouter.post(
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
             [
               body.projectId, body.title, body.summary ?? null, body.markdown,
-              JSON.stringify(body.structuredJson), initialStatus,
+              JSON.stringify(body.structuredJson), 'ready_for_design',
               req.auth.accountId, req.auth.apiKeyId, req.auth.agentId,
             ],
           )
@@ -182,6 +221,7 @@ featureRouter.patch(
       const row = await loadFeature(client, pathParam(req, 'featureId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       await assertProjectCapability(client, req.auth, row.project_id, 'feature:update');
+      await assertFeatureAnalysisApproved(client, row.id as string);
       if (NON_EDITABLE_STATUSES.includes(row.status)) {
         throw Errors.invalidState(`功能点当前状态为 ${row.status}，不允许编辑内容`, { currentStatus: row.status });
       }

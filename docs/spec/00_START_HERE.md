@@ -1,7 +1,7 @@
 # 00_START_HERE — 文档包使用说明
 
-版本：v0.3  
-日期：2026-07-06
+版本：v0.4
+日期：2026-07-13
 
 这是一套用于启动本地 Agents 实现“多 Agent 协作开发系统”的完整文档包。文档包分为产品、架构、后端、前端、Agent Skill、工程实施、测试验收、运维和模板九大部分。
 
@@ -29,16 +29,17 @@
 
 ```text
 Requirement
- -> Feature
- -> DesignDoc
- -> API/Data/Page Contract
- -> TaskContract
- -> ChangeSet
- -> TestCase/TestRun
- -> Review
- -> Issue
- -> Timeline
+ -> Analysis Revision + Review
+ -> Design Revision + Review
+      -> DesignDoc / API/Data/Page Contract / Feature
+ -> Split Revision + Review
+      -> N x TaskContract
+           -> ChangeSet -> TestCase/TestRun -> Acceptance
+ -> Review / Issue / Timeline
 ```
+
+该关系图表达事实归属与追溯：Feature 是需求设计阶段的版本化结构化产物，不是主画布节点；TaskContract
+只有在任务拆分当前有效批准后才首次派生到主流程。
 
 画布只是这些对象和关系的可视化投影。
 
@@ -60,7 +61,7 @@ Requirement
 - claim task
 - submit changeset
 - submit test run
-- complete task
+- approve Task acceptance（服务端原子完成 Task）
 
 Agent 不应该直接 PATCH 状态。
 
@@ -151,7 +152,8 @@ Agent 不应该直接 PATCH 状态。
 验收标准不是 UI 漂亮，而是完整协作闭环可用，且以全功能为准：
 
 - API Key 可创建并鉴权；
-- 需求、功能点、设计、任务可创建和评审；
+- Requirement analysis/design/split 与逐 Task development/verification/acceptance 可创建版本并对抗评审；
+- Feature 作为需求设计的版本化结构化产物可维护，但不作为主画布阶段；
 - Contract 可冻结；
 - 任务可领取；
 - Agent 可获取 Context Package；

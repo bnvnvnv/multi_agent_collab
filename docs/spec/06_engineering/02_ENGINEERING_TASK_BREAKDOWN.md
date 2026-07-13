@@ -90,7 +90,7 @@
 
 - 时间线可显示 Account/API Key/Agent。
 
-## EPIC-003 需求与功能点
+## EPIC-003 需求与设计产物数据底座
 
 ### TASK-020 Requirement CRUD + Version
 
@@ -113,6 +113,9 @@
 - 创建功能点；
 - 关联需求；
 - 绑定验收标准。
+
+运行时约束：Feature 只能作为 Requirement design 阶段的版本化结构化产物创建/更新；analysis 未批准时
+不得进入该工作，Feature 不生成主画布节点。
 
 验收：
 
@@ -156,14 +159,13 @@
 
 验收：
 
-- 缺少关键字段不能 submit review。
+- 缺少关键字段的 TaskContract 不能通过 Requirement split 证据门禁。
 
 ### TASK-041 Task Workflow
 
 交付：
 
-- submit review；
-- approve；
+- Requirement split 统一 submit review / approve；
 - ready；
 - claim；
 - complete；
@@ -171,6 +173,7 @@
 
 验收：
 
+- split 当前批准原子将关联 draft Task 释放到 ready，且不创建逐 Task 契约评审；
 - 任务完成前检查测试和评审证据。
 
 ### TASK-042 Task Lease
@@ -229,7 +232,8 @@
 
 验收：
 
-- ChangeSet review approved 后可参与 done 判断。
+- ChangeSet 提交不创建独立 ReviewRound/review 工作；Task development ReviewRound 固化当前
+  ChangeSet/Git/CI，并作为唯一多轮代码审核；其当前批准可参与完成门禁。
 
 ## EPIC-008 Agent Context
 
@@ -366,7 +370,11 @@
 
 验收：
 
-- 含多个 API 的设计文档能返回 by_api 拆分建议（含 impactAreas、依赖与理由）。
+- Requirement design 当前批准后才能领取唯一 split 执行工作；Feature 只作为设计产物，不派生拆分工作；
+- 含多个 API 的结构化设计能返回 by_api 开发 Task 草案，草案包含 goal、boundary、completionCriteria、
+  testRequirements、ImpactArea、依赖与理由；一个 Task 可在创建时绑定多个 `featureIds`；
+- 缺少结构化 impact 和有效 Contract 时返回 `409 WORKFLOW_STAGE_EVIDENCE_INCOMPLETE`，不生成 `src/*`
+  或独立测试 Task 占位草案。
 
 ### TASK-121 复杂度评估与优先级排序
 

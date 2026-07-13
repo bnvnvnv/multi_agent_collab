@@ -4,9 +4,32 @@ import { BROWSER_API_URL } from './config.js';
 
 export interface BrowserActor {
   accountId: string;
+  apiKeyId: string;
   displayName: string;
   apiKey: string;
   scopes: string[];
+}
+
+export type RequirementWorkflowStage = 'analysis' | 'design' | 'split';
+export type TaskWorkflowStage = 'development' | 'verification' | 'acceptance';
+export type WorkflowStage = RequirementWorkflowStage | TaskWorkflowStage;
+
+export interface BrowserGitFixture {
+  remoteUrl: string;
+  branch: string;
+  headCommitSha: string;
+  changedFile: string;
+}
+
+export interface BrowserWorkflowFixture {
+  owner: BrowserActor;
+  evidenceReviewer: BrowserActor;
+  stageReviewer: BrowserActor;
+  tester: BrowserActor;
+  acceptanceReviewer: BrowserActor;
+  project: { id: string; name: string };
+  repository: { id: string };
+  git: BrowserGitFixture;
 }
 
 interface ApiOptions {
@@ -36,14 +59,28 @@ export async function apiCall<T>(
   return body as T;
 }
 
+export function getBrowserGitFixture(): BrowserGitFixture {
+  const fixture = {
+    remoteUrl: process.env.BROWSER_GIT_REMOTE_URL,
+    branch: process.env.BROWSER_GIT_BRANCH,
+    headCommitSha: process.env.BROWSER_GIT_HEAD_COMMIT_SHA,
+    changedFile: process.env.BROWSER_GIT_CHANGED_FILE,
+  };
+  for (const [key, value] of Object.entries(fixture)) {
+    if (!value) throw new Error(`浏览器 Git fixture 缺少 ${key}`);
+  }
+  return fixture as BrowserGitFixture;
+}
+
 export async function registerHuman(label: string): Promise<BrowserActor> {
   const displayName = `${label}-${crypto.randomBytes(4).toString('hex')}`;
   const result = await apiCall<{
     account: { id: string; displayName: string };
-    apiKey: { rawKey: string; scopes: string[] };
+    apiKey: { id: string; rawKey: string; scopes: string[] };
   }>('POST', '/accounts', { body: { displayName } });
   return {
     accountId: result.account.id,
+    apiKeyId: result.apiKey.id,
     displayName: result.account.displayName,
     apiKey: result.apiKey.rawKey,
     scopes: result.apiKey.scopes,
@@ -62,13 +99,13 @@ export async function addProjectMember(
   owner: BrowserActor,
   projectId: string,
   member: BrowserActor,
-  role: 'maintainer' | 'developer' | 'reviewer',
+  role: 'maintainer' | 'developer' | 'reviewer' | 'tester',
 ): Promise<void> {
   await apiCall('POST', `/projects/${projectId}/members`, {
     actor: owner,
     body: { accountId: member.accountId, role },
   });
-  const projectKey = await apiCall<{ rawKey: string; scopes: string[] }>('POST', '/api-keys', {
+  const projectKey = await apiCall<{ id: string; rawKey: string; scopes: string[] }>('POST', '/api-keys', {
     actor: member,
     body: {
       name: `browser-${role}-project-key-${crypto.randomBytes(4).toString('hex')}`,
@@ -78,37 +115,102 @@ export async function addProjectMember(
     },
   });
   if (!projectKey.rawKey) throw new Error('项目范围 Human Key 未返回一次性明文');
+  member.apiKeyId = projectKey.id;
   member.apiKey = projectKey.rawKey;
   member.scopes = projectKey.scopes;
+}
+
+export async function createBrowserWorkflowFixture(label: string): Promise<BrowserWorkflowFixture> {
+  const owner = await registerHuman(`${label}-owner`);
+  const evidenceReviewer = await registerHuman(`${label}-evidence-reviewer`);
+  const stageReviewer = await registerHuman(`${label}-stage-reviewer`);
+  const tester = await registerHuman(`${label}-tester`);
+  const acceptanceReviewer = await registerHuman(`${label}-acceptance-reviewer`);
+  const project = await createProject(owner, label);
+  await Promise.all([
+    addProjectMember(owner, project.id, evidenceReviewer, 'reviewer'),
+    addProjectMember(owner, project.id, stageReviewer, 'reviewer'),
+    addProjectMember(owner, project.id, tester, 'tester'),
+    addProjectMember(owner, project.id, acceptanceReviewer, 'reviewer'),
+  ]);
+  const git = getBrowserGitFixture();
+  const repository = await apiCall<{ id: string }>('POST', '/repositories', {
+    actor: owner,
+    body: {
+      projectId: project.id,
+      name: `${label}-repository-${crypto.randomBytes(3).toString('hex')}`,
+      gitUrl: git.remoteUrl,
+      defaultBranch: 'main',
+    },
+  });
+  return { owner, evidenceReviewer, stageReviewer, tester, acceptanceReviewer, project, repository, git };
 }
 
 export async function submitReviewDecision(
   reviewer: BrowserActor,
   reviewRoundId: string,
   status: 'approved' | 'changes_requested' | 'rejected' = 'approved',
+  comments?: string,
 ): Promise<void> {
   await apiCall('POST', '/reviews', {
     actor: reviewer,
-    body: { reviewRoundId, status },
+    body: { reviewRoundId, status, ...(comments ? { comments } : {}) },
   });
 }
 
-export async function approveFeatureStage(
+function workflowResource(stage: WorkflowStage): 'requirements' | 'tasks' {
+  return ['analysis', 'design', 'split'].includes(stage) ? 'requirements' : 'tasks';
+}
+
+export async function submitWorkflowStage(
+  actor: BrowserActor,
+  scopeId: string,
+  stage: WorkflowStage,
+): Promise<{ reviewRound: { id: string }; scopeType: string; scopeId: string; stage: WorkflowStage }> {
+  return apiCall('POST', `/${workflowResource(stage)}/${scopeId}/stages/${stage}/submit-review`, {
+    actor,
+    body: {},
+  });
+}
+
+export async function approveWorkflowStage(
   submitter: BrowserActor,
   reviewer: BrowserActor,
-  featureId: string,
-  stage: 'feature' | 'design',
+  scopeId: string,
+  stage: WorkflowStage,
 ): Promise<void> {
-  const submitted = await apiCall<{ reviewRound: { id: string } }>(
-    'POST',
-    `/features/${featureId}/stages/${stage}/submit-review`,
-    { actor: submitter, body: {} },
-  );
+  const submitted = await submitWorkflowStage(submitter, scopeId, stage);
   await submitReviewDecision(reviewer, submitted.reviewRound.id);
   const summary = await apiCall<{
     review: { effectiveStatus: string | null; isCurrent: boolean };
-  }>('GET', `/features/${featureId}/stages/${stage}/review-summary`, { actor: submitter });
+  }>('GET', `/${workflowResource(stage)}/${scopeId}/stages/${stage}/review-summary`, { actor: submitter });
   expect(summary.review).toMatchObject({ effectiveStatus: 'approved', isCurrent: true });
+}
+
+export async function claimStageWork(
+  actor: BrowserActor,
+  projectId: string,
+  workType: 'analysis' | 'design' | 'split' | 'test' | 'acceptance',
+  targetId: string,
+): Promise<{ claim: { assignmentId: string }; item: { extra?: Record<string, unknown> } }> {
+  return apiCall('POST', '/agent/work-queue/claim-next', {
+    actor,
+    body: { projectId, workTypes: [workType], targetId },
+  });
+}
+
+export async function approveReviewableEntity(
+  submitter: BrowserActor,
+  reviewer: BrowserActor,
+  resource: 'design-docs' | 'contracts',
+  id: string,
+): Promise<void> {
+  const submitted = await apiCall<{ reviewRound: { id: string } }>(
+    'POST',
+    `/${resource}/${id}/submit-review`,
+    { actor: submitter, body: {} },
+  );
+  await submitReviewDecision(reviewer, submitted.reviewRound.id);
 }
 
 export async function login(page: Page, actor: BrowserActor, projectId: string): Promise<void> {

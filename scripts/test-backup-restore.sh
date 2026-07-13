@@ -163,6 +163,9 @@ DECLARE
   v_account_id uuid;
   v_api_key_id uuid;
   v_requirement_id uuid;
+  v_requirement_version_id uuid;
+  v_analysis_round_id uuid;
+  v_design_stage_revision_id uuid;
   v_feature_id uuid;
   v_design_id uuid;
   v_contract_id uuid;
@@ -190,6 +193,31 @@ BEGIN
   ) VALUES (
     v_requirement_id, 1, 'Backup drill requirement', '# Backup drill', '{"acceptance":true}',
     v_account_id, v_api_key_id
+  ) RETURNING id INTO v_requirement_version_id;
+
+  INSERT INTO review_rounds (
+    project_id, target_type, target_id, target_stage, revision_id, revision_number, round_number,
+    status, submitted_by_account_id, submitted_by_api_key_id, closed_at
+  ) VALUES (
+    v_project_id, 'requirement', v_requirement_id, NULL, v_requirement_version_id, 1, 1,
+    'approved', v_account_id, v_api_key_id, now()
+  ) RETURNING id INTO v_analysis_round_id;
+
+  INSERT INTO workflow_stage_revisions (
+    project_id, scope_type, scope_id, stage, revision_number, snapshot_json, evidence_hash,
+    contributor_principals_json, created_by_account_id, created_by_api_key_id
+  ) VALUES (
+    v_project_id, 'requirement', v_requirement_id, 'design', 1, '{"backup":true}',
+    'sha256:' || repeat('a', 64), '[]', v_account_id, v_api_key_id
+  ) RETURNING id INTO v_design_stage_revision_id;
+  INSERT INTO workflow_stage_revision_bases (revision_id, basis_review_round_id, ordinal)
+  VALUES (v_design_stage_revision_id, v_analysis_round_id, 1);
+  INSERT INTO review_rounds (
+    project_id, target_type, target_id, target_stage, revision_id, revision_number, round_number,
+    status, submitted_by_account_id, submitted_by_api_key_id, closed_at
+  ) VALUES (
+    v_project_id, 'requirement', v_requirement_id, 'design', v_design_stage_revision_id, 1, 1,
+    'approved', v_account_id, v_api_key_id, now()
   );
 
   INSERT INTO features (
@@ -247,6 +275,9 @@ BEGIN
   ) VALUES (
     v_task_id, 1, 'Task body', '{}', '[]', v_account_id, v_api_key_id
   );
+  INSERT INTO feature_tasks (feature_id, task_id) VALUES (v_feature_id, v_task_id);
+  INSERT INTO task_requirements (task_id, requirement_id) VALUES (v_task_id, v_requirement_id);
+  INSERT INTO task_design_docs (task_id, design_doc_id) VALUES (v_task_id, v_design_id);
 
   INSERT INTO test_cases (
     project_id, task_id, requirement_id, feature_id, title, expected_result,

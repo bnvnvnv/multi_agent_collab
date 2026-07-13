@@ -122,9 +122,9 @@ export const TASK_ACTIVE_STATES = [
 
 const taskTable: TransitionTable = withInterrupts(
   {
-    draft: { submit_review: 'submitted_for_review' },
+    draft: {},
     submitted_for_review: { approve: 'ready', request_changes: 'changes_requested' },
-    changes_requested: { revise: 'draft', submit_review: 'submitted_for_review' },
+    changes_requested: { revise: 'draft' },
     ready: { claim: 'claimed' },
     claimed: { start: 'in_progress', release: 'ready' },
     in_progress: { submit_changeset: 'changeset_submitted', release: 'ready' },
@@ -132,8 +132,8 @@ const taskTable: TransitionTable = withInterrupts(
     ci_running: { ci_passed: 'code_reviewing', ci_failed: 'in_progress' },
     code_reviewing: { test_fail: 'test_failed', review_fail: 'review_failed', pass: 'passed' },
     testing: { test_fail: 'test_failed', review_fail: 'review_failed', pass: 'passed' },
-    test_failed: { resume: 'in_progress' },
-    review_failed: { resume: 'in_progress' },
+    test_failed: { claim: 'claimed', resume: 'in_progress' },
+    review_failed: { claim: 'claimed', resume: 'in_progress' },
     passed: { complete: 'done' },
     done: { reopen: 'ready' },
     blocked: { unblock: RESTORE_PREVIOUS },

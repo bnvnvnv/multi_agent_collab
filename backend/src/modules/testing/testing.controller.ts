@@ -11,7 +11,7 @@ import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { insertIssue } from '../issue/issue.controller.js';
 import { recomputeDeliveryStatus } from '../changeset/delivery-status.js';
 import { enqueueAcceptanceJob } from '../runner/runner-jobs.js';
-import { assertFeaturesStageEntryAllowed } from '../review/feature-stage-review.js';
+import { latestApprovedWorkflowStage } from '../review/workflow-stage-review.js';
 
 export const testingRouter = Router();
 
@@ -34,6 +34,16 @@ async function taskFeatureIds(db: pg.Pool | pg.PoolClient, taskId: string): Prom
       [taskId],
     )
   ).rows.map((row) => row.feature_id as string);
+}
+
+async function assertTaskDevelopmentApproved(db: pg.Pool | pg.PoolClient, taskId: string): Promise<void> {
+  const approval = await latestApprovedWorkflowStage(db, 'task', taskId, 'development');
+  if (!approval) {
+    throw Errors.conflict('WORKFLOW_STAGE_GATE_BLOCKED', '代码编写阶段尚未通过当前有效评审', {
+      taskId,
+      stage: 'development',
+    });
+  }
 }
 
 function assertTaskAcceptsTestEvidence(task: Record<string, unknown>): void {
@@ -124,7 +134,7 @@ testingRouter.post(
         await assertProjectCapability(client, req.auth, task.project_id, 'test_case:create');
         assertTaskAcceptsTestEvidence(task);
         const featureIds = await taskFeatureIds(client, task.id as string);
-        await assertFeaturesStageEntryAllowed(client, featureIds, 'verification');
+        await assertTaskDevelopmentApproved(client, task.id as string);
         if (body.featureId && !featureIds.includes(body.featureId)) {
           throw Errors.validation('测试用例 featureId 必须是当前任务真实关联的同项目功能点', {
             taskId: task.id,
@@ -267,7 +277,7 @@ testingRouter.post(
         await assertProjectRole(client, req.auth, task.project_id, 'write');
         await assertProjectCapability(client, req.auth, task.project_id, 'test_run:create');
         assertTaskAcceptsTestEvidence(task);
-        await assertFeaturesStageEntryAllowed(client, await taskFeatureIds(client, task.id as string), 'verification');
+        await assertTaskDevelopmentApproved(client, task.id as string);
         const testCase = (
           await client.query(`SELECT * FROM test_cases WHERE id = $1 AND task_id = $2`, [body.testCaseId, task.id])
         ).rows[0];
@@ -434,11 +444,7 @@ testingRouter.post(
         await assertProjectCapability(client, req.auth, run.project_id, 'test_run:update');
         assertTaskAcceptsTestEvidence({ id: run.task_id, status: run.task_status });
         if (run.task_id) {
-          await assertFeaturesStageEntryAllowed(
-            client,
-            await taskFeatureIds(client, run.task_id as string),
-            'verification',
-          );
+          await assertTaskDevelopmentApproved(client, run.task_id as string);
         }
         const row = (
           await client.query(

@@ -202,15 +202,15 @@ const ROLE_DEFINITIONS: RolePermissions[] = [
       'requirement:read',
       'requirement:update',
       'requirement:submit_for_review',
-      'feature:create',
       'feature:read'
     ],
-    description: '负责需求分析和功能点拆分'
+    description: '负责需求分析与 analysis 阶段提交'
   },
   {
     role: AgentRole.ARCHITECT,
     permissions: [
       'requirement:read',
+      'feature:create',
       'feature:read',
       'design:create',
       'design:read',
@@ -219,7 +219,7 @@ const ROLE_DEFINITIONS: RolePermissions[] = [
       'contract:create',
       'contract:freeze'
     ],
-    description: '负责架构设计和契约定义'
+    description: '负责需求设计、契约定义和 Feature 产出'
   },
   {
     role: AgentRole.DEVELOPER,

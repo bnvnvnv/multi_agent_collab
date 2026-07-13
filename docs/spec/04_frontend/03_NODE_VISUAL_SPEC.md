@@ -1,7 +1,7 @@
 # 节点与办公室工位视觉规范
 
-版本：v0.6
-日期：2026-07-12
+版本：v0.7
+日期：2026-07-13
 
 ## 1. 视觉目标
 
@@ -15,18 +15,18 @@ Q 版人物不是头像装饰，而是阶段当前执行状态的主要视觉载
 
 | 顺序 | 节点 | 图标 | 阶段空间提示 |
 |---|---|---|---|
-| 01 | 需求与方案设计 | FilePenLine | 需求分析与设计评审工位 |
-| 02 | 功能点 | Blocks / Puzzle | 拆分协调工位 |
-| 03 | 编码实现 | GitCommitHorizontal | 开发工位 |
-| 04 | 测试用例 | FlaskConical | 测试工位 |
-| 05 | 完整验收 | FileCheck | 验收工位 |
+| 01 | 需求分析 | ClipboardList | 分析工位 |
+| 02 | 需求设计 | FilePenLine | 设计与 Feature 产出工位 |
+| 03 | 任务拆分 | Blocks / Puzzle | Task 拆分协调工位 |
+| 04 | 代码编写 | GitCommitHorizontal | 真实 Task 代码编写工位 |
+| 05 | 测试 | FlaskConical | Task 测试工位 |
+| 06 | 验收 | FileCheck | Task 验收工位 |
 
 通用界面图标使用 Lucide。阶段图标只是辅助识别，不能替代标题、状态或工位场景。
 
-Repository、DesignDoc、Contract、TaskContract、ImpactArea、ChangeSet、Commit、TestCase、TestRun、
-Review、Issue、ChangeRequest 和 Decision 只在详情或专项审计视图使用各自实体卡；它们不得与五类主流程
-节点混排为默认画布。DesignDoc、Contract 和 Feature `design` Gate 聚合到“需求与方案设计”根节点，
-不得另画 `design_phase` 工位卡。
+Feature、Repository、DesignDoc、Contract、ImpactArea、ChangeSet、Commit、TestCase、TestRun、Review、
+Issue、ChangeRequest 和 Decision 只在详情或专项审计视图使用各自实体卡。Feature 是需求设计节点内的
+版本化结构化产物，不是主画布节点；真实 Task 则直接作为代码编写节点。
 
 ## 3. 主流程节点结构
 
@@ -34,13 +34,14 @@ Review、Issue、ChangeRequest 和 Decision 只在详情或专项审计视图使
 
 | 节点 | 标准尺寸 | 最小间距 | 圆角 |
 |---|---|---|---|
-| 需求与方案设计 | 304 x 224 px | 水平 64 / 垂直 40 px | 8 px |
-| 功能点及三个交付阶段 | 288 x 224 px | 水平 64 / 垂直 40 px | 8 px |
+| 需求分析 / 需求设计 / 任务拆分 | 240 x 272 px | 水平 64 / 垂直 40 px | 8 px |
+| 代码编写 / 测试 | 304 x 272 px | 水平 64 / 垂直 40 px | 8 px |
+| 验收 | 240 x 272 px | 水平 64 / 垂直 40 px | 8 px |
 
 ```text
 ┌──────────────────────────────────┐
-│ 03  [icon] 编码实现   [开发中]   │  22px 固定标题栏
-│ FEAT-12 优惠券叠加校验           │  两行标题区
+│ 04  [icon] 代码编写   [进行中]   │  22px 固定标题栏
+│ TASK-12 优惠券叠加校验            │  两行标题区
 │ [盾] 对抗评审 3 轮 · 第3轮待审  │  固定评审摘要
 ├──────────┬──────────┬────────────┤
 │ 3 工作项 │ 2 变更集 │ 7 提交     │  最多三项指标
@@ -124,7 +125,7 @@ Review、Issue、ChangeRequest 和 Decision 只在详情或专项审计视图使
 画布背景需要有“公司办公区”的空间感，但业务图谱仍是主角：
 
 - 使用近白/冷灰地面、低对比度正交网格和水平泳道分带；
-- 功能点泳道可有窄标题带或部门门牌式标签，不能包成大卡套小卡；
+- Task 泳道可有窄标题带或部门门牌式标签，不能包成大卡套小卡；
 - 阶段列可用轻量地面标识或顶部列头形成工区；
 - 节点之间保留类似走道的负空间，连线沿走道清晰穿行；
 - 桌面可用中性木色或浅灰，椅子和显示器使用炭灰，角色强调色保持多样；
@@ -176,11 +177,14 @@ red > orange > yellow > gray > green
 
 紫色只表示跨需求引用，不参与完成状态上卷。测试失败或评审打回更新原阶段节点，不新增视觉节点。
 
-功能点、编码、测试和验收节点另受 Review 真值硬门禁：
+六个阶段节点受 Review 真值和前序 Gate 双重约束：
 
-- 只有 `effectiveStatus=approved && isCurrent=true` 才是 green/`done`，并允许首次完成 celebrate；
-- 证据齐全但尚未当前批准时为 yellow/`ready`，open 轮次为 yellow/`reviewing`；
+- `available` 显示“待领取”；open ReviewRound 显示 `pending_review/待审核`；
+- 只有 `effectiveStatus=approved && isCurrent=true` 才是 green/`approved`，并允许首次完成 celebrate；
+- `changes_requested/rejected` 统一显示“审核不通过”，整改后仍在原节点重提；
 - stale 为 orange/`context_stale`，打回或拒绝为 red，均在原节点显示原因；
+- 已派生节点的上游 stale 时保留节点并显示 blocked/context_stale；
+- active execution 与审核四态正交，由工位 busy 和租约信息表达；
 - 阶段色不得混入下游完成状态。后续 Task done 或验收通过不能把当前 Review 未通过的上游节点改绿。
 
 ## 9. 徽章、边与反馈
@@ -201,10 +205,10 @@ red > orange > yellow > gray > green
 - Agent 名称单行省略，完整名称由 title/tooltip 和可访问名称提供；
 - 工位 hover、状态变化或异步计数不得改变节点宽高；
 - 使用 Playwright 分别截取 1280x800、1440x900 和 390x844；
-- 截图人工检查五阶段顺序、一对一泳道对齐、文字不溢出、连线不遮标题、工位组成完整；
+- 截图人工检查六阶段顺序、每 Task 一对一泳道、文字不溢出、连线不遮标题、工位组成完整；
 - 对画布进行像素非空检查，并验证人物、显示器和桌面区域不是透明或纯背景色；
 - 自动测试覆盖四态 `data-worker-state`、celebrate 自动回 idle、reduced motion、视口外暂停；
 - 新增多个 TestCase、Review 或 Issue 后，断言主流程节点数不增加；
 - 评审打回后，断言原节点轮次/状态更新且坐标不变。
-- 证据齐全未评审时断言节点为 `ready` 而非绿色；open、stale、打回分别保持在原节点；
+- 证据齐全未评审时断言节点为 `available` 而非绿色；open、stale、打回分别保持在原节点；
 - 构造下游 done/approved 且上游 Review 缺失或 stale 的场景，断言上游节点不被回染为 green；

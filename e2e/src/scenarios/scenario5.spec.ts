@@ -2,7 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   newProject, call, ok, createRequirement, approveRequirement, createFeature,
-  approveFeatureStage, createDesignDoc, approveDesignDoc, freezeDesignDoc,
+  approveRequirementStage, createDesignDoc, approveDesignDoc, freezeDesignDoc,
   createContract, freezeContract,
   createTask, approveTask, claimAndStart, changesetPayload,
 } from '../api.js';
@@ -11,15 +11,14 @@ describe('场景 5：上下文过期', () => {
   it('Contract 变更使旧快照失效，refresh_context 也不能绕过未冻结的 Baseline', async () => {
     const ctx = await newProject('s5');
     const requirement = await createRequirement(ctx, '上下文过期需求');
-    const feature = await createFeature(ctx, [requirement.id], '支付接口 couponId');
     await approveRequirement(ctx, requirement.id);
-    await approveFeatureStage(ctx, feature.id, 'feature');
+    const feature = await createFeature(ctx, [requirement.id], '支付接口 couponId');
     const design = await createDesignDoc(ctx, [feature.id], '支付设计');
     const contract = await createContract(ctx, design.id, 'api', 'POST /pay', { method: 'POST', path: '/pay' });
     await approveDesignDoc(ctx, design.id);
     const frozenDesign = await freezeDesignDoc(ctx, design.id);
     const frozen = await freezeContract(ctx, contract.id);
-    await approveFeatureStage(ctx, feature.id, 'design');
+    await approveRequirementStage(ctx, requirement.id, 'design');
 
     // 1. Agent 领取任务并获取 ContextSnapshot
     const task = await createTask(ctx, [feature.id], {
@@ -59,7 +58,7 @@ describe('场景 5：上下文过期', () => {
       actor: ctx.dev, body: changesetPayload(ctx, contextSnapshotId),
     });
     expect(staleSubmit.status).toBe(409);
-    expect(staleSubmit.body.code).toBe('FEATURE_STAGE_GATE_BLOCKED');
+    expect(staleSubmit.body.code).toBe('WORKFLOW_STAGE_GATE_BLOCKED');
 
     // 期望：任务显示需重新确认（context_stale）
     const staleTask = ok(await call('GET', `/tasks/${task.id}`, { actor: ctx.dev }));
@@ -79,6 +78,6 @@ describe('场景 5：上下文过期', () => {
       body: changesetPayload(ctx, refreshed.contextSnapshotId),
     });
     expect(stillStale.status).toBe(409);
-    expect(stillStale.body.code).toBe('FEATURE_STAGE_GATE_BLOCKED');
+    expect(stillStale.body.code).toBe('WORKFLOW_STAGE_GATE_BLOCKED');
   });
 });

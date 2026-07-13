@@ -2,11 +2,9 @@ import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import { assertNotSameActor, type AuthContext } from '../../common/auth.js';
 import { Errors } from '../../common/errors.js';
-import { writeTimeline } from '../../common/infra.js';
 import type { Queryable } from '../../database/db.js';
 import { insertIssue } from '../issue/issue.controller.js';
 import { evaluateTaskCompletionGate } from '../task/task-gates.js';
-import { openReviewRound, toReviewRound } from './review-rounds.js';
 
 export const FEATURE_REVIEW_STAGES = [
   'feature',
@@ -120,11 +118,11 @@ function sha256Json(value: unknown): string {
   return `sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
 }
 
-async function loadFeature(db: Queryable, featureId: string, forUpdate = false) {
+async function loadFeature(db: Queryable, featureId: string) {
   const row = (
     await db.query(
       `SELECT * FROM features
-        WHERE id = $1 AND deleted_at IS NULL${forUpdate ? ' FOR UPDATE' : ''}`,
+        WHERE id = $1 AND deleted_at IS NULL`,
       [featureId],
     )
   ).rows[0];
@@ -768,130 +766,6 @@ function objectArray(value: unknown): Array<Record<string, unknown>> {
     : [];
 }
 
-async function contributorRows(
-  db: Queryable,
-  featureId: string,
-  stage: FeatureReviewStage,
-): Promise<Array<Record<string, unknown>>> {
-  const rows: Array<Record<string, unknown>> = [];
-  const append = async (sql: string) => rows.push(...(await db.query(sql, [featureId])).rows);
-  await append(
-    `SELECT revision.created_by_account_id AS account_id, revision.created_by_api_key_id AS api_key_id,
-            revision.created_by_agent_id AS agent_id, 'feature_revision' AS source_type, revision.id AS source_id
-       FROM features feature
-       JOIN feature_versions revision ON revision.feature_id = feature.id AND revision.version = feature.version
-      WHERE feature.id = $1 AND feature.deleted_at IS NULL`,
-  );
-  if (stage === 'feature') {
-    await append(
-      `SELECT revision.created_by_account_id AS account_id, revision.created_by_api_key_id AS api_key_id,
-              revision.created_by_agent_id AS agent_id, 'requirement_revision' AS source_type, revision.id AS source_id
-         FROM requirement_features link
-         JOIN requirements requirement ON requirement.id = link.requirement_id AND requirement.deleted_at IS NULL
-         JOIN requirement_versions revision
-           ON revision.requirement_id = requirement.id AND revision.version = requirement.version
-        WHERE link.feature_id = $1 AND link.deleted_at IS NULL`,
-    );
-  }
-  if (stage === 'design') {
-    await append(
-      `SELECT revision.created_by_account_id AS account_id, revision.created_by_api_key_id AS api_key_id,
-              revision.created_by_agent_id AS agent_id, 'design_revision' AS source_type, revision.id AS source_id
-         FROM feature_design_docs link
-         JOIN design_docs design ON design.id = link.design_doc_id AND design.deleted_at IS NULL
-         JOIN design_versions revision ON revision.design_doc_id = design.id AND revision.version = design.version
-        WHERE link.feature_id = $1 AND link.deleted_at IS NULL
-       UNION ALL
-       SELECT revision.created_by_account_id, revision.created_by_api_key_id, revision.created_by_agent_id,
-              'contract_revision', revision.id
-         FROM feature_design_docs link
-         JOIN contracts contract ON contract.design_doc_id = link.design_doc_id AND contract.deleted_at IS NULL
-         JOIN contract_versions revision ON revision.contract_id = contract.id AND revision.version = contract.version
-        WHERE link.feature_id = $1 AND link.deleted_at IS NULL
-       UNION ALL
-       SELECT baseline.frozen_by_account_id, baseline.frozen_by_api_key_id, baseline.frozen_by_agent_id,
-              'contract_baseline', baseline.id
-         FROM feature_design_docs link
-         JOIN contracts contract ON contract.design_doc_id = link.design_doc_id AND contract.deleted_at IS NULL
-         JOIN contract_baselines baseline ON baseline.id = contract.active_baseline_id
-        WHERE link.feature_id = $1 AND link.deleted_at IS NULL`,
-    );
-  }
-  if (stage === 'development' || stage === 'acceptance') {
-    await append(
-      `SELECT revision.created_by_account_id AS account_id, revision.created_by_api_key_id AS api_key_id,
-              revision.created_by_agent_id AS agent_id, 'task_revision' AS source_type, revision.id AS source_id
-         FROM feature_tasks link
-         JOIN tasks task ON task.id = link.task_id AND task.deleted_at IS NULL
-         JOIN task_versions revision ON revision.task_id = task.id AND revision.version = task.version
-        WHERE link.feature_id = $1 AND link.deleted_at IS NULL
-       UNION ALL
-       SELECT changeset.submitted_by_account_id, changeset.submitted_by_api_key_id, changeset.submitted_by_agent_id,
-              'changeset', changeset.id
-         FROM feature_tasks link
-         JOIN LATERAL (
-           SELECT candidate.* FROM changesets candidate
-            WHERE candidate.task_id = link.task_id AND candidate.status <> 'superseded'
-            ORDER BY candidate.submitted_at DESC, candidate.id DESC LIMIT 1
-         ) changeset ON true
-        WHERE link.feature_id = $1 AND link.deleted_at IS NULL`,
-    );
-  }
-  if (stage === 'verification' || stage === 'acceptance') {
-    await append(
-      `SELECT test_case.created_by_account_id AS account_id, test_case.created_by_api_key_id AS api_key_id,
-              test_case.created_by_agent_id AS agent_id, 'test_case' AS source_type, test_case.id AS source_id
-         FROM feature_tasks link
-         JOIN test_cases test_case
-           ON test_case.task_id = link.task_id AND test_case.is_required AND test_case.status = 'active'
-        WHERE link.feature_id = $1 AND link.deleted_at IS NULL
-       UNION ALL
-       SELECT latest.executed_by_account_id, latest.executed_by_api_key_id, latest.executed_by_agent_id,
-              'test_run', latest.id
-         FROM feature_tasks link
-         JOIN LATERAL (
-           SELECT candidate.id FROM changesets candidate
-            WHERE candidate.task_id = link.task_id AND candidate.status <> 'superseded'
-            ORDER BY candidate.submitted_at DESC, candidate.id DESC LIMIT 1
-         ) changeset ON true
-         JOIN test_cases test_case
-           ON test_case.task_id = link.task_id AND test_case.is_required AND test_case.status = 'active'
-         JOIN LATERAL (
-           SELECT run.* FROM test_runs run
-            WHERE run.test_case_id = test_case.id AND run.changeset_id = changeset.id
-            ORDER BY run.executed_at DESC, run.id DESC LIMIT 1
-         ) latest ON true
-        WHERE link.feature_id = $1 AND link.deleted_at IS NULL`,
-    );
-  }
-  return rows;
-}
-
-export async function buildFeatureStageContributors(
-  db: Queryable,
-  featureId: string,
-  stage: FeatureReviewStage,
-): Promise<StageContributor[]> {
-  const values = (await contributorRows(db, featureId, stage))
-    .filter((row) => row.account_id != null || row.api_key_id != null || row.agent_id != null)
-    .map((row) => ({
-      accountId: (row.account_id as string | null) ?? null,
-      apiKeyId: (row.api_key_id as string | null) ?? null,
-      agentId: (row.agent_id as string | null) ?? null,
-      sourceType: String(row.source_type),
-      sourceId: String(row.source_id),
-    }));
-  const unique = new Map(values.map((value) => [
-    `${value.accountId ?? ''}:${value.apiKeyId ?? ''}:${value.agentId ?? ''}:${value.sourceType}:${value.sourceId}`,
-    value,
-  ]));
-  return [...unique.values()].sort((left, right) => (
-    left.sourceType.localeCompare(right.sourceType)
-      || left.sourceId.localeCompare(right.sourceId)
-      || String(left.apiKeyId).localeCompare(String(right.apiKeyId))
-  ));
-}
-
 async function unresolvedStageIssues(db: Queryable, featureId: string, stage: FeatureReviewStage) {
   return (
     await db.query(
@@ -1078,25 +952,6 @@ export async function evaluateFeatureStageEvidenceGate(
     ...(check.details ? { details: check.details } : {}),
   }));
   return { featureId, stage, allowed: blockers.length === 0, checks, blockers };
-}
-
-export async function assertFeaturesStageEntryAllowed(
-  db: Queryable,
-  featureIds: readonly string[],
-  stage: FeatureReviewStage,
-): Promise<void> {
-  const ids = [...new Set(featureIds)].sort();
-  if (ids.length === 0) {
-    throw Errors.validation('阶段命令必须关联至少一个功能点', { stage });
-  }
-  const locked = await db.query(
-    `SELECT id FROM features
-      WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL
-      ORDER BY id FOR UPDATE`,
-    [ids],
-  );
-  if (locked.rows.length !== ids.length) throw Errors.notFound('功能点（部分 id 不存在或已删除）');
-  for (const featureId of ids) await assertFeatureStageEntryAllowed(db, featureId, stage);
 }
 
 function evidenceGateConflict(gate: FeatureStageEvidenceGate): never {
@@ -1366,120 +1221,6 @@ export async function evaluateFeatureStageEntryGate(
   };
 }
 
-/** Server-side command guard intended for design/dev/test/acceptance entry points. */
-export async function assertFeatureStageEntryAllowed(
-  db: Queryable,
-  featureId: string,
-  stage: FeatureReviewStage,
-): Promise<FeatureStageGate> {
-  const gate = await evaluateFeatureStageEntryGate(db, featureId, stage);
-  if (!gate.allowed) {
-    throw Errors.conflict('FEATURE_STAGE_GATE_BLOCKED', '前序阶段尚未通过有效评审', gate as unknown as Record<string, unknown>);
-  }
-  return gate;
-}
-
-export async function submitFeatureStageReview(
-  client: pg.PoolClient,
-  auth: AuthContext,
-  featureId: string,
-  stage: FeatureReviewStage,
-) {
-  const feature = await loadFeature(client, featureId, true);
-  const gate = await assertFeatureStageEntryAllowed(client, featureId, stage);
-  const open = (
-    await client.query(
-      `SELECT id FROM review_rounds
-        WHERE target_type = 'feature' AND target_id = $1 AND target_stage = $2 AND status = 'open'`,
-      [featureId, stage],
-    )
-  ).rows[0];
-  if (open) {
-    throw Errors.conflict('REVIEW_ROUND_OPEN', '该阶段已有进行中的评审轮次', {
-      featureId,
-      stage,
-      reviewRoundId: open.id,
-    });
-  }
-
-  const snapshot = await buildFeatureStageSnapshot(client, featureId, stage);
-  await assertFeatureStageEvidenceAllowed(client, featureId, stage, snapshot);
-  const contributors = await buildFeatureStageContributors(client, featureId, stage);
-  const evidenceHash = sha256Json(snapshot);
-  const revisionNumber = (
-    await client.query(
-      `SELECT COALESCE(max(revision_number), 0)::int + 1 AS next
-         FROM feature_stage_revisions WHERE feature_id = $1 AND stage = $2`,
-      [featureId, stage],
-    )
-  ).rows[0].next as number;
-  const revision = (
-    await client.query(
-      `INSERT INTO feature_stage_revisions
-         (project_id, feature_id, stage, revision_number, basis_review_round_id,
-          snapshot_json, evidence_hash, contributor_principals_json,
-          created_by_account_id, created_by_api_key_id, created_by_agent_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-       RETURNING *`,
-      [
-        feature.project_id,
-        feature.id,
-        stage,
-        revisionNumber,
-        gate.approvedReviewRoundId,
-        JSON.stringify(snapshot),
-        evidenceHash,
-        JSON.stringify(contributors),
-        auth.accountId,
-        auth.apiKeyId,
-        auth.agentId,
-      ],
-    )
-  ).rows[0] as StageRevisionRow;
-  const reviewRound = await openReviewRound(client, auth, {
-    projectId: feature.project_id as string,
-    targetType: 'feature',
-    targetId: feature.id as string,
-    targetStage: stage,
-    revisionNumber,
-  });
-  await writeTimeline(client, auth, {
-    projectId: feature.project_id as string,
-    eventType: 'feature.stage_review_submitted',
-    targetType: 'feature',
-    targetId: feature.id as string,
-    summary: `功能点「${String(feature.title)}」${FEATURE_STAGE_LABELS[stage]}提交第 ${reviewRound.round_number} 轮评审`,
-    payload: {
-      stage,
-      revisionId: revision.id,
-      revisionNumber,
-      evidenceHash,
-      reviewRoundId: reviewRound.id,
-      basisReviewRoundId: gate.approvedReviewRoundId,
-    },
-  });
-  return {
-    featureId: feature.id,
-    stage,
-    revision: {
-      id: revision.id,
-      revisionNumber: revision.revision_number,
-      basisReviewRoundId: revision.basis_review_round_id,
-      evidenceHash: revision.evidence_hash,
-      contentHash: revision.content_hash,
-      snapshot: revision.snapshot_json,
-      contributors: revision.contributor_principals_json ?? [],
-      submittedBy: {
-        accountId: auth.accountId,
-        apiKeyId: auth.apiKeyId,
-        agentId: auth.agentId,
-      },
-      createdAt: revision.created_at,
-    },
-    reviewRound: toReviewRound(reviewRound),
-  };
-}
-
 export async function applyFeatureStageReviewDecision(
   client: pg.PoolClient,
   auth: AuthContext,
@@ -1513,188 +1254,6 @@ export async function applyFeatureStageReviewDecision(
       ],
     });
   }
-}
-
-async function loadFeatureStageIssue(
-  client: pg.PoolClient,
-  featureId: string,
-  stage: FeatureReviewStage,
-  issueId: string,
-) {
-  const issue = (
-    await client.query(
-      `SELECT issue.* FROM issues issue
-        WHERE issue.id = $1
-          AND EXISTS (
-            SELECT 1 FROM issue_links link
-             WHERE link.issue_id = issue.id AND link.deleted_at IS NULL
-               AND link.target_type = 'feature' AND link.target_id = $2 AND link.relation_type = $3
-          )
-        FOR UPDATE`,
-      [issueId, featureId, `stage:${stage}`],
-    )
-  ).rows[0];
-  if (!issue) throw Errors.notFound('功能点阶段 Issue', issueId);
-  return issue;
-}
-
-export async function declareFeatureStageIssueRemediation(
-  client: pg.PoolClient,
-  auth: AuthContext,
-  featureId: string,
-  stage: FeatureReviewStage,
-  issueId: string,
-  note: string,
-) {
-  const feature = await loadFeature(client, featureId, true);
-  const issue = await loadFeatureStageIssue(client, featureId, stage, issueId);
-  if (!['open', 'fixing'].includes(issue.status as string)) {
-    throw Errors.invalidState('只有 open/fixing 的阶段 Issue 可以声明修复', { issueId, status: issue.status });
-  }
-  const currentRevision = await featureRevision(client, featureId);
-  await client.query(`UPDATE issues SET status = 'fixing', updated_at = now() WHERE id = $1`, [issueId]);
-  const evidenceHash = sha256Json(await buildFeatureStageSnapshot(client, featureId, stage));
-  const remediationNumber = (
-    await client.query(
-      `SELECT COALESCE(max(remediation_number), 0)::int + 1 AS next
-         FROM feature_stage_issue_remediations WHERE issue_id = $1`,
-      [issueId],
-    )
-  ).rows[0].next as number;
-  const remediation = (
-    await client.query(
-      `INSERT INTO feature_stage_issue_remediations
-         (issue_id, project_id, feature_id, stage, remediation_number, feature_revision_id,
-          evidence_hash, note, declared_by_account_id, declared_by_api_key_id, declared_by_agent_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-      [
-        issueId,
-        feature.project_id,
-        featureId,
-        stage,
-        remediationNumber,
-        currentRevision.id,
-        evidenceHash,
-        note,
-        auth.accountId,
-        auth.apiKeyId,
-        auth.agentId,
-      ],
-    )
-  ).rows[0];
-  await writeTimeline(client, auth, {
-    projectId: feature.project_id as string,
-    eventType: 'issue.resolved',
-    targetType: 'issue',
-    targetId: issueId,
-    summary: `${FEATURE_STAGE_LABELS[stage]}阶段 Issue 已声明修复，等待独立验证`,
-    payload: {
-      featureId,
-      stage,
-      remediationId: remediation.id,
-      remediationNumber,
-      evidenceHash,
-      fromStatus: issue.status,
-      toStatus: 'fixing',
-    },
-  });
-  return {
-    id: remediation.id,
-    issueId,
-    featureId,
-    stage,
-    remediationNumber,
-    featureRevisionId: remediation.feature_revision_id,
-    evidenceHash,
-    note,
-    status: 'fixing',
-    createdAt: remediation.created_at,
-  };
-}
-
-export async function verifyFeatureStageIssueRemediation(
-  client: pg.PoolClient,
-  auth: AuthContext,
-  featureId: string,
-  stage: FeatureReviewStage,
-  issueId: string,
-  input: { remediationId: string; passed: boolean; note?: string },
-) {
-  const feature = await loadFeature(client, featureId, true);
-  const issue = await loadFeatureStageIssue(client, featureId, stage, issueId);
-  if (issue.status !== 'fixing') {
-    throw Errors.invalidState('阶段 Issue 必须处于 fixing 才能验证修复', { issueId, status: issue.status });
-  }
-  const remediation = (
-    await client.query(
-      `SELECT * FROM feature_stage_issue_remediations
-        WHERE id = $1 AND issue_id = $2 AND feature_id = $3 AND stage = $4 FOR UPDATE`,
-      [input.remediationId, issueId, featureId, stage],
-    )
-  ).rows[0];
-  if (!remediation) throw Errors.notFound('阶段 Issue 修复声明', input.remediationId);
-  await assertNotSameActor(client, feature.project_id as string, {
-    accountId: remediation.declared_by_account_id,
-    apiKeyId: remediation.declared_by_api_key_id,
-    agentId: remediation.declared_by_agent_id,
-  }, auth);
-  const currentHash = sha256Json(await buildFeatureStageSnapshot(client, featureId, stage));
-  if (currentHash !== remediation.evidence_hash) {
-    throw Errors.conflict('FEATURE_STAGE_REMEDIATION_STALE', '修复声明后的阶段事实已变化，必须重新声明修复', {
-      issueId,
-      remediationId: remediation.id,
-      declaredEvidenceHash: remediation.evidence_hash,
-      currentEvidenceHash: currentHash,
-    });
-  }
-  const verification = (
-    await client.query(
-      `INSERT INTO feature_stage_issue_verifications
-         (remediation_id, verdict, note, evidence_hash,
-          verified_by_account_id, verified_by_api_key_id, verified_by_agent_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [
-        remediation.id,
-        input.passed ? 'passed' : 'failed',
-        input.note ?? null,
-        currentHash,
-        auth.accountId,
-        auth.apiKeyId,
-        auth.agentId,
-      ],
-    )
-  ).rows[0];
-  const nextStatus = input.passed ? 'verified' : 'open';
-  await client.query(`UPDATE issues SET status = $2, updated_at = now() WHERE id = $1`, [issueId, nextStatus]);
-  await writeTimeline(client, auth, {
-    projectId: feature.project_id as string,
-    eventType: input.passed ? 'issue.verified' : 'issue.reopened',
-    targetType: 'issue',
-    targetId: issueId,
-    summary: `${FEATURE_STAGE_LABELS[stage]}阶段 Issue 修复验证${input.passed ? '通过' : '失败'}`,
-    payload: {
-      featureId,
-      stage,
-      remediationId: remediation.id,
-      verificationId: verification.id,
-      passed: input.passed,
-      evidenceHash: currentHash,
-      fromStatus: issue.status,
-      toStatus: nextStatus,
-    },
-  });
-  return {
-    id: verification.id,
-    issueId,
-    featureId,
-    stage,
-    remediationId: remediation.id,
-    passed: input.passed,
-    evidenceHash: currentHash,
-    note: input.note ?? null,
-    status: nextStatus,
-    createdAt: verification.created_at,
-  };
 }
 
 export async function getFeatureStageReviewSummary(

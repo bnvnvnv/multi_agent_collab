@@ -88,7 +88,7 @@ Idempotency-Key: <uuid>
 |---|---|---|---|
 | ① API Key scope | APIKey | 粗粒度（write=create+update 别名） | 能力上限：该 Key 最多能做什么 |
 | ② ProjectMember 项目角色 | Account 在项目内的角色 | 项目级 | 项目内授权：该账户在此项目内被允许做什么 |
-| ③ AgentRole 业务规则 | AgentIdentity 的角色 | 细粒度 `resource:action` + 动态规则 | 业务规则：如"不得评审/测试自己提交的 ChangeSet"（细化定义见 11 号文档） |
+| ③ AgentRole 业务规则 | AgentIdentity 的角色 | 细粒度 `resource:action` + 动态规则 | 业务规则：如"ChangeSet 提交者不得评审包含该证据的 Task development Revision，也不得自测"（细化定义见 11 号文档） |
 
 完整判断流程（在原 7 步流程基础上，将 AgentRole 检查纳入为第 6 步）：
 

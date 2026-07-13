@@ -22,6 +22,9 @@ export function useHashRoute(): HashRoute {
   useEffect(() => {
     const onChange = () => setRoute(parseHash());
     window.addEventListener('hashchange', onChange);
+    // React may preserve a suspended route offscreen while pausing its effects. Re-read the
+    // current hash on activation so changes made while the listener was detached are not lost.
+    onChange();
     return () => window.removeEventListener('hashchange', onChange);
   }, []);
   return route;

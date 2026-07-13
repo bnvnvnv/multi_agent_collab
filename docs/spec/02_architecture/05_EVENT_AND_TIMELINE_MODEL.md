@@ -108,6 +108,9 @@ task.lease_expired
 task.context_stale
 ```
 
+`task.submitted_for_review` 仅用于迁移前历史事件；新流程不再逐 Task 提交契约评审。`task.approved` 表示
+Requirement split 当前批准后 Task 被原子释放到 `ready`，同时兼容历史 Task ReviewRound 批准记录。
+
 说明：`task.reopened` 事件名保留（对应 done 状态经 reopen 动作回到 ready），但状态机中不存在 reopened 状态。
 
 ### ChangeSet
@@ -121,6 +124,9 @@ changeset.ci_passed
 changeset.ci_failed
 changeset.reviewed
 ```
+
+`changeset.reviewed` 仅表示 Task development ReviewRound 终态结论投影到当前 ChangeSet 的审计事件；新流程不
+创建 target=changeset 的 ReviewRound。迁移前历史事件继续可读。
 
 ### Test
 

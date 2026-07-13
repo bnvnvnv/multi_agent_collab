@@ -5,6 +5,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import {
+  createGitTestFixture,
+  destroyGitTestFixture,
+  type GitTestFixture,
+} from '../../../backend/src/test/git-fixture.js';
+import {
   BROWSER_API_URL,
   BROWSER_APP_URL,
   BROWSER_BACKEND_PORT,
@@ -26,6 +31,7 @@ const VITE_CLI = path.resolve(path.dirname(frontendRequire.resolve('vite')), '..
 let backend: ChildProcess | null = null;
 let frontend: ChildProcess | null = null;
 let embeddedHost: ChildProcess | null = null;
+let gitFixture: GitTestFixture | null = null;
 
 function spawnNode(entrypoint: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): ChildProcess {
   return spawn(process.execPath, [entrypoint, ...args], {
@@ -147,6 +153,11 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   try {
     await ensureDatabaseServer();
     await recreateBrowserDatabase();
+    gitFixture = await createGitTestFixture();
+    process.env.BROWSER_GIT_REMOTE_URL = gitFixture.remoteUrl;
+    process.env.BROWSER_GIT_BRANCH = gitFixture.branch;
+    process.env.BROWSER_GIT_HEAD_COMMIT_SHA = gitFixture.headCommitSha;
+    process.env.BROWSER_GIT_CHANGED_FILE = gitFixture.changedFile;
 
     backend = spawnNode(TSX_CLI, ['src/main.ts'], BACKEND_DIR, {
       ...process.env,
@@ -157,6 +168,9 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
       ALLOW_PUBLIC_ACCOUNT_REGISTRATION: 'true',
       IDEMPOTENCY_REQUIRE_POST: 'true',
       IDEMPOTENCY_ENCRYPTION_KEY: '4f469ecf5758ca0695977625ce88692257ca6fe2d8bb846b1bdb6be4ce2a793d',
+      GIT_VERIFIER_ALLOW_LOCAL: 'true',
+      GIT_VERIFIER_LOCAL_ROOT: gitFixture.root,
+      GIT_VERIFIER_TEMP_ROOT: gitFixture.verifierTempRoot,
       RATE_LIMIT_HMAC_KEY: randomBytes(32).toString('hex'),
       RATE_LIMIT_REGISTRATION_LIMIT: '1000000',
       RATE_LIMIT_LOGIN_FAILURE_LIMIT: '1000000',
@@ -198,6 +212,8 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     await terminate(frontend, 'Vite');
     await terminate(backend, '后端');
     await terminate(embeddedHost, '嵌入式 PostgreSQL');
+    await destroyGitTestFixture();
+    gitFixture = null;
     throw error;
   }
 
@@ -205,5 +221,7 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     await terminate(frontend, 'Vite');
     await terminate(backend, '后端');
     await terminate(embeddedHost, '嵌入式 PostgreSQL');
+    await destroyGitTestFixture();
+    gitFixture = null;
   };
 }

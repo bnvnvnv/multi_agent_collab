@@ -15,7 +15,7 @@ import type {
   CanvasWorkflowWorker,
 } from '../../api/types';
 import type { DrawerTarget } from '../../state/canvas';
-import { featureReviewStageForPhase } from '../../utils/stageReview';
+import { workflowReviewStageForScope } from '../../utils/stageReview';
 import type { AvatarRole } from '../AgentAvatar/AgentAvatar';
 
 /** 节点 data（type alias 以满足 React Flow 对 Record<string, unknown> 的约束） */
@@ -39,7 +39,7 @@ export type EntityNodeData = {
   metrics?: CanvasWorkflowMetric[];
   workers?: CanvasWorkflowWorker[];
   context?: Record<string, unknown>;
-  /** 当前选中功能点的同分支节点，复用选中描边但不改变真实选中对象。 */
+  /** 当前选中开发任务的同分支节点，复用选中描边但不改变真实选中对象。 */
   branchRelated?: boolean;
   /** 红色脉冲名额（页面内最多 3 处，防"圣诞树"） */
   pulse?: boolean;
@@ -50,12 +50,13 @@ export type EntityFlowNode = Node<EntityNodeData, 'entityCard'>;
 /** 实体类型中文名 */
 const ENTITY_LABELS: Record<string, string> = {
   requirement: '需求', repository: '仓库', feature: '功能点', design_doc: '设计',
-  design: '设计', designdoc: '设计', contract: '契约', task: 'Agent 工作项',
+  design: '设计', designdoc: '设计', contract: '契约', task: '开发任务',
   changeset: '变更集', change_set: '变更集', test_case: '测试用例', testcase: '测试用例',
   test_run: '测试执行', testrun: '测试执行', review: '评审', issue: '问题',
   change_request: '变更请求', changerequest: '变更请求', decision: '决策',
-  development_phase: '编码实现',
-  verification_phase: '测试用例', acceptance_phase: '完整验收',
+  requirement_analysis_phase: '需求分析', requirement_design_phase: '需求设计',
+  task_split_phase: '任务拆分', development_phase: '代码编写',
+  verification_phase: '测试', acceptance_phase: '验收',
 };
 
 export function entityLabel(entityType: string): string {
@@ -74,30 +75,42 @@ export function avatarRoleFor(entityType: string): AvatarRole {
 export function nodeSize(entityType: string): { width: number; height: number } {
   switch ((entityType ?? '').toLowerCase()) {
     case 'requirement':
-    case 'feature':
+    case 'requirement_analysis_phase':
+    case 'requirement_design_phase':
+    case 'task_split_phase':
     case 'acceptance_phase':
       return { width: 240, height: 272 };
+    case 'task':
     case 'development_phase':
     case 'verification_phase':
       return { width: 304, height: 272 };
-    case 'task': return { width: 216, height: 76 };
+    case 'feature': return { width: 216, height: 76 };
     default: return { width: 216, height: 64 };
   }
 }
 
 /** Synthetic 阶段节点只是一层投影，交互必须落到它指向的事实实体。 */
 export function detailTargetFor(data: EntityNodeData): CanvasDetailTarget {
-  // 产品阶段节点始终展开所属功能点，而不是任选一个底层 Agent 工作项。
-  if (data.phase && data.phase !== 'requirement') {
-    return { entityType: 'feature', entityId: data.entityId };
-  }
   const target = data.detailTarget ?? data.workflow?.detailTarget;
   if (target?.entityType?.trim() && target.entityId?.trim()) {
+    const taskId = target.taskId ?? (target.entityType.toLowerCase() === 'task' ? target.entityId : undefined);
     return {
       entityType: target.entityType,
       entityId: target.entityId,
-      ...(target.taskId ? { taskId: target.taskId } : {}),
+      ...(taskId ? { taskId } : {}),
     };
+  }
+  const normalizedType = (data.entityType ?? '').toLowerCase();
+  if (normalizedType === 'task' || data.taskId) {
+    const taskId = data.taskId ?? data.entityId;
+    return { entityType: 'task', entityId: taskId, taskId };
+  }
+  if (
+    normalizedType === 'requirement_analysis_phase'
+    || normalizedType === 'requirement_design_phase'
+    || normalizedType === 'task_split_phase'
+  ) {
+    return { entityType: 'requirement', entityId: data.entityId };
   }
   return {
     entityType: data.entityType,
@@ -109,14 +122,16 @@ export function detailTargetFor(data: EntityNodeData): CanvasDetailTarget {
 /** 鼠标与键盘共用同一 Drawer 上下文，避免阶段节点交互路径分叉。 */
 export function drawerTargetFor(data: EntityNodeData): DrawerTarget {
   const target = detailTargetFor(data);
-  const reviewStage = featureReviewStageForPhase(data.phase);
-  const designGates = data.phase === 'requirement' ? data.workflow?.designGates : undefined;
+  const workflowStage = workflowReviewStageForScope(target.entityType, data.phase);
+  const designArtifacts = target.entityType.toLowerCase() === 'requirement'
+    ? data.workflow?.designGates
+    : undefined;
   return {
     ...target,
     label: data.label,
     status: data.status,
-    ...(reviewStage ? { featureId: data.entityId, reviewStage } : {}),
-    ...(designGates ? { designGates } : {}),
+    ...(workflowStage ? { workflowStage } : {}),
+    ...(designArtifacts ? { designArtifacts } : {}),
   };
 }
 

@@ -15,6 +15,7 @@ import { changesetRouter } from './changeset/changeset.controller.js';
 import { testingRouter } from './testing/testing.controller.js';
 import { reviewRouter } from './review/review.controller.js';
 import { featureStageReviewRouter } from './review/feature-stage-review.controller.js';
+import { workflowStageReviewRouter } from './review/workflow-stage-review.controller.js';
 import { issueRouter } from './issue/issue.controller.js';
 import { changeRequestRouter } from './change-request/change-request.controller.js';
 import { conflictRouter } from './conflict/conflict.controller.js';
@@ -61,6 +62,7 @@ export function registerModules(app: Express): void {
   app.use(BASE, testingRouter);
   app.use(BASE, reviewRouter);
   app.use(BASE, featureStageReviewRouter);
+  app.use(BASE, workflowStageReviewRouter);
   app.use(BASE, issueRouter);
   app.use(BASE, changeRequestRouter);
   app.use(BASE, conflictRouter);

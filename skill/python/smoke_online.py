@@ -15,12 +15,12 @@
 
 默认流程：
   注册开发/评审账户 → 创建 Agent Identity 与绑定 Key → 分配项目 Agent 角色 →
-  建项目 → 建需求并按 Review Round 评审 → 读取需求上下文 →
-  功能点阶段批准 → 设计/契约独立评审与冻结 → 设计阶段批准 → 拆任务 →
-  任务 Review Round → claim → context-package / next-actions → start / heartbeat → release。
+  建项目 → 建需求并完成需求分析评审 → 读取需求上下文 →
+  创建功能点、设计/契约并独立评审与冻结 → 需求设计阶段批准 → 拆任务 →
+  唯一 split ReviewRound → Task claim → context-package / next-actions → start / heartbeat → release。
 
 只有显式传入 ``--delivery`` 和真实可验证的 Git URL、分支、完整 HEAD SHA，才继续执行
-ChangeSet Git 验证、代码评审、开发阶段批准、Task 测试、测试/验收阶段收口和最终任务完成。
+ChangeSet Git 验证、代码编写阶段批准、Task 测试、测试/验收阶段收口和最终任务完成。
 脚本不会创建或伪造 Git 提交；
 服务端仍须配置对应的 HTTPS allowlist，或仅在隔离测试环境启用本地 Git verifier。
 
@@ -39,7 +39,12 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from collab_skill import CollabClient, CollabError, SelfReviewForbiddenError  # noqa: E402
+from collab_skill import (  # noqa: E402
+    CollabClient,
+    CollabError,
+    ForbiddenError,
+    SelfReviewForbiddenError,
+)
 
 STEP = {"n": 0}
 GIT_SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{40,64}$")
@@ -101,16 +106,22 @@ def assert_unbound_account_principal(client, expected_account_id):
     return {"id": expected_account_id, "role": "account", "status": "unbound"}
 
 
-def assert_feature_stage_approved(client, feature_id, stage):
-    """读取服务端阶段摘要，严格区分历史 approved 与当前有效批准。"""
-    response = client.get_feature_stage_review_summary(feature_id, stage)
+def assert_workflow_stage_approved(client, scope_type, scope_id, stage):
+    """读取 Requirement/Task 阶段摘要，严格区分历史批准与当前有效批准。"""
+    if scope_type == "requirement":
+        response = client.get_requirement_stage_review_summary(scope_id, stage)
+    elif scope_type == "task":
+        response = client.get_task_stage_review_summary(scope_id, stage)
+    else:
+        raise ValueError("unsupported workflow scope type: %r" % scope_type)
     review = response.get("review", response) if isinstance(response, dict) else {}
     if review.get("effectiveStatus") != "approved" or review.get("isCurrent") is not True:
         raise CollabError(
-            "功能点阶段批准不是当前有效结论",
-            code="FEATURE_STAGE_APPROVAL_NOT_CURRENT",
+            "工作流阶段批准不是当前有效结论",
+            code="WORKFLOW_STAGE_APPROVAL_NOT_CURRENT",
             details={
-                "featureId": feature_id,
+                "scopeType": scope_type,
+                "scopeId": scope_id,
                 "stage": stage,
                 "effectiveStatus": review.get("effectiveStatus"),
                 "isCurrent": review.get("isCurrent"),
@@ -118,7 +129,8 @@ def assert_feature_stage_approved(client, feature_id, stage):
             },
         )
     return {
-        "id": feature_id,
+        "id": scope_id,
+        "scopeType": scope_type,
         "status": "approved",
         "stage": stage,
         "revisionId": review.get("revisionId"),
@@ -126,7 +138,7 @@ def assert_feature_stage_approved(client, feature_id, stage):
 
 
 def claim_work_assignment(client, project_id, work_type, target_id, expected_kind):
-    """精确领取工作项并返回可用于完成回执的 assignment id。"""
+    """精确领取工作项并返回结构化 assignment；阶段提交会自动关闭 execution 占用。"""
     claimed = client.claim_next_work(
         project_id,
         work_types=[work_type],
@@ -144,6 +156,36 @@ def claim_work_assignment(client, project_id, work_type, target_id, expected_kin
             details={"workType": work_type, "targetId": target_id, "expectedKind": expected_kind},
         )
     return {"id": assignment_id, "status": "active", "kind": expected_kind, "claim": claimed}
+
+
+def submit_assigned_review(client, project_id, target_id, review_round_id, status,
+                           comments=None, comments_json=None):
+    """绑定 Agent 领取精确 ReviewRound、裁决并关闭评审工作回执。"""
+    if status not in ("approved", "changes_requested", "rejected"):
+        raise ValueError("assigned review helper requires a terminal status")
+    claimed = client.claim_review_assignment(
+        project_id,
+        target_id,
+        review_round_id,
+        lease_minutes=30,
+        note="online smoke adversarial review",
+    )
+    assignment_id = claimed["claim"]["assignmentId"]
+    decision = client.submit_review(
+        review_round_id,
+        status,
+        comments=comments,
+        comments_json=comments_json,
+    )
+    receipt = client.complete_work_assignment(assignment_id)
+    result = {
+        "decision": decision,
+        "receipt": receipt,
+        "assignmentId": assignment_id,
+    }
+    if isinstance(decision, dict):
+        result.update({key: decision[key] for key in ("id", "status") if key in decision})
+    return result
 
 
 def build_parser(env=None):
@@ -412,27 +454,26 @@ def main(argv=None):
         structured_json={"acceptanceCriteria": [{"id": "ac1", "text": "返回 status=ok"}]},
         repository_ids=[repository_id] if repository_id else []))
     requirement_id = requirement["id"]
+    step("领取 requirement_analysis 执行工作", lambda: claim_work_assignment(
+        dev, project_id, "analysis", requirement_id, "requirement_analysis"))
     requirement_submission = step(
-        "需求提交评审", lambda: dev.submit_requirement_for_review(requirement_id))
-    step("需求评审通过（评审账户）", lambda: rev.submit_review(
-        requirement_submission["reviewRound"]["id"], "approved", comments="冒烟通过"))
+        "需求分析阶段提交评审",
+        lambda: dev.submit_requirement_stage_review(requirement_id, "analysis"))
+    step("需求分析评审通过（评审 Agent）", lambda: submit_assigned_review(
+        rev, project_id, requirement_id, requirement_submission["reviewRound"]["id"],
+        "approved", comments="冒烟通过"))
+    step("验证需求分析批准当前有效", lambda: assert_workflow_stage_approved(
+        dev, "requirement", requirement_id, "analysis"))
     step("读取需求上下文", lambda: dev.get_requirement_context(requirement_id))
 
-    # ---- 功能点 / 设计 / 契约 -------------------------------------------
+    # ---- 需求设计产物：功能点 / 设计 / 契约 ------------------------------
+    step("领取 requirement_design 执行工作", lambda: claim_work_assignment(
+        dev, project_id, "design", requirement_id, "requirement_design"))
     feature = step("创建功能点", lambda: dev.create_feature(
         project_id, [requirement_id], "健康检查接口", summary="GET /health",
         markdown="## 功能点\nGET /health 返回 {status}",
         acceptance_criteria_ids=["ac1"]))
     feature_id = feature["id"]
-
-    feature_submission = step("功能点阶段提交评审", lambda: dev.submit_feature_stage_review(
-        feature_id, "feature"))
-    step("读取功能点阶段不可变评审上下文", lambda: rev.get_feature_stage_review_context(
-        feature_submission["reviewRound"]["id"]))
-    step("功能点阶段评审通过", lambda: rev.submit_review(
-        feature_submission["reviewRound"]["id"], "approved", comments="功能边界与验收标准可执行"))
-    step("验证功能点阶段批准当前有效", lambda: assert_feature_stage_approved(
-        dev, feature_id, "feature"))
 
     design = step("创建设计文档", lambda: dev.create_design_doc(
         project_id, [feature_id], "健康检查设计", summary="单接口设计",
@@ -444,25 +485,28 @@ def main(argv=None):
     contract_id = contract["id"]
     design_submission = step("设计提交评审", lambda: dev.submit_design_for_review(design_id))
     step("读取设计当前 Review Round", lambda: rev.get_current_review_round("design_doc", design_id))
-    step("设计评审通过（评审账户）", lambda: rev.submit_review(
-        design_submission["reviewRound"]["id"], "approved"))
+    step("设计评审通过（评审 Agent）", lambda: submit_assigned_review(
+        rev, project_id, design_id, design_submission["reviewRound"]["id"], "approved"))
     contract_submission = step("契约提交独立评审", lambda: dev.submit_contract_for_review(contract_id))
-    step("契约评审通过（评审账户）", lambda: rev.submit_review(
-        contract_submission["reviewRound"]["id"], "approved"))
+    step("契约评审通过（评审 Agent）", lambda: submit_assigned_review(
+        rev, project_id, contract_id, contract_submission["reviewRound"]["id"], "approved"))
     step("由未绑定账户 Principal 冻结已批准设计", lambda: dev_account.freeze_design(design_id))
     frozen = step("由未绑定账户 Principal 冻结契约并生成 Baseline",
                   lambda: dev_account.freeze_contract(contract_id))
     contract_baseline_id = frozen["baseline"]["id"]
     step("读取 Contract Baseline", lambda: rev.get_contract_baseline(contract_baseline_id))
 
-    design_stage_submission = step("方案设计阶段提交评审", lambda: dev.submit_feature_stage_review(
-        feature_id, "design"))
-    step("读取方案设计阶段不可变评审上下文", lambda: rev.get_feature_stage_review_context(
+    design_stage_submission = step("需求设计阶段提交评审", lambda: dev.submit_requirement_stage_review(
+        requirement_id, "design"))
+    step("读取需求设计阶段不可变评审上下文", lambda: rev.get_workflow_stage_review_context(
         design_stage_submission["reviewRound"]["id"]))
-    step("方案设计阶段评审通过", lambda: rev.submit_review(
-        design_stage_submission["reviewRound"]["id"], "approved", comments="设计与冻结契约一致"))
-    step("验证方案设计阶段批准当前有效", lambda: assert_feature_stage_approved(
-        dev, feature_id, "design"))
+    step("需求设计阶段评审通过", lambda: submit_assigned_review(
+        rev, project_id, requirement_id, design_stage_submission["reviewRound"]["id"],
+        "approved", comments="设计与冻结契约一致"))
+    step("验证需求设计阶段批准当前有效", lambda: assert_workflow_stage_approved(
+        dev, "requirement", requirement_id, "design"))
+    step("领取 requirement_split 执行工作", lambda: claim_work_assignment(
+        dev, project_id, "split", requirement_id, "requirement_split"))
     step("读取任务拆分建议", lambda: dev.get_split_suggestions(design_id, strategy="auto"))
 
     # ---- 任务 -----------------------------------------------------------
@@ -470,14 +514,26 @@ def main(argv=None):
         project_id, [requirement_id], [feature_id], [design_id],
         title="实现 GET /health", goal="实现健康检查接口并通过验收",
         boundary={"inScope": ["src/health.py"], "outOfScope": ["其他模块"]},
-        impact_areas=[{"areaType": "api", "areaKey": "GET /health", "changeType": "create"}],
+        impact_areas=[
+            {"areaType": "api", "areaKey": "GET /health", "changeType": "create"},
+            {"areaType": "path", "areaKey": "src/health.py", "changeType": "create"},
+        ],
         completion_criteria=["GET /health 返回 200 与 status=ok"],
         contract_baseline_ids=[contract_baseline_id],
         test_requirements=["调用 /health 校验响应"]))
     task_id = task["id"]
-    task_submission = step("任务提交评审", lambda: dev.submit_task_for_review(task_id))
-    step("任务评审通过（评审账户，进入 ready）", lambda: rev.submit_review(
-        task_submission["reviewRound"]["id"], "approved"))
+    split_submission = step("任务拆分阶段提交评审", lambda: dev.submit_requirement_stage_review(
+        requirement_id, "split"))
+    step("读取任务拆分阶段不可变评审上下文", lambda: rev.get_workflow_stage_review_context(
+        split_submission["reviewRound"]["id"]))
+    step("任务拆分阶段评审通过", lambda: submit_assigned_review(
+        rev, project_id, requirement_id, split_submission["reviewRound"]["id"],
+        "approved", comments="Task 覆盖与验收标准完整"))
+    step("验证任务拆分批准当前有效", lambda: assert_workflow_stage_approved(
+        dev, "requirement", requirement_id, "split"))
+    ready_task = step("验证 split 批准原子释放任务", lambda: dev.get_task(task_id))
+    if ready_task.get("status") != "ready":
+        raise AssertionError("split 批准后任务未进入 ready: %r" % ready_task.get("status"))
     step("读取任务 Gate", lambda: dev.get_task_gates(task_id))
 
     step("列出可领取任务", lambda: dev.list_claimable_tasks(project_id))
@@ -505,31 +561,35 @@ def main(argv=None):
         changed_areas=["api:GET /health"]))
     changeset_id = changeset["id"]
 
-    # ---- 护栏验证：不得评审自己提交的 ChangeSet ---------------------------
+    # ---- 唯一代码编写阶段审核与自评护栏 ---------------------------
+    development_submission = step("代码编写阶段提交评审", lambda: dev.submit_task_stage_review(
+        task_id, "development"))
+
     def _self_review_guard():
         try:
-            dev.submit_review(changeset["reviewRound"]["id"], "approved", comments="自评应被拒绝")
-        except SelfReviewForbiddenError as exc:
+            dev.submit_review(
+                development_submission["reviewRound"]["id"],
+                "approved",
+                comments="自评应被拒绝",
+            )
+        except (ForbiddenError, SelfReviewForbiddenError) as exc:
             return {"id": changeset_id, "status": "guarded(%s)" % exc.code}
         raise CollabError("服务端未拦截自评（预期 SELF_REVIEW_FORBIDDEN）")
 
-    step("自评护栏（开发 Agent 评审自己的 ChangeSet 应被拒绝）", _self_review_guard)
+    step("自评护栏（开发 Agent 评审自己的代码编写节点应被拒绝）", _self_review_guard)
 
-    # ---- 代码评审与开发阶段收口 ------------------------------
-    step("提交 ChangeSet 评审 approved（评审 Agent）", lambda: rev.submit_review(
-        changeset["reviewRound"]["id"], "approved", comments="真实 Git 变更与任务边界一致"))
-    development_submission = step("编码实现阶段提交评审", lambda: dev.submit_feature_stage_review(
-        feature_id, "development"))
-    step("读取编码实现阶段不可变评审上下文", lambda: rev.get_feature_stage_review_context(
+    # ---- 代码编写阶段收口 ------------------------------
+    step("读取代码编写阶段不可变评审上下文", lambda: rev.get_workflow_stage_review_context(
         development_submission["reviewRound"]["id"]))
-    step("编码实现阶段评审通过", lambda: rev.submit_review(
-        development_submission["reviewRound"]["id"], "approved", comments="全部开发工作项具备可信变更与代码评审"))
-    step("验证编码实现阶段批准当前有效", lambda: assert_feature_stage_approved(
-        dev, feature_id, "development"))
+    step("代码编写阶段评审通过", lambda: submit_assigned_review(
+        rev, project_id, task_id, development_submission["reviewRound"]["id"],
+        "approved", comments="当前 Task 的真实 Git 变更与任务边界一致"))
+    step("验证代码编写阶段批准当前有效", lambda: assert_workflow_stage_approved(
+        dev, "task", task_id, "development"))
 
-    # ---- Task 级测试工作项 -------------------------------------------
-    task_test_assignment = step("测试 Agent 领取 task_test 工作项", lambda: claim_work_assignment(
-        tester, project_id, "test", task_id, "task_test"))
+    # ---- Task 唯一测试节点 ------------------------------------------
+    step("测试 Agent 领取 task_verification 工作项", lambda: claim_work_assignment(
+        tester, project_id, "test", task_id, "task_verification"))
     test_case = step("创建测试用例（测试账户）", lambda: tester.create_test_case(
         task_id, "GET /health 返回 ok", steps=["GET /health", "断言 status=ok"],
         expected_result="200 且 status=ok", acceptance_criteria_id="ac1",
@@ -539,46 +599,43 @@ def main(argv=None):
         task_id, test_case_id, changeset_id, "passed", actual_result=args.test_actual_result))
     step("附加测试证据", lambda: tester.submit_test_evidence(
         test_run["id"], "log", content=args.test_evidence))
-    step("完成 task_test 工作回执", lambda: tester.complete_work_assignment(
-        task_test_assignment["id"]))
-
-    # ---- Feature 测试阶段收口 --------------------------------------
-    verification_assignment = step("测试 Agent 领取 verification_stage_close", lambda: claim_work_assignment(
-        tester, project_id, "test", feature_id, "verification_stage_close"))
-    verification_submission = step("测试用例阶段提交评审", lambda: tester.submit_feature_stage_review(
-        feature_id, "verification"))
-    step("完成 verification_stage_close 工作回执", lambda: tester.complete_work_assignment(
-        verification_assignment["id"]))
-    step("读取测试用例阶段不可变评审上下文", lambda: rev.get_feature_stage_review_context(
+    verification_submission = step("测试阶段提交评审", lambda: tester.submit_task_stage_review(
+        task_id, "verification"))
+    step("读取测试阶段不可变评审上下文", lambda: rev.get_workflow_stage_review_context(
         verification_submission["reviewRound"]["id"]))
-    step("测试用例阶段评审通过", lambda: rev.submit_review(
-        verification_submission["reviewRound"]["id"], "approved", comments="required 用例在当前 ChangeSet 上全绿"))
-    step("验证测试用例阶段批准当前有效", lambda: assert_feature_stage_approved(
-        tester, feature_id, "verification"))
+    step("测试阶段评审通过", lambda: submit_assigned_review(
+        rev, project_id, task_id, verification_submission["reviewRound"]["id"],
+        "approved", comments="required 用例在当前 ChangeSet 上全绿"))
+    step("验证测试阶段批准当前有效", lambda: assert_workflow_stage_approved(
+        tester, "task", task_id, "verification"))
 
-    # ---- Feature 完整验收阶段收口 ----------------------------------
-    acceptance_assignment = step("未绑定评审账户领取 acceptance_stage_close",
-                                 lambda: claim_work_assignment(
-                                     rev_account, project_id, "acceptance", feature_id,
-                                     "acceptance_stage_close"))
-    acceptance_submission = step("完整验收阶段提交评审（未绑定账户）",
-                                 lambda: rev_account.submit_feature_stage_review(feature_id, "acceptance"))
-    step("完成 acceptance_stage_close 工作回执", lambda: rev_account.complete_work_assignment(
-        acceptance_assignment["id"]))
-    step("读取完整验收阶段不可变评审上下文", lambda: rev.get_feature_stage_review_context(
+    # ---- Task 验收节点 ---------------------------------------------
+    step("未绑定评审账户领取 task_acceptance", lambda: claim_work_assignment(
+        rev_account, project_id, "acceptance", task_id, "task_acceptance"))
+    acceptance_submission = step("验收阶段提交评审（未绑定账户）",
+                                 lambda: rev_account.submit_task_stage_review(
+                                     task_id,
+                                     "acceptance",
+                                     completion_summary="已逐项核对当前 Task 的交付与验收证据",
+                                     checklist=["当前 ChangeSet 证据有效且代码编写阶段批准仍当前有效",
+                                                "required 测试均通过"],
+                                     evidence_refs=[{
+                                         "type": "test_run",
+                                         "id": test_run["id"],
+                                         "note": "当前 ChangeSet 的 required 测试结果",
+                                     }],
+                                     structured_evidence={"acceptanceOwnerConfirmed": True},
+                                 ))
+    step("读取验收阶段不可变评审上下文", lambda: rev.get_workflow_stage_review_context(
         acceptance_submission["reviewRound"]["id"]))
-    step("完整验收阶段评审通过（绑定评审 Agent）", lambda: rev.submit_review(
-        acceptance_submission["reviewRound"]["id"], "approved", comments="功能点端到端验收证据完整"))
-    step("验证完整验收阶段批准当前有效", lambda: assert_feature_stage_approved(
-        rev, feature_id, "acceptance"))
+    step("验收阶段评审通过（绑定评审 Agent）", lambda: submit_assigned_review(
+        rev, project_id, task_id, acceptance_submission["reviewRound"]["id"],
+        "approved", comments="Task 端到端验收证据完整"))
+    step("验证验收阶段批准当前有效", lambda: assert_workflow_stage_approved(
+        rev, "task", task_id, "acceptance"))
 
-    # ---- Task 最终完成工作项 -----------------------------------------
-    task_complete_assignment = step("评审 Agent 领取 task_complete 工作项", lambda: claim_work_assignment(
-        rev, project_id, "acceptance", task_id, "task_complete"))
-    done = step("由评审 Agent 执行任务 complete_task", lambda: rev.complete_task(task_id))
+    done = step("读取验收通过后自动完成的 Task", lambda: rev.get_task(task_id))
     print("     任务终态:", done.get("status"))
-    step("完成 task_complete 工作回执", lambda: rev.complete_work_assignment(
-        task_complete_assignment["id"]))
 
     step("查询 ChangeSet 列表", lambda: dev.list_changesets(task_id))
     step("查询测试执行列表", lambda: dev.list_test_runs(task_id))

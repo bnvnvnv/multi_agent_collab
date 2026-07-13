@@ -61,6 +61,9 @@ GET /api/v1/agent/tasks/{taskId}/context-package
 }
 ```
 
+兼容检查名 `code_review_approved` 表示 Task development ReviewRound 当前有效批准。ChangeSet 不创建独立
+ReviewRound；其 `reviewStatus=approved` 只是 development 结论投影。
+
 ## 4. 上下文内容要求
 
 ### 4.1 task
@@ -222,7 +225,7 @@ Agent 提交 ChangeSet 时必须带上 `contextSnapshotId`。
 GET /api/v1/tasks/{taskId}/gates
 ```
 
-该接口与命令端点共享裁决逻辑，返回 `review`、`claim`、`completion`。每组均包含：
+该接口与命令端点共享裁决逻辑，返回 `claim`、`completion`。每组均包含：
 
 ```json
 {
@@ -238,7 +241,9 @@ GET /api/v1/tasks/{taskId}/gates
 }
 ```
 
-Agent 在提交任务评审、领取任务和完成任务前应读取对应 Gate；命令仍会在事务内重新计算，查询结果不是授权令牌。
+Agent 在领取任务和提交 acceptance 前应读取对应 Gate；TaskContract 完整性由 Requirement split
+Revision 统一裁决，split 当前批准后 Task 才原子进入 `ready`。acceptance 提交与批准仍会在事务内
+重新计算，查询结果不是授权令牌。
 
 ## 8. Next Actions API
 

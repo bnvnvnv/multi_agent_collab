@@ -7,7 +7,6 @@ import {
   registerMember,
   createRequirement,
   approveRequirement,
-  approveFeatureStage,
   createFeature,
   createDesignDoc,
   type Actor,
@@ -27,17 +26,23 @@ afterAll(destroyTestApp);
 /** 准备一个 ready_for_design 的功能点。 */
 async function readyFeature(title: string) {
   const requirement = await createRequirement(app, projectId, `${title}-需求`);
-  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
   await approveRequirement(app, reviewer, requirement.id);
-  await approveFeatureStage(app, reviewer, feature.id, 'feature');
+  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
   return { requirement, feature };
 }
 
 describe('设计文档：评审链路与上游状态推导', () => {
-  it('功能点阶段未批准时不能越级创建设计，批准后才可进入设计阶段', async () => {
+  it('需求分析批准失效后不能越级创建设计，重新批准后才可继续', async () => {
     const requirement = await createRequirement(app, projectId, '阶段门禁-需求');
     await approveRequirement(app, reviewer, requirement.id);
     const feature = await createFeature(app, projectId, [requirement.id], '阶段门禁-功能点');
+
+    await getPool().query(`UPDATE requirements SET status = 'changes_requested' WHERE id = $1`, [requirement.id]);
+    const revised = await request(app)
+      .patch(`/api/v1/requirements/${requirement.id}`)
+      .set(DEV_AUTH)
+      .send({ expectedVersion: requirement.version, summary: '补充分析边界' });
+    expect(revised.status).toBe(200);
 
     const blocked = await request(app).post('/api/v1/design-docs').set(DEV_AUTH).send({
       projectId,
@@ -46,17 +51,14 @@ describe('设计文档：评审链路与上游状态推导', () => {
       markdown: '# blocked',
     });
     expect(blocked.status).toBe(409);
-    expect(blocked.body.code).toBe('FEATURE_STAGE_GATE_BLOCKED');
+    expect(blocked.body.code).toBe('WORKFLOW_STAGE_GATE_BLOCKED');
     expect(blocked.body.details).toEqual(expect.objectContaining({
-      stage: 'design',
-      predecessorStage: 'feature',
-      allowed: false,
+      featureIds: [feature.id],
+      requirementIds: [requirement.id],
+      blockedRequirementIds: [requirement.id],
     }));
-    expect(blocked.body.details.blockers).toContainEqual(
-      expect.objectContaining({ code: 'STAGE_REVIEW_MISSING' }),
-    );
 
-    await approveFeatureStage(app, reviewer, feature.id, 'feature');
+    await approveRequirement(app, reviewer, requirement.id);
     const design = await createDesignDoc(app, projectId, [feature.id], '门禁通过后的设计');
     expect(design.status).toBe('draft');
   });

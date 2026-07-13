@@ -44,7 +44,12 @@ from collab_skill import (  # noqa: E402
     WORK_ASSIGNMENT_KINDS,
     load_config,
 )
-from collab_skill.polling import PollingTimeout, wait_for_action, watch_reviews  # noqa: E402
+from collab_skill.polling import (  # noqa: E402
+    PollingTimeout,
+    wait_for_action,
+    watch_development_review,
+    watch_reviews,
+)
 
 BASE = "http://api.test/api/v1"
 KEY = "mac_supersecretkey123"
@@ -334,10 +339,69 @@ class TestUrlBuilding(unittest.TestCase):
             self.assertNotIn(removed, body)
         self.assertIn("idempotency-key", opener.last_headers())
 
-    def test_submit_requirement_for_review(self):
+    def test_requirement_workflow_stage_methods(self):
+        opener = self.check(
+            lambda c: c.submit_requirement_stage_review("r1", "design"),
+            "POST", "/requirements/r1/stages/design/submit-review",
+        )
+        self.assertIn("idempotency-key", opener.last_headers())
+        self.assertIsNone(opener.last_body())
         self.check(
-            lambda c: c.submit_requirement_for_review("r1"),
-            "POST", "/requirements/r1/submit-review",
+            lambda c: c.get_requirement_stage_review_summary("r1", "split"),
+            "GET", "/requirements/r1/stages/split/review-summary",
+        )
+        self.check(
+            lambda c: c.get_requirement_stage_gate("r1", "analysis"),
+            "GET", "/requirements/r1/stages/analysis/gate",
+        )
+        with self.assertRaisesRegex(ValueError, "requirement workflow stage"):
+            make_client()[0].submit_requirement_stage_review("r1", "development")
+
+    def test_requirement_design_stage_serializes_optional_completion_evidence(self):
+        opener = self.check(
+            lambda c: c.submit_requirement_stage_review(
+                "r1",
+                "design",
+                completion_summary="设计、功能点和冻结契约均已完成",
+                checklist=["DesignDoc 已冻结", "Feature 验收标准已映射"],
+                evidence_refs=[{
+                    "type": "contract_baseline",
+                    "id": "baseline1",
+                    "note": "当前活动基线",
+                }],
+                structured_evidence={"featureCoverageComplete": True},
+            ),
+            "POST", "/requirements/r1/stages/design/submit-review",
+            {
+                "completionSummary": "设计、功能点和冻结契约均已完成",
+                "checklist": ["DesignDoc 已冻结", "Feature 验收标准已映射"],
+                "evidenceRefs": [{
+                    "type": "contract_baseline",
+                    "id": "baseline1",
+                    "note": "当前活动基线",
+                }],
+                "structuredEvidence": {"featureCoverageComplete": True},
+            },
+        )
+        self.assertIn("idempotency-key", opener.last_headers())
+
+    def test_requirement_analysis_completion_evidence_requires_new_requirement_version(self):
+        client, opener = make_client()
+        with self.assertRaisesRegex(ValueError, "new Requirement version"):
+            client.submit_requirement_stage_review(
+                "r1", "analysis", completion_summary="临时附加说明",
+            )
+        self.assertEqual(opener.requests, [])
+        with self.assertRaisesRegex(ValueError, "new Requirement version"):
+            client.submit_workflow_stage_review(
+                "requirement", "r1", "analysis", checklist=[],
+            )
+        self.assertEqual(opener.requests, [])
+
+    def test_workflow_stage_review_context(self):
+        self.check(
+            lambda c: c.get_workflow_stage_review_context("round1"),
+            "GET", "/review-rounds/round1/workflow-stage-context",
         )
 
     def test_submit_contract_for_review(self):
@@ -346,12 +410,167 @@ class TestUrlBuilding(unittest.TestCase):
             "POST", "/contracts/c1/submit-review",
         )
 
-    def test_submit_feature_stage_review(self):
+    def test_task_workflow_stage_methods(self):
         opener = self.check(
-            lambda c: c.submit_feature_stage_review("f1", "design"),
-            "POST", "/features/f1/stages/design/submit-review",
+            lambda c: c.submit_task_stage_review("t1", "development"),
+            "POST", "/tasks/t1/stages/development/submit-review",
         )
         self.assertIn("idempotency-key", opener.last_headers())
+        self.assertIsNone(opener.last_body())
+        self.check(
+            lambda c: c.get_task_stage_review_summary("t1", "verification"),
+            "GET", "/tasks/t1/stages/verification/review-summary",
+        )
+        self.check(
+            lambda c: c.get_task_stage_gate("t1", "acceptance"),
+            "GET", "/tasks/t1/stages/acceptance/gate",
+        )
+        with self.assertRaisesRegex(ValueError, "task workflow stage"):
+            make_client()[0].get_task_stage_gate("t1", "split")
+
+    def test_generic_workflow_stage_review_serializes_acceptance_remediation(self):
+        evidence_refs = [{
+            "type": "review",
+            "id": "review-rejection-1",
+            "note": "已响应打回意见",
+        }]
+        opener = self.check(
+            lambda c: c.submit_workflow_stage_review(
+                "task",
+                "t1",
+                "acceptance",
+                completion_summary="第二轮已补充人工验收记录",
+                checklist=["业务标准逐项通过", "失败路径已复核"],
+                evidence_refs=evidence_refs,
+                structured_evidence={"acceptanceOwnerConfirmed": True},
+            ),
+            "POST", "/tasks/t1/stages/acceptance/submit-review",
+            {
+                "completionSummary": "第二轮已补充人工验收记录",
+                "checklist": ["业务标准逐项通过", "失败路径已复核"],
+                "evidenceRefs": evidence_refs,
+                "structuredEvidence": {"acceptanceOwnerConfirmed": True},
+            },
+        )
+        self.assertIn("idempotency-key", opener.last_headers())
+
+    def test_workflow_stage_review_rejects_scope_stage_mismatch_locally(self):
+        with self.assertRaisesRegex(ValueError, "workflow scope type"):
+            make_client()[0].submit_workflow_stage_review("feature", "f1", "design")
+        with self.assertRaisesRegex(ValueError, "task workflow stage"):
+            make_client()[0].submit_workflow_stage_review("task", "t1", "split")
+
+    def test_update_task_replaces_all_supported_relation_sets(self):
+        contract_links = [{"contractBaselineId": "baseline1", "relationType": "implements"}]
+        opener = self.check(
+            lambda c: c.update_task(
+                "t1",
+                7,
+                goal="repaired contract",
+                impact_areas=[{
+                    "areaType": "path",
+                    "areaKey": "src/task.py",
+                    "changeType": "modify",
+                }],
+                feature_ids=["f1", "f2"],
+                requirement_ids=["r1"],
+                design_doc_ids=[],
+                contract_links=contract_links,
+            ),
+            "PATCH", "/tasks/t1",
+            {
+                "expectedVersion": 7,
+                "featureIds": ["f1", "f2"],
+                "requirementIds": ["r1"],
+                "designDocIds": [],
+                "contractLinks": contract_links,
+            },
+        )
+        body = opener.last_body()
+        self.assertEqual(body["goal"], "repaired contract")
+        self.assertEqual(body["impactAreas"][0]["areaKey"], "src/task.py")
+        self.assertNotIn("version", body)
+
+    def test_update_task_omits_unset_relation_sets(self):
+        opener = self.check(
+            lambda c: c.update_task("t1", 3, title="new title"),
+            "PATCH", "/tasks/t1", {"expectedVersion": 3, "title": "new title"},
+        )
+        body = opener.last_body()
+        for field in ("featureIds", "requirementIds", "designDocIds", "contractLinks"):
+            self.assertNotIn(field, body)
+
+    def test_delete_task_sends_lock_body_and_idempotency_key(self):
+        opener = self.check(
+            lambda c: c.delete_task("t1", 4),
+            "DELETE", "/tasks/t1", {"expectedVersion": 4},
+        )
+        self.assertIn("idempotency-key", opener.last_headers())
+
+        opener = self.check(
+            lambda c: c.delete_task("t1", 4, idempotency_key="delete-task-t1-v4"),
+            "DELETE", "/tasks/t1", {"expectedVersion": 4},
+        )
+        self.assertEqual(opener.last_headers()["idempotency-key"], "delete-task-t1-v4")
+
+    def test_claim_review_assignment_targets_and_verifies_exact_round(self):
+        client, opener = make_client()
+        opener.responses = [{
+            "status": 200,
+            "body": {
+                "workType": "review",
+                "item": {"extra": {"reviewRoundId": "round1"}},
+                "claim": {"kind": "assignment", "assignmentId": "assignment1"},
+            },
+        }]
+        claimed = client.claim_review_assignment(
+            "p1", "t1", "round1", lease_minutes=45, note="adversarial review",
+        )
+        self.assertEqual(claimed["claim"]["assignmentId"], "assignment1")
+        self.assertEqual(opener.last.get_method(), "POST")
+        self.assertEqual(opener.last.full_url, BASE + "/agent/work-queue/claim-next")
+        self.assertEqual(opener.last_body(), {
+            "projectId": "p1",
+            "workTypes": ["review"],
+            "targetId": "t1",
+            "leaseMinutes": 45,
+            "note": "adversarial review",
+        })
+
+    def test_review_assignment_rejects_wrong_round_or_missing_receipt(self):
+        with self.assertRaisesRegex(ValueError, "round mismatch"):
+            CollabClient.require_review_assignment({
+                "workType": "review",
+                "item": {"extra": {"reviewRoundId": "round2"}},
+                "claim": {"kind": "assignment", "assignmentId": "assignment1"},
+            }, "round1")
+        with self.assertRaisesRegex(ValueError, "missing assignment receipt"):
+            CollabClient.require_review_assignment({
+                "workType": "review",
+                "item": {"extra": {"reviewRoundId": "round1"}},
+                "claim": {"kind": "assignment"},
+            }, "round1")
+
+    def test_claim_review_assignment_releases_mismatched_round_receipt(self):
+        client, opener = make_client()
+        opener.responses = [
+            {
+                "status": 200,
+                "body": {
+                    "workType": "review",
+                    "item": {"extra": {"reviewRoundId": "round2"}},
+                    "claim": {"kind": "assignment", "assignmentId": "assignment2"},
+                },
+            },
+            {"status": 200, "body": {"id": "assignment2", "status": "released"}},
+        ]
+        with self.assertRaisesRegex(ValueError, "round mismatch"):
+            client.claim_review_assignment("p1", "t1", "round1")
+        self.assertEqual(len(opener.requests), 2)
+        self.assertEqual(
+            opener.requests[1].full_url,
+            BASE + "/agent/work-queue/assignments/assignment2/release",
+        )
 
     def test_get_feature_stage_review_summary(self):
         self.check(
@@ -369,29 +588,6 @@ class TestUrlBuilding(unittest.TestCase):
         self.check(
             lambda c: c.get_feature_stage_review_context("round1"),
             "GET", "/review-rounds/round1/feature-stage-context",
-        )
-
-    def test_remediate_feature_stage_issue(self):
-        self.check(
-            lambda c: c.remediate_feature_stage_issue(
-                "f1", "development", "issue1", "已提交当前实现和代码评审证据",
-            ),
-            "POST", "/features/f1/stages/development/issues/issue1/remediate",
-            {"note": "已提交当前实现和代码评审证据"},
-        )
-
-    def test_verify_feature_stage_issue_remediation(self):
-        self.check(
-            lambda c: c.verify_feature_stage_issue_remediation(
-                "f1", "development", "issue1", "remediation1", True,
-                note="独立复核通过",
-            ),
-            "POST", "/features/f1/stages/development/issues/issue1/verify-remediation",
-            {
-                "remediationId": "remediation1",
-                "passed": True,
-                "note": "独立复核通过",
-            },
         )
 
     def test_freeze_design(self):
@@ -461,24 +657,26 @@ class TestUrlBuilding(unittest.TestCase):
         self.assertEqual(
             WORK_ASSIGNMENT_KINDS,
             (
-                "task_test",
-                "verification_stage_close",
-                "acceptance_stage_close",
-                "task_complete",
+                "requirement_analysis",
+                "requirement_design",
+                "requirement_split",
+                "task_development",
+                "task_verification",
+                "task_acceptance",
             ),
         )
         claim = {
-            "item": {"extra": {"assignmentKind": "verification_stage_close"}},
+            "item": {"extra": {"assignmentKind": "task_verification"}},
             "claim": {"kind": "assignment", "assignmentId": "assignment1"},
         }
         self.assertIs(
-            CollabClient.require_work_assignment_kind(claim, "verification_stage_close"),
+            CollabClient.require_work_assignment_kind(claim, "task_verification"),
             claim,
         )
-        item = {"extra": {"assignmentKind": "task_test"}}
-        self.assertIs(CollabClient.require_work_assignment_kind(item, "task_test"), item)
+        item = {"extra": {"assignmentKind": "requirement_design"}}
+        self.assertIs(CollabClient.require_work_assignment_kind(item, "requirement_design"), item)
         with self.assertRaisesRegex(ValueError, "kind mismatch"):
-            CollabClient.require_work_assignment_kind(claim, "acceptance_stage_close")
+            CollabClient.require_work_assignment_kind(claim, "task_acceptance")
         with self.assertRaisesRegex(ValueError, "unsupported"):
             CollabClient.require_work_assignment_kind(claim, "other")
 
@@ -498,12 +696,30 @@ class TestUrlBuilding(unittest.TestCase):
             BASE + "/review-rounds/current?targetType=contract&targetId=c1",
         )
 
-    def test_get_current_feature_review_round_includes_target_stage(self):
+    def test_get_current_review_round_rejects_retired_feature_and_changeset_targets(self):
         client, opener = make_client()
-        client.get_current_review_round("feature", "f1", target_stage="design")
+        with self.assertRaisesRegex(ValueError, "current review target/stage"):
+            client.get_current_review_round("feature", "f1", target_stage="design")
+        with self.assertRaisesRegex(ValueError, "current review target/stage"):
+            client.get_current_review_round("changeset", "cs1")
+        self.assertEqual(opener.requests, [])
+
+    def test_get_current_review_round_requires_canonical_stage_disambiguation(self):
+        client, opener = make_client()
+        with self.assertRaisesRegex(ValueError, "current review target/stage"):
+            client.get_current_review_round("requirement", "r1", target_stage="analysis")
+        with self.assertRaisesRegex(ValueError, "current review target/stage"):
+            client.get_current_review_round("task", "t1")
+        with self.assertRaisesRegex(ValueError, "current review target/stage"):
+            client.get_current_review_round("contract", "c1", target_stage="design")
+        self.assertEqual(opener.requests, [])
+
+    def test_get_current_requirement_stage_review_round(self):
+        client, opener = make_client()
+        client.get_current_review_round("requirement", "r1", target_stage="split")
         self.assertEqual(
             opener.last.full_url,
-            BASE + "/review-rounds/current?targetType=feature&targetId=f1&targetStage=design",
+            BASE + "/review-rounds/current?targetType=requirement&targetId=r1&targetStage=split",
         )
 
     def test_list_reviews_omits_unset_target_stage(self):
@@ -523,6 +739,16 @@ class TestUrlBuilding(unittest.TestCase):
             opener.last.full_url,
             BASE
             + "/reviews?targetType=feature&targetId=f1&targetStage=verification&page=3&pageSize=50",
+        )
+
+    def test_list_task_stage_reviews_includes_target_stage(self):
+        client, opener = make_client()
+        client.list_reviews(
+            "task", "t1", target_stage="acceptance", page=1, page_size=20,
+        )
+        self.assertEqual(
+            opener.last.full_url,
+            BASE + "/reviews?targetType=task&targetId=t1&targetStage=acceptance&page=1&pageSize=20",
         )
 
     def test_submit_review(self):
@@ -880,19 +1106,51 @@ class TestPolling(unittest.TestCase):
                         max_interval=300, timeout=100000, sleep=sleeps.append)
         self.assertEqual(sleeps, [30.0, 60.0, 120.0, 240.0, 300.0, 300.0, 300.0])
 
-    def test_watch_reviews_approved(self):
+    def test_watch_development_review_uses_current_task_stage_approval(self):
         client, opener = make_client()
         opener.responses = [
-            # 第一轮：changesets（无结论）+ task
-            {"status": 200, "body": {"items": [{"id": "cs1", "reviewStatus": "pending"}], "total": 1}},
+            # 第一轮：development 阶段仍在审核 + task
+            {"status": 200, "body": {
+                "scopeType": "task", "scopeId": "t1", "stage": "development",
+                "review": {"latestStatus": "open", "effectiveStatus": "open", "isCurrent": False},
+            }},
             {"status": 200, "body": {"id": "t1", "status": "code_reviewing"}},
-            # 第二轮：approved
-            {"status": 200, "body": {"items": [{"id": "cs1", "reviewStatus": "approved"}], "total": 1}},
+            # 第二轮：当前有效的 development 批准
+            {"status": 200, "body": {
+                "scopeType": "task", "scopeId": "t1", "stage": "development",
+                "review": {"latestStatus": "approved", "effectiveStatus": "approved", "isCurrent": True},
+            }},
             {"status": 200, "body": {"id": "t1", "status": "passed"}},
         ]
-        result = watch_reviews(client, "t1", sleep=lambda *_: None)
+        result = watch_development_review(client, "t1", sleep=lambda *_: None)
         self.assertTrue(result["approved"])
         self.assertEqual(result["reviewStatus"], "approved")
+        self.assertEqual(result["stageReview"]["stage"], "development")
+        self.assertEqual(
+            [request.full_url for request in opener.requests],
+            [
+                BASE + "/tasks/t1/stages/development/review-summary",
+                BASE + "/tasks/t1",
+                BASE + "/tasks/t1/stages/development/review-summary",
+                BASE + "/tasks/t1",
+            ],
+        )
+
+    def test_watch_reviews_alias_rejects_stale_historical_approval(self):
+        client, opener = make_client()
+        opener.responses = [
+            {"status": 200, "body": {
+                "scopeType": "task", "scopeId": "t1", "stage": "development",
+                "review": {"latestStatus": "approved", "effectiveStatus": "stale", "isCurrent": False},
+            }},
+            {"status": 200, "body": {"id": "t1", "status": "code_reviewing"}},
+        ]
+
+        result = watch_reviews(client, "t1", sleep=lambda *_: None)
+
+        self.assertFalse(result["approved"])
+        self.assertEqual(result["reviewStatus"], "stale")
+        self.assertNotIn("changeset", result)
 
 
 if __name__ == "__main__":

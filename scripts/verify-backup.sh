@@ -93,14 +93,18 @@ source_inventory_sha256=''
 dump_format=''
 encryption=''
 declare -A seen_manifest_fields=()
-critical_tables=(
+legacy_critical_tables=(
   accounts api_keys projects requirements features design_docs contracts tasks
   changesets test_runs reviews issues timeline_events audit_logs event_outbox
   canvas_views canvas_nodes canvas_edges schema_migrations
 )
+workflow_critical_tables=(
+  review_rounds work_assignments workflow_stage_revisions workflow_stage_revision_bases
+)
+all_critical_tables=("${legacy_critical_tables[@]}" "${workflow_critical_tables[@]}")
 declare -A critical_table_fields=()
 declare -A source_counts=()
-for table in "${critical_tables[@]}"; do
+for table in "${all_critical_tables[@]}"; do
   critical_table_fields["source_count_${table}"]="$table"
 done
 
@@ -158,15 +162,24 @@ for value in "${required_values[@]}"; do
   [[ -n "$value" ]] || die 'Manifest 缺少必填字段'
 done
 
-[[ "$manifest_version" == '2' ]] || die "不支持的 Manifest 版本: $manifest_version"
+case "$manifest_version" in
+  2) required_critical_tables=("${legacy_critical_tables[@]}") ;;
+  3) required_critical_tables=("${all_critical_tables[@]}") ;;
+  *) die "不支持的 Manifest 版本: $manifest_version" ;;
+esac
 [[ "$artifact_filename" == "$(basename "$artifact")" ]] || die 'Manifest 与归档文件名不匹配'
 [[ "$expected_sha256" =~ ^[0-9a-f]{64}$ ]] || die 'Manifest sha256 格式错误'
 [[ "$expected_plaintext_sha256" =~ ^[0-9a-f]{64}$ ]] || die 'Manifest plaintext_sha256 格式错误'
 [[ "$expected_size" =~ ^[0-9]+$ && "$expected_plaintext_size" =~ ^[0-9]+$ ]] || die 'Manifest size 格式错误'
-for table in "${critical_tables[@]}"; do
+for table in "${required_critical_tables[@]}"; do
   count="${source_counts[$table]-}"
   [[ "$count" =~ ^[0-9]+$ ]] || die "Manifest 源计数缺失或格式错误: table=$table count=$count"
 done
+if [[ "$manifest_version" == '2' ]]; then
+  for table in "${workflow_critical_tables[@]}"; do
+    [[ -z "${source_counts[$table]+x}" ]] || die "Manifest v2 不允许工作流 v3 计数字段: table=$table"
+  done
+fi
 [[ "$source_inventory_sha256" =~ ^[0-9a-f]{64}$ ]] || die 'Manifest source_inventory_sha256 格式错误'
 [[ "$created_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || die 'Manifest created_at 格式错误'
 [[ "$dump_format" == 'postgresql-custom' ]] || die "不支持的 dump format: $dump_format"

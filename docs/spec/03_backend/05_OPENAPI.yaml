@@ -1,9 +1,9 @@
 openapi: 3.0.3
 info:
   title: Multi-Agent Collaboration System API
-  version: 0.3.0
+  version: 0.4.0
   description: |
-    多 Agent 协作开发系统 API（文档版本 v0.3）。
+    多 Agent 协作开发系统 API（文档版本 v0.4）。
     覆盖需求、功能点、设计、契约、任务、变更集、测试、评审、Issue、变更请求、画布、时间线与 Agent 上下文。
     Agent/SDK 使用 Authorization: Bearer API Key；浏览器使用 HttpOnly 会话 Cookie，
     会话发起的非安全方法还必须携带 X-CSRF-Token；
@@ -447,30 +447,14 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
-  /requirements/{requirementId}/submit-review:
-    post:
-      tags: [Requirements]
-      summary: Submit requirement for review
-      operationId: submitRequirementReview
-      parameters:
-        - $ref: '#/components/parameters/RequirementId'
-      responses:
-        '200':
-          description: 已提交当前不可变 Revision，并创建 open Review Round
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RequirementReviewSubmissionResponse'
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-
   /features:
     post:
       tags: [Features]
-      summary: Create feature
+      summary: 在需求设计阶段创建版本化功能点产物
+      description: >-
+        每个关联 Requirement 的 analysis 必须仍为当前有效批准，否则返回 409 WORKFLOW_STAGE_GATE_BLOCKED。
+        Feature 属于 Requirement design Revision 的结构化产物，只用于设计详情、Task featureIds 覆盖和追溯，
+        不创建主画布节点、execution assignment 或独立 ReviewRound。
       operationId: createFeature
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -598,29 +582,202 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
-  /features/{featureId}/stages/{stage}/submit-review:
+  /requirements/{requirementId}/stages/{stage}/submit-review:
     post:
       tags: [Reviews]
-      summary: 提交功能点工作流阶段的不可变证据快照评审
+      summary: 提交需求分析、需求设计或任务拆分阶段评审
       description: >-
-        targetId 始终是真实 Feature id；stage 只是 Feature 子资源，不接受 synthetic canvas node id。
-        服务端从事实源构建并哈希快照，且除 feature 外必须绑定当前前序阶段的有效批准轮次。
-      operationId: submitFeatureStageReview
+        stage 只允许 analysis/design/split。analysis 绑定当前 Requirement Revision；design/split 固化
+        workflow_stage_revision、证据 hash、贡献者和前序当前有效批准。Feature 是 design 产物，不是评审目标。
+        analysis 不接受节点完成证据 body：完成说明必须先 PATCH Requirement 的 Markdown/structuredJson，
+        生成新的原生 Requirement Revision 后再提交。design/split 可提交本次节点完成证据。
+      operationId: submitRequirementWorkflowStageReview
       parameters:
-        - $ref: '#/components/parameters/FeatureId'
+        - $ref: '#/components/parameters/RequirementId'
         - in: path
           name: stage
           required: true
           schema:
-            $ref: '#/components/schemas/FeatureReviewStage'
+            $ref: '#/components/schemas/RequirementWorkflowStage'
         - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        description: >-
+          仅 design/split 使用。analysis 只能省略或发送空对象；任何完成证据都必须写入 Requirement 版本。
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkflowStageSubmissionEvidenceRequest'
       responses:
         '201':
-          description: 不可变阶段 Revision 与 open Review Round 已创建
+          description: 阶段不可变证据与 open ReviewRound 已创建
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/FeatureStageReviewSubmission'
+                $ref: '#/components/schemas/WorkflowStageReviewSubmission'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /requirements/{requirementId}/stages/{stage}/review-summary:
+    get:
+      tags: [Reviews]
+      summary: 查询 Requirement 阶段评审摘要与实时门禁
+      operationId: getRequirementWorkflowStageReviewSummary
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+        - in: path
+          name: stage
+          required: true
+          schema:
+            $ref: '#/components/schemas/RequirementWorkflowStage'
+      responses:
+        '200':
+          description: 历史结论、当前有效状态、前序进入门禁和阶段证据门禁
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowStageReviewSummaryResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /requirements/{requirementId}/stages/{stage}/gate:
+    get:
+      tags: [Reviews]
+      summary: 查询 Requirement 阶段前序当前有效批准门禁
+      operationId: getRequirementWorkflowStageGate
+      parameters:
+        - $ref: '#/components/parameters/RequirementId'
+        - in: path
+          name: stage
+          required: true
+          schema:
+            $ref: '#/components/schemas/RequirementWorkflowStage'
+      responses:
+        '200':
+          description: 阶段进入门禁
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowStageGate'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/stages/{stage}/submit-review:
+    post:
+      tags: [Reviews]
+      summary: 提交 Task 编码、测试或验收阶段评审
+      description: >-
+        stage 只允许 development/verification/acceptance。每次提交固化同一真实 Task 的当前阶段证据、
+        贡献者、前序批准及可选节点完成证据；Canvas synthetic id 与 Feature id 均不是目标。评审打回后，
+        若底层代码/TestRun 无需变化，可更换 completionSummary/checklist/evidenceRefs/structuredEvidence，
+        在原节点创建变化后的不可变 Revision，无需重建测试节点。
+      operationId: submitTaskWorkflowStageReview
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - in: path
+          name: stage
+          required: true
+          schema:
+            $ref: '#/components/schemas/TaskWorkflowStage'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkflowStageSubmissionEvidenceRequest'
+      responses:
+        '201':
+          description: 阶段不可变证据与 open ReviewRound 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowStageReviewSubmission'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/stages/{stage}/review-summary:
+    get:
+      tags: [Reviews]
+      summary: 查询 Task 阶段评审摘要与实时门禁
+      operationId: getTaskWorkflowStageReviewSummary
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - in: path
+          name: stage
+          required: true
+          schema:
+            $ref: '#/components/schemas/TaskWorkflowStage'
+      responses:
+        '200':
+          description: 历史结论、当前有效状态、前序进入门禁和阶段证据门禁
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowStageReviewSummaryResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /tasks/{taskId}/stages/{stage}/gate:
+    get:
+      tags: [Reviews]
+      summary: 查询 Task 阶段前序当前有效批准门禁
+      operationId: getTaskWorkflowStageGate
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - in: path
+          name: stage
+          required: true
+          schema:
+            $ref: '#/components/schemas/TaskWorkflowStage'
+      responses:
+        '200':
+          description: 阶段进入门禁
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowStageGate'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /review-rounds/{reviewRoundId}/workflow-stage-context:
+    get:
+      tags: [Reviews]
+      summary: 获取 Requirement/Task 阶段评审绑定的不可变事实快照
+      description: >-
+        支持 Requirement design/split 和 Task development/verification/acceptance。Requirement analysis
+        直接绑定原生 Requirement Revision，不使用 workflow_stage_revision。评审人不得用实时画布替代本响应。
+      operationId: getWorkflowStageReviewContext
+      parameters:
+        - in: path
+          name: reviewRoundId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: ReviewRound 绑定的工作流阶段证据
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowStageReviewContext'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -630,7 +787,9 @@ paths:
   /features/{featureId}/stages/{stage}/review-summary:
     get:
       tags: [Reviews]
-      summary: 查询功能点阶段的真实评审轮次摘要与进入门禁
+      summary: 审计旧功能点阶段的历史评审摘要与门禁快照
+      deprecated: true
+      description: 只读历史兼容接口；不得作为六阶段主流程的放行凭证。
       operationId: getFeatureStageReviewSummary
       parameters:
         - $ref: '#/components/parameters/FeatureId'
@@ -662,7 +821,9 @@ paths:
   /features/{featureId}/stages/{stage}/gate:
     get:
       tags: [Reviews]
-      summary: 查询进入功能点阶段的服务端门禁
+      summary: 审计旧功能点阶段的历史门禁
+      deprecated: true
+      description: 只读历史兼容接口；Feature 不再是可领取或可提交评审的流程阶段。
       operationId: getFeatureStageGate
       parameters:
         - $ref: '#/components/parameters/FeatureId'
@@ -688,9 +849,10 @@ paths:
     get:
       tags: [Reviews]
       summary: 获取功能点阶段评审绑定的不可变事实快照
+      deprecated: true
       description: >-
-        独立评审人必须先读取此上下文，并只依据 Review Round 绑定的 revision、snapshot、hash 和
-        contributors 作出结论；不得用当前画布投影替代该不可变证据。
+        只用于审计已关闭的旧 Feature Review Round 所绑定的 revision、snapshot、hash 和 contributors；
+        不再接受新的 Feature 阶段评审结论。
       operationId: getFeatureStageReviewContext
       parameters:
         - in: path
@@ -704,78 +866,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FeatureStageReviewContext'
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-
-  /features/{featureId}/stages/{stage}/issues/{issueId}/remediate:
-    post:
-      tags: [Reviews, Issues]
-      summary: 声明功能点阶段评审 Issue 已整改
-      description: >-
-        仅 open/fixing 的、绑定当前 Feature 和 stage 的 Issue 可操作。服务端固化声明时的阶段证据 hash，
-        将 Issue 置为 fixing；文字 note 不是通过结论，仍须由独立主体复核。
-      operationId: remediateFeatureStageIssue
-      parameters:
-        - $ref: '#/components/parameters/FeatureId'
-        - in: path
-          name: stage
-          required: true
-          schema:
-            $ref: '#/components/schemas/FeatureReviewStage'
-        - $ref: '#/components/parameters/IssueId'
-        - $ref: '#/components/parameters/IdempotencyKey'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/FeatureStageIssueRemediationRequest'
-      responses:
-        '201':
-          description: 整改声明已固化，等待独立复核
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FeatureStageIssueRemediation'
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-
-  /features/{featureId}/stages/{stage}/issues/{issueId}/verify-remediation:
-    post:
-      tags: [Reviews, Issues]
-      summary: 独立复核功能点阶段评审 Issue 的整改快照
-      description: >-
-        复核人不得与整改声明人属于同一隔离主体。若声明后的事实证据 hash 已变化，服务端拒绝复核并要求
-        重新声明；passed=true 仅把 Issue 置为 verified，原阶段仍须重新提交并通过新的评审轮次。
-      operationId: verifyFeatureStageIssueRemediation
-      parameters:
-        - $ref: '#/components/parameters/FeatureId'
-        - in: path
-          name: stage
-          required: true
-          schema:
-            $ref: '#/components/schemas/FeatureReviewStage'
-        - $ref: '#/components/parameters/IssueId'
-        - $ref: '#/components/parameters/IdempotencyKey'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/FeatureStageIssueVerificationRequest'
-      responses:
-        '201':
-          description: 独立复核结果已记录
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FeatureStageIssueVerification'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -825,7 +915,10 @@ paths:
   /design-docs:
     post:
       tags: [Designs]
-      summary: Create design doc
+      summary: 在需求设计阶段创建设计文档
+      description: >-
+        featureIds 关联的每个 Requirement analysis 必须仍为当前有效批准。DesignDoc 可独立版本化、评审与冻结，
+        但其批准不能替代 Requirement design 阶段批准，也不能提前派生任务拆分节点。
       operationId: createDesignDoc
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -948,7 +1041,14 @@ paths:
   /design-docs/{designDocId}/suggest-split:
     post:
       tags: [TaskSplitting]
-      summary: 生成任务拆分建议（任务草案含 goal、boundary、completionCriteria，可直接创建任务契约）
+      summary: 基于结构化设计或有效契约生成开发 Task 拆分建议
+      description: >-
+        工作流调用方只能在 Requirement design 当前有效批准并领取对应 requirement_split 执行工作后使用建议。
+        Feature 是 design Revision 的结构化产物；TaskDraft 不自动猜测 featureIds、仓库 path 或 Contract Baseline，
+        拆分 Agent 必须在创建/更新 Task 时显式补齐。每个草案内含 testRequirements，后续在该 Task 唯一测试
+        节点内展开多个 TestCase，不生成独立测试 Task。DesignDoc 同时缺少 structuredJson 的
+        apis/tables/pages/jobs 和非 deprecated Contract 时，以 409 WORKFLOW_STAGE_EVIDENCE_INCOMPLETE 拒绝，
+        missingConditions 包含 structured_design_or_contract，不返回 src/* 占位草案。
       operationId: suggestDesignDocSplit
       parameters:
         - $ref: '#/components/parameters/DesignDocId'
@@ -960,7 +1060,7 @@ paths:
               $ref: '#/components/schemas/SuggestSplitRequest'
       responses:
         '200':
-          description: 拆分建议已生成（按策略分组并给出推荐策略）
+          description: 基于可靠设计证据生成一个推荐策略及其开发 Task 草案
           content:
             application/json:
               schema:
@@ -969,12 +1069,20 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409':
+          description: 缺少结构化设计/有效契约，或工作流前置条件冲突
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /contracts:
     post:
       tags: [Contracts]
       summary: Create contract
+      description: >-
+        Contract 是需求设计产物；绑定 DesignDoc 时，其关联 Requirement analysis 必须仍为当前有效批准。
+        Contract 独立评审并冻结为 active Baseline，但只有 Requirement design 当前批准后才能进入任务拆分。
       operationId: createContract
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1124,6 +1232,11 @@ paths:
     post:
       tags: [Tasks]
       summary: Create task contract
+      description: >-
+        仅在每个关联 Requirement design 当前有效批准后创建 draft Task。featureIds 至少一项且支持一个 Task
+        覆盖多个 Feature；TaskContract、验收标准和 testRequirements 由唯一 Requirement split Revision 固化。
+        Task 创建本身不生成主画布分支或独立 ReviewRound；split 当前批准事务才将其释放为 ready 并首次派生
+        development 节点。
       operationId: createTask
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1205,6 +1318,9 @@ paths:
     patch:
       tags: [Tasks]
       summary: Update task contract
+      description: >-
+        仅 draft/changes_requested 可更新。featureIds、requirementIds、designDocIds、contractLinks
+        只在字段出现时整体替换对应关系，并与任务正文在同一事务生成新的 Task Revision；省略字段保留原关系。
       operationId: updateTask
       parameters:
         - $ref: '#/components/parameters/TaskId'
@@ -1226,41 +1342,50 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
-
-  /tasks/{taskId}/gates:
-    get:
+    delete:
       tags: [Tasks]
-      summary: 获取任务评审、领取和完成的可解释服务端 Gate
-      operationId: getTaskGates
+      summary: 乐观锁软删除未进入执行的 Task 草稿
+      description: >-
+        只允许 draft/changes_requested，且任务不能已有 ChangeSet、TestRun 或活跃 TaskLease。
+        删除会软删除 Task 及其 Feature、Requirement、DesignDoc、Contract Baseline 关系并写入 Timeline。
+        Idempotency-Key 必填；同一 Principal、请求体和 key 可安全重放原成功响应。
+      operationId: deleteTask
       parameters:
         - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteTaskRequest'
       responses:
         '200':
-          description: 三类 Gate 的逐项裁决与未满足条件
+          description: Task 已软删除，或同一幂等请求重放原删除结果
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TaskGatesResponse'
+                $ref: '#/components/schemas/DeleteTaskResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
-  /tasks/{taskId}/submit-review:
-    post:
+  /tasks/{taskId}/gates:
+    get:
       tags: [Tasks]
-      summary: Submit task for review（要求至少一个非 read 的有效 path ImpactArea）
-      operationId: submitTaskReview
+      summary: 获取任务领取和完成的可解释服务端 Gate
+      operationId: getTaskGates
       parameters:
         - $ref: '#/components/parameters/TaskId'
       responses:
         '200':
-          description: 已通过 Review Gate 并创建 open Review Round
+          description: claim/completion Gate 的逐项裁决与未满足条件
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TaskReviewSubmissionResponse'
+                $ref: '#/components/schemas/TaskGatesResponse'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -1421,6 +1546,10 @@ paths:
     post:
       tags: [ChangeSets]
       summary: Submit changeset for task（changeset 提交的唯一入口）
+      description: >-
+        ChangeSet 只是 Task development 阶段的代码/Git/CI 证据。提交成功不会创建 target=changeset 的
+        ReviewRound 或 review 工作项，也不返回 reviewRound；执行者随后提交 Task development 阶段评审，
+        由该唯一可多轮 ReviewRound 完成代码审核。development 结论会投影回 ChangeSet status/reviewStatus。
       operationId: createTaskChangeSet
       parameters:
         - $ref: '#/components/parameters/TaskId'
@@ -1433,7 +1562,7 @@ paths:
               $ref: '#/components/schemas/CreateChangeSetRequest'
       responses:
         '201':
-          description: ChangeSet 已提交并创建代码评审 Review Round（旧的未定稿 ChangeSet 置为 superseded）
+          description: ChangeSet 已提交为 development 证据（旧的未定稿 ChangeSet 置为 superseded）
           content:
             application/json:
               schema:
@@ -1471,8 +1600,12 @@ paths:
   /tasks/{taskId}/complete:
     post:
       tags: [Tasks]
-      summary: 在服务端证据门与独立验收授权通过后完成任务
+      deprecated: true
+      summary: 旧客户端兼容完成接口（六阶段主流程由 acceptance 批准原子完成）
       description: >
+        新客户端不得把此接口编排为 acceptance 后的必需步骤；独立 reviewer 批准当前 Task
+        acceptance ReviewRound 时，服务端已经在同一事务重算 completion gate 并完成 Task。
+        本接口仅为旧客户端兼容保留。
         Agent Principal 必须先领取当前活跃 ChangeSet 对应的 acceptance 工作占用，且
         account/apiKey/agent 三元组精确匹配、项目 AgentRole 为 acceptor 或 reviewer、
         与实现提交者满足项目 reviewIsolation。账户 Principal maintainer/owner 保留治理兜底。
@@ -2018,8 +2151,10 @@ paths:
       tags: [Reviews]
       summary: 对 open Review Round 提交评审（禁止自评）
       description: >-
-        reviewRoundId 是权威目标；commented 不关闭轮次。普通目标按状态机推进；Feature 阶段评审只关闭
-        targetStage 对应轮次，打回在原 Feature 创建 Issue，不直接修改 Feature 状态。
+        reviewRoundId 是权威目标；commented 不关闭轮次。Requirement/Task workflow stage 只推进其绑定的
+        真实 scope/stage，打回在原节点创建 Issue；已关闭的旧 Feature stage 仅支持 GET 审计。绑定 Agent Identity 的
+        reviewer 必须先通过 workType=review 领取该 ReviewRound 的精确 WorkAssignment；终态裁决后再调用
+        assignment complete 关闭回执。未绑定的人类 Account Principal 保留直接治理权限。
       operationId: createReview
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -2058,9 +2193,11 @@ paths:
           schema: { type: string, format: uuid }
         - in: query
           name: targetStage
-          description: targetType=feature 时必填，其他 targetType 禁止提供。
+          description: >-
+            读取迁移前 Feature 历史时必填旧阶段；Requirement 的 design/split 与 Task 阶段历史传对应值；
+            普通对象、ChangeSet 历史和 Requirement analysis 不传。
           schema:
-            $ref: '#/components/schemas/FeatureReviewStage'
+            $ref: '#/components/schemas/ReviewTargetStage'
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/PageSize'
       responses:
@@ -2080,6 +2217,11 @@ paths:
     get:
       tags: [Reviews]
       summary: 查询目标当前唯一 open Review Round
+      description: >-
+        仅支持 Requirement analysis/design/split、Task development/verification/acceptance 以及 DesignDoc/Contract。
+        Requirement analysis 和普通文档不传 targetStage。Migration 043/044 已关闭并永久禁止 Feature/ChangeSet
+        open ReviewRound；这两类目标没有“当前轮次”，迁移前已关闭历史只能通过 GET /reviews 或 Feature 专用
+        deprecated 审计接口读取。
       operationId: getCurrentReviewRound
       parameters:
         - in: query
@@ -2093,9 +2235,11 @@ paths:
           schema: { type: string, format: uuid }
         - in: query
           name: targetStage
-          description: targetType=feature 时必填，其他 targetType 禁止提供。
+          description: >-
+            Requirement 的 design/split 与 Task 三阶段传对应值；普通对象和 Requirement analysis 不传。
+            Feature/ChangeSet 不支持当前 open round 查询。
           schema:
-            $ref: '#/components/schemas/FeatureReviewStage'
+            $ref: '#/components/schemas/ReviewTargetStage'
       responses:
         '200':
           description: 当前 open Review Round
@@ -2791,6 +2935,12 @@ paths:
     get:
       tags: [Canvas]
       summary: Get canvas for project or requirement
+      description: >-
+        返回 projection v5 的严格门禁投影：先只出现 analysis，当前有效批准后依次首次派生 design、split，
+        split 批准后按每个真实 Task 派生 development，随后逐 Task 批准 development/verification 才派生
+        verification/acceptance。N 个完整 Task 固定为 3 + 3N 节点、2 + 3N 条 workflow_next；Feature、
+        ChangeSet、TestCase、Review、Issue 和打回不增加主节点。已合法派生节点在上游 stale 后保留并叠加
+        blocked/context_stale qualifier。
       operationId: getCanvas
       parameters:
         - in: query
@@ -4114,8 +4264,8 @@ paths:
       tags: [WorkQueue, Agent]
       summary: 获取 Agent 执行工作队列（与产品功能点分层）
       description: >-
-        test/acceptance 工种同时包含 Task 级执行和 Feature 级阶段收口；客户端必须读取
-        item.extra.assignmentKind 的精确四值，不能只按 workType 推断动作。
+        六阶段执行工作使用 item.extra.assignmentKind 区分真实 Requirement/Task scope；review 工种使用
+        item.extra.reviewRoundId 绑定唯一 open ReviewRound。执行 assignment 与 review assignment 不可互换。
       operationId: getAgentWorkQueue
       parameters:
         - in: query
@@ -4146,7 +4296,8 @@ paths:
       summary: 原子领取下一项匹配工作
       description: >-
         使用 workTypes 和队列项 ref.id 精确领取。assignmentKind 由服务端派生并在响应 item.extra 中返回，
-        不是请求筛选参数；客户端领取后必须核对其精确值。
+        不是请求筛选参数；客户端领取后必须核对其精确值。领取 review 时还必须核对响应中的
+        item.extra.reviewRoundId 与待评审轮次完全一致。
       operationId: claimNextWorkItem
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -4228,9 +4379,9 @@ paths:
       summary: 确认非开发工作已由对应领域命令完成
       description: >
         该接口只把 Work Assignment 标记为 completed；它会验证目标领域对象已经完成预期动作，
-        但绝不修改 Requirement、DesignDoc、Task、Review 或 Issue 的业务状态。task_test 要求当前
-        ChangeSet 的 required 用例全绿且持有人有真实贡献；两个 stage_close 只要求同一持有人已提交
-        对应阶段 Review Round；task_complete 要求 Task 已通过 complete_task 进入 done。
+        但绝不修改 Requirement、Task、Review 或 Issue 的业务状态。六阶段执行工作要求同一持有人已提交
+        对应 Requirement/Task stage ReviewRound；review 要求轮次已关闭，triage 要求 Issue 已指派或治理关闭。
+        dev 使用 TaskLease，不使用本回执。
       operationId: completeWorkAssignment
       parameters:
         - in: path
@@ -4868,11 +5019,15 @@ components:
       enum: [draft, submitted_for_review, changes_requested, ready, claimed, in_progress, changeset_submitted, ci_running, code_reviewing, testing, test_failed, review_failed, passed, done, blocked, context_stale]
     ChangeSetStatus:
       type: string
-      description: ChangeSet 状态（canonical 枚举）
+      description: >-
+        ChangeSet 交付/CI 状态及 Task development 结论投影。code_reviewing 为历史兼容值；新流程不创建
+        ChangeSet ReviewRound。
       enum: [created, submitted, ci_running, ci_failed, ci_passed, code_reviewing, changes_requested, approved, superseded]
     ChangeSetReviewStatus:
       type: string
-      description: ChangeSet 评审状态
+      description: >-
+        Task development 阶段结论的兼容投影，不代表独立 ChangeSet ReviewRound。新提交为 pending，表示
+        development 尚无终态；commented 仅用于读取历史数据。
       enum: [pending, commented, approved, changes_requested, rejected]
     TestRunStatus:
       type: string
@@ -5148,19 +5303,6 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/Requirement'
-    RequirementReviewSubmissionResponse:
-      allOf:
-        - $ref: '#/components/schemas/ApiResponse'
-        - type: object
-          properties:
-            data:
-              allOf:
-                - $ref: '#/components/schemas/Requirement'
-                - type: object
-                  required: [reviewRound]
-                  properties:
-                    reviewRound:
-                      $ref: '#/components/schemas/ReviewRound'
     RequirementListResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -5248,7 +5390,9 @@ components:
         structuredJson: { type: object }
         featureIds:
           type: array
-          items: { type: string }
+          minItems: 1
+          description: DesignDoc 覆盖的一个或多个 Feature；Feature 是 Requirement design 的结构化产物。
+          items: { type: string, format: uuid }
     DesignDoc:
       type: object
       properties:
@@ -5430,7 +5574,9 @@ components:
           items: { type: string }
         featureIds:
           type: array
-          items: { type: string }
+          minItems: 1
+          description: Task 覆盖的一个或多个 Feature；Feature 是设计产物，不是主流程节点。
+          items: { type: string, format: uuid }
         designDocIds:
           type: array
           items: { type: string }
@@ -5438,11 +5584,7 @@ components:
           type: array
           description: 只能绑定同项目 Contract 当前 active Baseline；不接受裸 contract id/version。
           items:
-            type: object
-            required: [contractBaselineId]
-            properties:
-              contractBaselineId: { type: string, format: uuid }
-              relationType: { type: string }
+            $ref: '#/components/schemas/TaskContractLinkInput'
         goal: { type: string }
         boundary: { type: object }
         impactAreas:
@@ -5467,7 +5609,7 @@ components:
                 enum: [blocks, prefers, shares_resource, data_flow]
         testRequirements:
           type: array
-          description: 测试要求（必测点）
+          description: 测试要求（必测点）；draft 可逐步补充，但 Requirement split 提交评审前必须非空。
           items: { type: string }
         deliverables:
           type: array
@@ -5478,16 +5620,28 @@ components:
           enum: [low, medium, high, critical]
     UpdateTaskRequest:
       type: object
-      required: [version]
+      description: >-
+        expectedVersion 是当前乐观锁字段；version 为旧客户端兼容别名，两者至少提供一个。
+        四组关系字段采用出现即整体替换、省略即保留的语义，并和正文更新原子提交。
+      anyOf:
+        - required: [expectedVersion]
+        - required: [version]
       properties:
-        version: { type: integer }
+        expectedVersion: { type: integer, minimum: 1 }
+        version:
+          type: integer
+          minimum: 1
+          deprecated: true
+          description: expectedVersion 的旧客户端兼容别名。
         title: { type: string }
         summary: { type: string }
         markdown: { type: string }
         structuredJson: { type: object }
+        goal: { type: string, minLength: 1 }
         boundary: { type: object }
         completionCriteria:
           type: array
+          minItems: 1
           items: { type: string }
         impactAreas:
           type: array
@@ -5495,6 +5649,64 @@ components:
           description: 在 draft/changes_requested 状态整体替换影响范围，用于在评审前补充可写 path 范围。
           items:
             $ref: '#/components/schemas/ImpactAreaInput'
+        featureIds:
+          type: array
+          minItems: 1
+          description: 整体替换 Task 覆盖的 Feature；Task 始终至少关联一个 Feature。
+          items: { type: string, format: uuid }
+        requirementIds:
+          type: array
+          description: 整体替换 Task 直接关联的 Requirement；空数组表示清空直接关系。
+          items: { type: string, format: uuid }
+        designDocIds:
+          type: array
+          description: 整体替换 Task 直接关联的 DesignDoc；空数组表示清空直接关系。
+          items: { type: string, format: uuid }
+        contractLinks:
+          type: array
+          description: 整体替换当前冻结 Contract Baseline 绑定；空数组表示清空。
+          items:
+            $ref: '#/components/schemas/TaskContractLinkInput'
+        testRequirements:
+          type: array
+          items: { type: string }
+        deliverables:
+          type: array
+          items: { type: string }
+        priority:
+          type: string
+          enum: [low, medium, high, critical]
+        changeSummary: { type: string }
+    DeleteTaskRequest:
+      type: object
+      additionalProperties: false
+      description: expectedVersion 与兼容字段 version 至少提供一个。
+      anyOf:
+        - required: [expectedVersion]
+        - required: [version]
+      properties:
+        expectedVersion: { type: integer, minimum: 1 }
+        version:
+          type: integer
+          minimum: 1
+          deprecated: true
+          description: expectedVersion 的旧客户端兼容别名。
+    DeleteTaskResponse:
+      type: object
+      required: [id, deleted, version]
+      properties:
+        id: { type: string, format: uuid }
+        deleted: { type: boolean, enum: [true] }
+        version: { type: integer, minimum: 1 }
+    TaskContractLinkInput:
+      type: object
+      required: [contractBaselineId]
+      properties:
+        contractBaselineId: { type: string, format: uuid }
+        relationType:
+          type: string
+          minLength: 1
+          default: implements
     Task:
       type: object
       properties:
@@ -5641,19 +5853,6 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/Task'
-    TaskReviewSubmissionResponse:
-      allOf:
-        - $ref: '#/components/schemas/ApiResponse'
-        - type: object
-          properties:
-            data:
-              allOf:
-                - $ref: '#/components/schemas/Task'
-                - type: object
-                  required: [reviewRound]
-                  properties:
-                    reviewRound:
-                      $ref: '#/components/schemas/ReviewRound'
     GateCheck:
       type: object
       required: [code, passed]
@@ -5682,13 +5881,11 @@ components:
           properties:
             data:
               type: object
-              required: [taskId, taskStatus, review, claim, completion]
+              required: [taskId, taskStatus, claim, completion]
               properties:
                 taskId: { type: string, format: uuid }
                 taskStatus:
                   $ref: '#/components/schemas/TaskStatus'
-                review:
-                  $ref: '#/components/schemas/GateResult'
                 claim:
                   $ref: '#/components/schemas/GateResult'
                 completion:
@@ -5836,7 +6033,9 @@ components:
           nullable: true
           description: 可信 Runner Attestation 投影的 CI 状态；客户端不能在 ChangeSet 请求中自报。
         reviewStatus:
-          $ref: '#/components/schemas/ChangeSetReviewStatus'
+          allOf:
+            - $ref: '#/components/schemas/ChangeSetReviewStatus'
+          description: Task development 阶段结论的投影；提交 ChangeSet 时为 pending，但不对应独立 ReviewRound。
     ChangeSetResponse:
       allOf:
         - $ref: '#/components/schemas/ApiResponse'
@@ -5846,10 +6045,8 @@ components:
               allOf:
                 - $ref: '#/components/schemas/ChangeSet'
                 - type: object
-                  required: [reviewRound, taskStatus, warnings]
+                  required: [taskStatus, warnings]
                   properties:
-                    reviewRound:
-                      $ref: '#/components/schemas/ReviewRound'
                     taskStatus:
                       $ref: '#/components/schemas/TaskStatus'
                     escalationIssueId: { type: string, format: uuid, nullable: true }
@@ -5982,8 +6179,194 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/TestEvidence'
+    WorkflowScopeType:
+      type: string
+      enum: [requirement, task]
+    RequirementWorkflowStage:
+      type: string
+      enum: [analysis, design, split]
+    TaskWorkflowStage:
+      type: string
+      enum: [development, verification, acceptance]
+    WorkflowReviewStage:
+      type: string
+      enum: [analysis, design, split, development, verification, acceptance]
+    ReviewTargetStage:
+      type: string
+      description: >-
+        Requirement 使用 analysis/design/split（analysis 的原生 ReviewRound 中可为 null）；Task 使用
+        development/verification/acceptance；feature 仅保留旧兼容阶段。
+      enum: [analysis, feature, design, split, development, verification, acceptance]
+    WorkflowStageBlocker:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        details: { type: object, additionalProperties: true }
+    WorkflowStageGate:
+      type: object
+      required: [scopeType, scopeId, stage, allowed, approvedReviewRoundIds, blockers]
+      properties:
+        scopeType: { $ref: '#/components/schemas/WorkflowScopeType' }
+        scopeId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/WorkflowReviewStage' }
+        allowed: { type: boolean }
+        approvedReviewRoundIds:
+          type: array
+          items: { type: string, format: uuid }
+        blockers:
+          type: array
+          items: { $ref: '#/components/schemas/WorkflowStageBlocker' }
+    WorkflowStageEvidenceGate:
+      type: object
+      required: [scopeType, scopeId, stage, allowed, checks, blockers]
+      properties:
+        scopeType: { $ref: '#/components/schemas/WorkflowScopeType' }
+        scopeId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/WorkflowReviewStage' }
+        allowed: { type: boolean }
+        checks:
+          type: array
+          items:
+            type: object
+            required: [code, passed]
+            properties:
+              code: { type: string }
+              passed: { type: boolean }
+              details: { type: object, additionalProperties: true }
+        blockers:
+          type: array
+          items: { $ref: '#/components/schemas/WorkflowStageBlocker' }
+    WorkflowStageReviewSummary:
+      type: object
+      required:
+        [rounds, latestReviewRoundId, latestRound, latestStatus, revisionId, revisionNumber, evidenceHash, contentHash, basisReviewRoundIds, submittedAt, closedAt, isCurrent, effectiveStatus]
+      properties:
+        rounds: { type: integer, minimum: 0 }
+        latestReviewRoundId: { type: string, format: uuid, nullable: true }
+        latestRound: { type: integer, minimum: 1, nullable: true }
+        latestStatus:
+          type: string
+          enum: [open, approved, changes_requested, rejected, superseded]
+          nullable: true
+        revisionId: { type: string, format: uuid, nullable: true }
+        revisionNumber: { type: integer, minimum: 1, nullable: true }
+        evidenceHash: { type: string, nullable: true, pattern: '^sha256:[0-9a-f]{64}$' }
+        contentHash: { type: string, nullable: true, pattern: '^sha256:[0-9a-f]{64}$' }
+        basisReviewRoundIds:
+          type: array
+          items: { type: string, format: uuid }
+        submittedAt: { type: string, format: date-time, nullable: true }
+        closedAt: { type: string, format: date-time, nullable: true }
+        isCurrent:
+          type: boolean
+          description: 最新 approved 的证据 hash 和完整前序批准链均仍有效。
+        effectiveStatus:
+          type: string
+          enum: [open, approved, changes_requested, rejected, superseded, stale]
+          nullable: true
+    WorkflowStageReviewSummaryResponse:
+      type: object
+      required: [scopeType, scopeId, stage, review, entryGate, evidenceGate]
+      properties:
+        scopeType: { $ref: '#/components/schemas/WorkflowScopeType' }
+        scopeId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/WorkflowReviewStage' }
+        review: { $ref: '#/components/schemas/WorkflowStageReviewSummary' }
+        entryGate: { $ref: '#/components/schemas/WorkflowStageGate' }
+        evidenceGate: { $ref: '#/components/schemas/WorkflowStageEvidenceGate' }
+    WorkflowStageContributor:
+      type: object
+      required: [accountId, apiKeyId, agentId, sourceType, sourceId]
+      properties:
+        accountId: { type: string, format: uuid, nullable: true }
+        apiKeyId: { type: string, format: uuid, nullable: true }
+        agentId: { type: string, format: uuid, nullable: true }
+        sourceType: { type: string }
+        sourceId: { type: string, format: uuid }
+    WorkflowStageSubmissionEvidenceRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        非 analysis 阶段可选的节点完成证据。只要任一字段出现，完整对象就会进入不可变 Revision 的
+        snapshot.stageSubmission 并参与 evidenceHash；打回后可通过变化后的本对象证明原节点已补充材料。
+      properties:
+        completionSummary:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: 本轮节点完成情况与打回意见响应摘要；不得只写无证据的“已完成”。
+        checklist:
+          type: array
+          maxItems: 100
+          items:
+            type: string
+            minLength: 1
+            maxLength: 1000
+        evidenceRefs:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/WorkflowStageEvidenceRef'
+        structuredEvidence:
+          type: object
+          additionalProperties: true
+          description: 供 Agent/评审机器读取的阶段特有补充证据，不替代服务端领域 Gate。
+    WorkflowStageEvidenceRef:
+      type: object
+      required: [type, id]
+      properties:
+        type: { type: string, minLength: 1, maxLength: 100 }
+        id: { type: string, minLength: 1, maxLength: 500 }
+        note: { type: string, minLength: 1, maxLength: 2000 }
+    WorkflowStageReviewRevision:
+      type: object
+      required: [id, revisionNumber, evidenceHash, contentHash, snapshot, contributors, basisReviewRoundIds]
+      properties:
+        id: { type: string, format: uuid }
+        revisionNumber: { type: integer, minimum: 1 }
+        evidenceHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        contentHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        snapshot:
+          type: object
+          additionalProperties: true
+          description: >-
+            服务端领域事实快照；非 analysis 请求带完成证据时包含 stageSubmission，结构与
+            WorkflowStageSubmissionEvidenceRequest 一致。
+        contributors:
+          type: array
+          items: { $ref: '#/components/schemas/WorkflowStageContributor' }
+        basisReviewRoundIds:
+          type: array
+          items: { type: string, format: uuid }
+    WorkflowStageReviewSubmission:
+      type: object
+      required: [scopeType, scopeId, stage, reviewRound]
+      properties:
+        scopeType: { $ref: '#/components/schemas/WorkflowScopeType' }
+        scopeId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/WorkflowReviewStage' }
+        revision:
+          allOf:
+            - $ref: '#/components/schemas/WorkflowStageReviewRevision'
+          nullable: true
+          description: analysis 直接绑定当前 Requirement Revision，因此本字段可省略。
+        reviewRound: { $ref: '#/components/schemas/ReviewRound' }
+    WorkflowStageReviewContext:
+      type: object
+      required: [reviewRoundId, projectId, scopeType, scopeId, stage, revision]
+      properties:
+        reviewRoundId: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        scopeType: { $ref: '#/components/schemas/WorkflowScopeType' }
+        scopeId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/WorkflowReviewStage' }
+        revision: { $ref: '#/components/schemas/WorkflowStageReviewRevision' }
     FeatureReviewStage:
       type: string
+      deprecated: true
+      description: 旧 Feature 阶段兼容枚举；新主流程使用 Requirement/Task workflow stage。
       enum: [feature, design, development, verification, acceptance]
     FeatureStageGate:
       type: object
@@ -6076,36 +6459,6 @@ components:
         agentId: { type: string, format: uuid, nullable: true }
         sourceType: { type: string }
         sourceId: { type: string, format: uuid }
-    FeatureStageReviewRevision:
-      type: object
-      required:
-        [id, revisionNumber, basisReviewRoundId, evidenceHash, contentHash, snapshot, contributors, submittedBy, createdAt]
-      properties:
-        id: { type: string, format: uuid }
-        revisionNumber: { type: integer, minimum: 1 }
-        basisReviewRoundId: { type: string, format: uuid, nullable: true }
-        evidenceHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
-        contentHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
-        snapshot: { type: object, additionalProperties: true }
-        contributors:
-          type: array
-          items: { $ref: '#/components/schemas/FeatureStageContributor' }
-        submittedBy:
-          type: object
-          required: [accountId, apiKeyId, agentId]
-          properties:
-            accountId: { type: string, format: uuid }
-            apiKeyId: { type: string, format: uuid }
-            agentId: { type: string, format: uuid, nullable: true }
-        createdAt: { type: string, format: date-time }
-    FeatureStageReviewSubmission:
-      type: object
-      required: [featureId, stage, revision, reviewRound]
-      properties:
-        featureId: { type: string, format: uuid }
-        stage: { $ref: '#/components/schemas/FeatureReviewStage' }
-        revision: { $ref: '#/components/schemas/FeatureStageReviewRevision' }
-        reviewRound: { $ref: '#/components/schemas/ReviewRound' }
     FeatureStageReviewContext:
       type: object
       required: [reviewRoundId, projectId, featureId, stage, revision]
@@ -6127,48 +6480,6 @@ components:
             contributors:
               type: array
               items: { $ref: '#/components/schemas/FeatureStageContributor' }
-    FeatureStageIssueRemediationRequest:
-      type: object
-      required: [note]
-      additionalProperties: false
-      properties:
-        note: { type: string, minLength: 1, maxLength: 10000 }
-    FeatureStageIssueRemediation:
-      type: object
-      required: [id, issueId, featureId, stage, remediationNumber, featureRevisionId, evidenceHash, note, status, createdAt]
-      properties:
-        id: { type: string, format: uuid }
-        issueId: { type: string, format: uuid }
-        featureId: { type: string, format: uuid }
-        stage: { $ref: '#/components/schemas/FeatureReviewStage' }
-        remediationNumber: { type: integer, minimum: 1 }
-        featureRevisionId: { type: string, format: uuid }
-        evidenceHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
-        note: { type: string }
-        status: { type: string, enum: [fixing] }
-        createdAt: { type: string, format: date-time }
-    FeatureStageIssueVerificationRequest:
-      type: object
-      required: [remediationId, passed]
-      additionalProperties: false
-      properties:
-        remediationId: { type: string, format: uuid }
-        passed: { type: boolean }
-        note: { type: string, maxLength: 10000 }
-    FeatureStageIssueVerification:
-      type: object
-      required: [id, issueId, featureId, stage, remediationId, passed, evidenceHash, note, status, createdAt]
-      properties:
-        id: { type: string, format: uuid }
-        issueId: { type: string, format: uuid }
-        featureId: { type: string, format: uuid }
-        stage: { $ref: '#/components/schemas/FeatureReviewStage' }
-        remediationId: { type: string, format: uuid }
-        passed: { type: boolean }
-        evidenceHash: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
-        note: { type: string, nullable: true }
-        status: { type: string, enum: [verified, open] }
-        createdAt: { type: string, format: date-time }
     CreateReviewRequest:
       type: object
       required: [reviewRoundId, status]
@@ -6176,7 +6487,7 @@ components:
         reviewRoundId:
           type: string
           format: uuid
-          description: submit-review 或 ChangeSet 提交返回的 open Review Round；它是评审目标的权威来源。
+          description: submit-review 返回的 open ReviewRound；ChangeSet 提交不创建或返回 ReviewRound。
         targetType:
           allOf:
             - $ref: '#/components/schemas/ReviewTargetType'
@@ -6189,9 +6500,9 @@ components:
           description: 兼容字段；如提供，必须与 reviewRoundId 一致。
         targetStage:
           allOf:
-            - $ref: '#/components/schemas/FeatureReviewStage'
+            - $ref: '#/components/schemas/ReviewTargetStage'
           deprecated: true
-          description: 兼容字段；如提供，必须与 Feature Review Round 的 targetStage 一致。
+          description: 兼容字段；如提供，必须与 ReviewRound 的真实 targetType/targetStage 一致。
         targetVersion:
           type: integer
           deprecated: true
@@ -6202,6 +6513,9 @@ components:
         commentsJson: { type: object }
     ReviewTargetType:
       type: string
+      description: >-
+        changeset/feature 仅用于读取迁移前已关闭历史轮次；Migration 043/044 后不允许这两类目标存在 open
+        ReviewRound。新 ReviewRound 只使用当前受支持对象/工作流阶段。
       enum: [task, changeset, requirement, feature, design_doc, contract]
     ReviewRound:
       type: object
@@ -6215,7 +6529,7 @@ components:
         targetId: { type: string, format: uuid }
         targetStage:
           allOf:
-            - $ref: '#/components/schemas/FeatureReviewStage'
+            - $ref: '#/components/schemas/ReviewTargetStage'
           nullable: true
         revisionId: { type: string, format: uuid }
         revisionNumber: { type: integer, minimum: 1 }
@@ -6251,7 +6565,7 @@ components:
         targetId: { type: string }
         targetStage:
           allOf:
-            - $ref: '#/components/schemas/FeatureReviewStage'
+            - $ref: '#/components/schemas/ReviewTargetStage'
           nullable: true
         targetVersion: { type: integer }
         status:
@@ -6941,8 +7255,14 @@ components:
         id: { type: string, format: uuid }
         projectId: { type: string, format: uuid }
         canvasViewId: { type: string, format: uuid }
-        entityType: { type: string }
-        entityId: { type: string, format: uuid }
+        entityType:
+          type: string
+          description: projection v5 主画布只返回六类阶段节点；Feature/TestCase/Review/Issue 不在此枚举中。
+          enum: [requirement_analysis_phase, requirement_design_phase, task_split_phase, development_phase, verification_phase, acceptance_phase]
+        entityId:
+          type: string
+          format: uuid
+          description: 前三阶段为真实 Requirement id，后三阶段为所属真实 Task id；不得用 Feature id 代理。
         position:
           type: object
           required: [x, y]
@@ -6958,6 +7278,26 @@ components:
         label: { type: string }
         status: { type: string }
         aggregatedStatus: { type: string }
+        taskId:
+          type: string
+          format: uuid
+          nullable: true
+          description: development/verification/acceptance 三个节点共享的真实 Task id。
+        phase:
+          type: string
+          enum: [analysis, design, split, development, verification, acceptance]
+        phaseLabel: { type: string }
+        detailTarget:
+          type: object
+          required: [entityType, entityId]
+          properties:
+            entityType: { type: string, enum: [requirement, task] }
+            entityId: { type: string, format: uuid }
+            taskId: { type: string, format: uuid }
+        workflow:
+          type: object
+          description: 当前阶段的真实 scope、审核摘要、指标、worker、Issue 与 qualifier 投影。
+          additionalProperties: true
     CanvasEdge:
       type: object
       required: [id, canvasViewId, sourceNodeId, targetNodeId, relationType]
@@ -7004,6 +7344,7 @@ components:
       enum: [simple, medium, complex]
     SuggestSplitRequest:
       type: object
+      description: 策略偏好；服务端仍以当前 DesignDoc 的结构化 impact/Contract 事实决定可生成的建议。
       properties:
         strategy:
           $ref: '#/components/schemas/SplitStrategyType'
@@ -7025,8 +7366,22 @@ components:
           items: { type: string }
     TaskDraft:
       type: object
-      description: 拆分建议中的任务草案，goal、boundary、completionCriteria 为任务契约必填字段，可直接用于 POST /tasks
-      required: [taskName, description, goal, boundary, completionCriteria]
+      description: >-
+        基于可靠设计证据生成的开发任务草案；测试要求归属该 Task 的唯一测试节点，不另建测试 Task。
+        草案不包含 featureIds、仓库 path 或 Contract Baseline，调用方必须根据当前 design snapshot 显式补齐。
+      required:
+        - taskName
+        - description
+        - goal
+        - boundary
+        - completionCriteria
+        - testRequirements
+        - estimatedComplexity
+        - estimatedHours
+        - impactAreas
+        - dependencies
+        - suggestedDependencies
+        - reasoning
       properties:
         taskName: { type: string }
         description: { type: string }
@@ -7035,26 +7390,43 @@ components:
           $ref: '#/components/schemas/TaskBoundary'
         completionCriteria:
           type: array
+          minItems: 1
+          items: { type: string }
+        testRequirements:
+          type: array
+          minItems: 1
+          description: 后续在该 Task 唯一测试节点内落实为一个或多个 TestCase
           items: { type: string }
         estimatedComplexity:
           $ref: '#/components/schemas/EstimatedComplexity'
+        estimatedHours:
+          type: number
+          minimum: 0
         impactAreas:
           type: array
+          minItems: 1
           items:
             $ref: '#/components/schemas/ImpactAreaInput'
         dependencies:
           type: array
           description: 依赖的其他任务草案名称或已存在任务 id
           items: { type: string }
+        suggestedDependencies:
+          type: array
+          description: dependencies 的兼容别名；建议阶段通常为其他 TaskDraft 的 taskName，落库前须解析为真实 Task id
+          items: { type: string }
         reasoning: { type: string }
     SplitStrategySuggestion:
       type: object
+      required: [strategy, confidence, taskCount, parallelizable, suggestions]
       properties:
         strategy:
           $ref: '#/components/schemas/SplitStrategyType'
         confidence:
           type: number
-          description: 置信度 0-1
+          minimum: 0
+          maximum: 1
+          description: 结构化 impact 来源为 0.9，Contract 语义来源为 0.8；无可靠来源时返回 409
         taskCount: { type: integer }
         parallelizable: { type: boolean }
         suggestions:
@@ -7068,8 +7440,9 @@ components:
           properties:
             data:
               type: object
+              required: [designDocId, designVersion, strategies, recommended]
               properties:
-                designDocId: { type: string }
+                designDocId: { type: string, format: uuid }
                 designVersion: { type: integer }
                 strategies:
                   type: array
@@ -8508,9 +8881,10 @@ components:
     WorkAssignmentKind:
       type: string
       description: >-
-        test/acceptance 工作的精确领域职责。task_test 与 task_complete 以 Task 为目标；两个
-        stage_close 以 Feature 为目标。该字段由服务端派生，只在 WorkItem.extra 中返回。
-      enum: [task_test, verification_stage_close, acceptance_stage_close, task_complete]
+        六阶段工作项的精确领域职责。前三项以 Requirement 为目标，后三项以 Task 为目标；Feature 不再
+        承载主流程 assignment。该字段由服务端派生，只在 WorkItem.extra 中返回。
+      enum:
+        [requirement_analysis, requirement_design, requirement_split, task_development, task_verification, task_acceptance]
     WorkItem:
       type: object
       required: [workType, ref, title, priority, status, readiness, claimableByMe, since]
@@ -8540,6 +8914,10 @@ components:
             agentName: { type: string, nullable: true }
             isMe: { type: boolean }
         holdExpiresAt: { type: string, format: date-time, nullable: true }
+        assignmentId:
+          type: string
+          format: uuid
+          description: 当前 Principal 持有该非开发工作时返回，用于 heartbeat/complete/release。
         since: { type: string, format: date-time }
         task:
           type: object
@@ -8553,9 +8931,15 @@ components:
           additionalProperties: true
           properties:
             assignmentKind: { $ref: '#/components/schemas/WorkAssignmentKind' }
+            reviewRoundId:
+              type: string
+              format: uuid
+              description: workType=review 时的精确 open ReviewRound；领取后必须逐值核对。
+            targetType:
+              $ref: '#/components/schemas/ReviewTargetType'
             targetStage:
               allOf:
-                - $ref: '#/components/schemas/FeatureReviewStage'
+                - $ref: '#/components/schemas/ReviewTargetStage'
               nullable: true
             changesetId: { type: string, format: uuid }
             featureIds:

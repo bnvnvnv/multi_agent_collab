@@ -1,6 +1,6 @@
 # Agent 工作流程协议
 
-> 版本：v0.3
+> 版本：v0.4
 
 ## 1. 协作协议目标
 
@@ -8,148 +8,116 @@
 
 ## 2. 阶段协议
 
-### 2.1 新需求阶段
-
-Agent 收到用户需求时：
+### 2.1 需求分析阶段
 
 ```text
-1. 澄清需求
-2. 整理需求文档
-3. 提取验收标准
-4. 用户确认
-5. create_requirement
-6. submit_requirement_for_review 或标记 ready_for_design
+1. 澄清需求并获得用户确认
+2. create_requirement，保存 Markdown + structured_json
+3. 精确领取 workType=analysis、assignmentKind=requirement_analysis 的该 Requirement 执行工作
+4. 分析补充材料必须先 update_requirement，写入 Markdown/structured_json 并生成新 Requirement Revision
+5. submit_requirement_stage_review(requirement_id, "analysis")，禁止附加节点完成证据 body
+6. 独立 reviewer 对绑定的 Requirement Revision 调用 submit_review
+7. 仅当 summary.isCurrent=true 且 effectiveStatus=approved 时开放需求设计
 ```
 
-输出要求：
+输出必须包含目标、范围、非目标、约束、用户故事、验收标准、风险和未决问题。需求分析未通过前，系统
+不得派生需求设计节点，也不得创建 Feature 或 Task。
 
-- Markdown；
-- structured_json；
-- 验收标准；
-- 范围；
-- 非目标。
-
-### 2.2 功能点拆分阶段
+### 2.2 需求设计阶段
 
 ```text
-1. get_requirement
-2. 分析功能点
-3. create_feature
-4. 功能点绑定验收标准
-5. submit_feature_stage_review(feature_id, "feature")，固化功能点与已批准需求事实
-6. 独立评审人 get_feature_stage_review_context(reviewRoundId) 后 submit_review
-7. 仅当摘要 isCurrent=true 且 effectiveStatus=approved 时进入设计
+1. get_requirement_stage_gate(requirement_id, "design")
+2. 精确领取 workType=design、assignmentKind=requirement_design 的该 Requirement 执行工作
+3. get_requirement_context 并读取仓库 code map
+4. 编写 DesignDoc，创建 API/Data/Page/Job Contract
+5. DesignDoc 独立评审通过后 freeze_design
+6. 每个 Contract 独立评审通过后 freeze_contract，取得 active Baseline
+7. create_feature，固化版本化功能点、边界和验收标准映射
+8. submit_requirement_stage_review(requirement_id, "design", completion_summary=..., checklist=...,
+   evidence_refs=..., structured_evidence=...)
+9. 独立 reviewer 批准且摘要仍 current 后开放任务拆分
 ```
 
-每个功能点必须有明确边界。
+Feature 是本阶段的结构化产物，不是主画布节点。DesignDoc/Contract 自身批准不能替代 Requirement design
+阶段批准；阶段 Revision 必须固化全部设计事实和贡献者。
 
-### 2.3 设计阶段
+### 2.3 任务拆分阶段
 
 ```text
-1. get_feature_stage_gate(feature_id, "design")，确认功能点阶段批准仍有效
-2. get_requirement_context
-3. 读取仓库 code map
-4. 编写设计文档并创建 API/Data/Page/Job Contract
-5. DesignDoc submit_design_for_review → 独立 submit_review → freeze_design
-6. 每个 Contract 独立 submit-review → submit_review(reviewRoundId) → freeze_contract
-7. DesignDoc 和全部 Contract 均完成自身评审并冻结后，submit_feature_stage_review(feature_id, "design")
-8. 独立评审人读取 Feature 阶段上下文并 submit_review
-9. 仅当 design 摘要 isCurrent=true 且 effectiveStatus=approved 时进入开发工作
+1. get_requirement_stage_gate(requirement_id, "split")，确认前序 design 当前批准
+2. 精确领取 workType=split、assignmentKind=requirement_split、目标为该 Requirement 的执行工作
+3. 读取当前 design snapshot、Feature 清单、冻结 Contract Baseline 和仓库 code map
+4. 可调用 get_split_suggestions；若缺少结构化 impact/有效 Contract 而返回 409，回原 design 节点补证据
+5. create_task，以 featureIds 声明一个或多个 Feature 覆盖，并补齐 goal、boundary、impactAreas、
+   completionCriteria、testRequirements、可写 path 和 Contract Baseline
+6. 声明 dependencies；每个 TaskContract Revision 由本次 split Revision 统一固化
+7. 校验 Feature 覆盖、依赖和验收标准无遗漏
+8. submit_requirement_stage_review(requirement_id, "split")
+9. 独立 reviewer 批准且摘要仍 current 后，首次派生 N 个真实 Task 代码编写分支
 ```
 
-设计必须说明：
+拆分阶段仍只有一个 Requirement 节点；Feature 不生成节点。只有 split 批准后，Task 才进入主画布和可领取
+队列；每个 Task 的 `testRequirements` 在后续唯一测试节点内展开为多个用例，不另建测试 Task。
 
-- 接口；
-- 表结构；
-- 页面；
-- 定时任务；
-- 异常；
-- 权限；
-- 兼容性；
-- 风险。
-
-### 2.4 任务拆分阶段
+### 2.4 代码编写阶段
 
 ```text
-1. 确认 Feature design 阶段批准 current；历史 latestStatus=approved 不足以放行
-2. 读取 frozen contracts 的 active Baseline id/contentHash
-3. create_task，contractLinks 只传 contractBaselineId
-4. 声明 impact areas
-5. 声明 dependencies（POST /tasks/{id}/dependencies）
-6. 先读取 review Gate，再 submit_task_for_review
-7. 独立评审人用返回的 reviewRoundId 调用 submit_review(approved)，任务进入 ready
+1. 确认所属 Requirement split 当前批准，list_claimable_tasks
+2. claim_task -> get_context_package -> start_task
+3. 本地开发，长任务按租约心跳
+4. submit_changeset
+5. 等待可信 Git Verification 与 CI（如要求）满足 development Evidence Gate
+6. submit_task_stage_review(task_id, "development")，这是唯一代码审核 ReviewRound
+7. 独立 reviewer 检出该 Revision 固化的 ChangeSet commit 对抗审核；打回时 Issue 留在原开发节点
+8. approved 且摘要仍 current 后，首次派生该 Task 的测试节点
 ```
 
-任务必须有：
+开发 Agent 不得超边界、基于过期 Context Package 提交或直接完成 Task。
 
-- goal；
-- boundary；
-- impactAreas；
-- completionCriteria；
-- test requirements。
-
-### 2.5 开发阶段
+### 2.5 测试阶段
 
 ```text
-1. list_claimable_tasks
-2. claim_task(task_id, lease_minutes=120)
-3. get_context_package
-4. start_task（claimed → in_progress）
-5. 本地开发（长任务每 30 分钟 heartbeat_lease，见 §8 租约管理协议）
-6. submit_changeset
-7. 等待当前 ChangeSet 的可信 Git Verification 与独立代码评审批准
-8. Feature 下全部开发工作项事实齐备后，由阶段收口执行者 submit_feature_stage_review(feature_id, "development")
-9. 独立评审人读取阶段上下文并批准；批准 current 后才能创建 TestRun
+1. get_task_stage_gate(task_id, "verification") 并领取该 Task 的 verification 工作项
+2. get_context_package，检出当前 ChangeSet 的真实 commit
+3. 在同一测试节点内创建多个 TestCase；零 required 用例时先补齐
+4. 对当前 ChangeSet 执行全部 required 用例并 submit_test_run
+5. 失败时记录 reproduce_command/logs 并进入 Issue 修复/复验闭环
+6. 全部 required 最新结果满足门禁后 submit_task_stage_review(task_id, "verification")
+7. 独立 reviewer 批准且摘要仍 current 后，首次派生同一 Task 的验收节点
 ```
 
-开发 Agent 必须遵守：
+一个 TestCase 不能生成一个主画布节点。测试 Agent 不得凭 diff_summary 臆测结果，必须基于检出的实际代码
+执行测试。
 
-- 不超边界；
-- 不基于过期上下文；
-- 不直接完成任务。
-
-### 2.6 测试阶段
+### 2.6 验收阶段
 
 ```text
-1. get_work_queue(project_id, work_types=["test"], readiness=["ready"])
-2. 对 Feature 下每个 Task 的队列项逐一 claim_next_work(work_types=["test"], target_id=task_id)
-3. require_work_assignment_kind(claim, "task_test")；不能只检查 workType=test
-4. get_context_package
-5. 拉取被测代码：
-   - 从 context package 的 repositories[].gitUrl 克隆或更新仓库
-   - git fetch origin <changeset.branch>
-   - git checkout <changeset.commits[].sha>（检出 ChangeSet 指定的 commit）
-6. required TestCase 为 0 时先 create_test_case；对当前 ChangeSet 执行并 submit_test_run
-7. 失败时填写 reproduce_command/logs 并走 Issue 闭环；验证修复时调用
-   verify_issue(issue_id, passed, [{"type": "test_run", "id": new_test_run_id}], note)
-8. 当前 Task 全部 required 最新 TestRun 通过后 complete_work_assignment(task_test_assignment_id)
-9. 所有 Task 测试领域证据满足，且已有 active task_test 占用均完成、释放或过期后，领取目标 Feature 的
-   test 工作并 require verification_stage_close
-10. submit_feature_stage_review(feature_id, "verification")，创建 Review Round 后立即 complete 收口 assignment
-11. 独立 reviewer 领取 Review Round 并批准；摘要 current/approved 后才开放 acceptance
+1. get_task_stage_gate(task_id, "acceptance") 并领取该 Task 的 acceptance 工作项
+2. 重算当前 ChangeSet、Task development 当前批准、required 测试、CI、Context、依赖、Contract、Issue 和冲突
+3. submit_task_stage_review(task_id, "acceptance", completion_summary=..., checklist=...,
+   evidence_refs=..., structured_evidence=...)
+4. ReviewRound 创建成功时服务端原子完成本次 acceptance execution assignment
+5. 独立 reviewer 批准时，服务端原子重算门禁并将 Task 置为 done
+6. 摘要 isCurrent=true/effectiveStatus=approved，且同一 Requirement 全部 Task done 后，服务端汇总 Requirement 完成
 ```
 
-测试 Agent 不得凭 diff_summary 臆测结果，必须基于检出的实际代码编写并执行测试。
+若 acceptance 被 `changes_requested/rejected`，仍停留在同一 Task 验收节点。重新领取该节点后，读取负面
+Review/Issue，更换 `completionSummary` 并补充 `checklist/evidenceRefs/structuredEvidence` 后重提。只要
+verification 仍 current/approved 且底层测试事实未变化，就不创建新测试节点，也不重复执行无关测试。
 
-### 2.7 评审阶段
+### 2.7 对抗评审阶段
 
 ```text
-1. 获取目标对象当前 open Review Round，确认 revisionId/revisionNumber；Feature 阶段调用
-   get_feature_stage_review_context(reviewRoundId)，读取不可变 snapshot、hash 与 contributors
-2. 评审 ChangeSet 时同样拉取代码：repositories[].gitUrl + changeset.branch + commits[].sha
-   执行 git fetch + checkout 指定 commit 后再阅读代码
-3. 检查内容
-4. submit_review(reviewRoundId, status, comments)
-5. 通过或打回
+1. 获取 open ReviewRound，核对真实 targetType/targetId/targetStage/revisionId/revisionNumber
+2. 读取其绑定的不可变 Revision、snapshot、hash、basis approvals 和 contributors
+3. 评审 Task development 时检出 Revision snapshot 指定的 ChangeSet commit 后检查代码；不得寻找或创建
+   target=changeset 的独立 ReviewRound
+4. submit_review(reviewRoundId, commented|approved|changes_requested|rejected, comments)
+5. 打回时 Issue 留在原 scope/stage；修改领域事实或非 analysis 节点完成证据后创建新 Revision 和新 ReviewRound
 ```
 
-Review Round 说明：
-
-- Requirement / Design / Contract / Task 的 `submit-review` 返回绑定当前不可变 Revision 的 open Review Round；ChangeSet 提交也返回自己的 Review Round；
-- Feature 阶段 Review Round 绑定 `feature_stage_revision`；评审人不得用实时画布或变更后的事实替代该轮快照；
-- 评审人只能通过 `POST /reviews` 携带 `reviewRoundId` 提交 commented / approved / changes_requested / rejected；
-- commented 不关闭轮次，其余结论关闭轮次并由服务端推进对象状态；
-- 不存在额外 direct approve 动作；不得评审自己提交的 Revision，服务端返回 SELF_REVIEW_FORBIDDEN。
+`commented` 不关闭轮次，其余结论关闭轮次。产品层把 rejected 与 changes_requested 都展示为“审核不通过”。
+评审人不得使用实时画布替代绑定快照，不得评审自己贡献的 Revision，也不得通过额外 direct approve 命令。
 
 ### 2.8 失败处理阶段
 
@@ -168,7 +136,7 @@ Review Round 说明：
    verify_issue(issue_id, passed, [{"type": "test_run", "id": new_test_run_id}], note)；
    passed=false 时服务端把 Issue 置回 open，回到第 3 步
 9. passed=true 进入 verified 后调用 close_issue(issue_id) 显式关闭
-10. 全部 Issue 可信关闭、mustPassChecks 满足后调用 complete_task
+10. 全部 Issue 可信关闭、mustPassChecks 满足后重新提交当前阶段；Task 只在 acceptance 独立批准时完成
 ```
 
 `resolve_issue` 不接受只有文字说明的修复声明；必须提供 `fixed_changeset_id` 或至少一条
@@ -188,17 +156,20 @@ Review Round 说明：
 6. 任务基于新上下文（重新 get_context_package）继续修复
 ```
 
-Feature 阶段评审打回时不创建新阶段或新画布节点，闭环固定为：
+任一主流程阶段评审打回时不创建新阶段或新画布节点，闭环固定为：
 
 ```text
-1. get_feature_stage_review_summary，确认 changes_requested/rejected 和关联 Issue
-2. 贡献者修复原阶段事实
-3. remediate_feature_stage_issue(feature_id, stage, issue_id, note)，服务端固化整改证据 hash
-4. 另一隔离主体 verify_feature_stage_issue_remediation(..., remediation_id, passed, note)
-5. passed=false 回到第 2 步；passed=true 只令 Issue verified
-6. 原贡献者重新 submit_feature_stage_review(feature_id, stage)，创建新 Review Round
-7. 独立评审人重新读取 stage context 并评审；旧 approved/旧快照永不复活
+1. 读取 Requirement/Task 对应 stage review-summary、负面 Review 和关联 Issue
+2. 释放或完成旧 assignment；服务端让原节点重新进入可领取状态
+3. 新执行 Agent 领取同一 scope/stage，在原事实对象上完成整改；非 analysis 可更换节点完成证据，
+   analysis 必须先更新 Requirement 原生版本
+4. 调用对应 requirement/task stage submit-review，创建新 ReviewRound
+5. 独立 reviewer 读取新 Revision 并重新评审
+6. 未通过则回到第 2 步；通过后才允许派生下一阶段
 ```
+
+旧 approved、旧快照和历史 completed receipt 永不复活。Issue 的可信 resolve/verify/close 仍按其来源和严重级
+执行，但这些动作不能替代新一轮阶段批准。
 
 其他状态提示（状态机 v0.2）：
 
@@ -215,33 +186,33 @@ get_next_actions(task_id)   # GET /agent/tasks/{taskId}/next-actions
 
 不得自行跳过流程。
 
-## 4. 完成协议
+## 4. 自动完成协议
 
-任务业务状态必须由服务端判断。领取 `task_complete` 后，Agent 只能通过以下领域命令推进：
+Task 业务状态必须由服务端判断。`submit_task_stage_review(task_id, "acceptance")` 只创建不可变
+Revision 和 ReviewRound，不完成 Task；另一独立 reviewer 的 `submit_review(..., "approved")` 是唯一主流程
+完成命令。服务端必须在该批准事务内重算 Completion Gate，失败则拒绝批准并返回 missing conditions，成功
+才把 Task 置为 `done` 并汇总 Feature/Requirement。
 
-```text
-complete_task(task_id)
-```
-
-如果失败，Agent 根据返回 missing conditions 处理。
-
-最终完成固定使用四类 assignment，不能合并：
+最终完成顺序固定如下：
 
 ```text
-1. 所有 Task 测试领域证据满足，且没有 active task_test 占用
-2. 领取 Feature verification_stage_close → 提交 verification Review Round → complete 收口回执
-3. 独立 reviewer 使用摘要 `latestReviewRoundId` 恢复轮次并批准 verification，且摘要 current/approved
-4. 领取 Feature acceptance_stage_close → 执行完整验收 → 提交 acceptance Review Round → complete 收口回执
-5. 独立 reviewer 批准 acceptance，且摘要 isCurrent=true/effectiveStatus=approved
-6. 对每个 Task 分别领取 task_complete → complete_task(task_id) → complete_work_assignment(assignment_id)
+1. Task development 当前批准后，执行并提交 verification
+2. 独立 reviewer 批准 verification，且摘要 current/approved
+3. 同一 Task 执行并提交 acceptance
+4. acceptance ReviewRound 创建成功时，服务端原子完成本次 execution assignment
+5. 独立 reviewer 批准 acceptance；批准事务原子完成 Task，摘要必须 current/approved
+6. Requirement 全部 Task 满足上述条件后由服务端汇总完成
 ```
 
-阶段收口的 assignment 回执只验证同一持有人在领取后提交了对应 Review Round，不等待也不替代独立批准。
-`task_complete` 在 acceptance 真正批准前不会出现；不得先领取 Task acceptance 工作再提交 Feature 阶段评审。
-队列用 `PRIOR_WORK_ASSIGNMENT_ACTIVE` 阻止同一链路的前序 active 占用与后续工作并行；完成、释放或过期
-后按当前领域 evidence 重新派生下一工作。历史 completed 回执不是业务门禁，也不得被 Agent 当作阶段证据。
+阶段 execution assignment 在对应 submit-review 成功时由服务端原子关闭，不等待也不替代独立批准。
+队列用 `PRIOR_WORK_ASSIGNMENT_ACTIVE` 阻止同一 scope/stage 重复占用；提交、释放或过期后按当前领域
+evidence 重新开放。历史 completed 回执不是业务门禁，也不得被 Agent 当作阶段证据。
 
-执行 `submit_task_for_review`、`claim_task` 或 `complete_task` 前可调用 `GET /tasks/{id}/gates` 查看 review/claim/completion 的逐项裁决；命令仍会重新计算，不能把查询结果当成放行凭证。
+执行 `claim_task` 或提交 acceptance 评审前可调用 `GET /tasks/{id}/gates` 查看 claim/completion 的逐项
+裁决；提交和批准命令仍会重新计算，不能把查询结果当成放行凭证。TaskContract 不再逐个提交评审，
+唯一 Requirement split 评审批准后服务端原子将关联 Task 释放到 `ready`。
+`POST /tasks/{id}/complete` 仅为旧客户端兼容接口，不属于六阶段主流程，也不得作为 acceptance 批准后的
+必需步骤。
 
 ## 5. 变更协议
 
@@ -283,4 +254,5 @@ Agent 修改文档必须带 version。出现版本冲突时：
 2. 预计工作会超过剩余 TTL 时调用 `heartbeat_work_assignment(assignment_id, lease_minutes=60)`；
 3. 只有领取时的精确 Principal 且仍具备对应工种能力可以续期；每次逻辑心跳使用新的幂等键，网络重试复用原键；
 4. 收到 `WORK_ASSIGNMENT_LEASE_EXPIRED` 后必须重新 `claim_next_work`，旧 assignment 不得复活；
-5. 完成领域动作后调用 `complete_work_assignment`，主动放弃时调用 `release_work_assignment`。heartbeat 不代表领域动作完成。
+5. 阶段 execution 在 submit-review 成功时自动完成；Review/Triage 等工作完成后调用
+   `complete_work_assignment`，主动放弃时调用 `release_work_assignment`。heartbeat 不代表领域动作完成。

@@ -32,7 +32,7 @@ from .errors import (
     ConflictDetectedError,
     mask_secrets,
 )
-from .polling import PollingTimeout, wait_for_action, watch_reviews
+from .polling import PollingTimeout, wait_for_action, watch_development_review, watch_reviews
 from .runner import (
     RunnerAttestationPayload,
     RunnerCheckResult,
@@ -74,6 +74,7 @@ __all__ = [
     "mask_secrets",
     "PollingTimeout",
     "wait_for_action",
+    "watch_development_review",
     "watch_reviews",
     "RunnerAttestationPayload",
     "RunnerCheckResult",

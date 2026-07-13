@@ -1,178 +1,159 @@
 # 任务拆分与自动化辅助设计
 
-版本：v0.2
+版本：v0.4
+日期：2026-07-13
 
 ## 1. 设计目标
 
-帮助Agent和人类更好地拆分任务，包括：
+帮助 Agent 和人类在 Requirement 设计当前批准后完成可审计的任务拆分，包括：
 - 基于设计文档自动识别可拆分点
+- 把一个 Task 映射到一个或多个 Feature
+- 把完成标准和测试要求固化到同一个 TaskContract Revision
 - 任务大小和复杂度评估
 - 任务优先级推荐
 - 任务依赖关系分析
 
 ## 2. 任务拆分建议引擎
 
-### 2.1 基于设计文档的拆分点识别
+### 2.1 流程位置与前置门禁
 
-**输入**: 设计文档Markdown + 结构化JSON
+任务拆分是 Requirement 的单一 `split` 阶段，不是 Feature 阶段：
 
-**识别规则**:
+```text
+Requirement design 当前批准
+ -> 领取 assignmentKind=requirement_split 的执行工作
+ -> 生成建议并创建 N 个 Task 草稿
+ -> Requirement split 对抗评审
+ -> 当前批准后首次派生 N x (代码编写 -> 测试 -> 验收)
+```
+
+- Feature 是 Requirement design Revision 的版本化结构化产物，不是画布节点或可领取工作；
+- 拆分 Agent 必须先确认 `get_requirement_stage_gate(requirementId, "split").allowed=true`，再精确领取
+  `workType=split`、目标为该 Requirement 的执行工作；该 Gate 证明前序 `design` 仍是当前有效批准；
+- 建议 API 只返回确定性草案，不创建 Task、ReviewRound 或画布节点；
+- 一个 Task 通过 `featureIds` 覆盖一个或多个 Feature。Feature 覆盖、验收标准和任务边界由拆分 Agent 决定，
+  不能仅凭建议引擎猜测；
+- 每个 Task 自带 `testRequirements`。后续在该 Task 唯一测试节点内落实多个 TestCase/TestRun，不创建独立
+  “测试任务”。
+
+### 2.2 可用证据与拒绝语义
+
+建议引擎按以下优先级读取当前 DesignDoc：
+
+1. `structuredJson.apis/tables/pages/jobs` 中的明确 impact 信号；
+2. 关联且非 `deprecated` 的 Contract，根据 `contractType` 和 `schemaJson` 语义生成草案。
+
+Markdown 供人类和 Agent 理解设计，但规则引擎不把自然语言标题当成可验证的影响范围。拆分执行必须基于
+当前批准的 design snapshot；创建 Task 时还必须绑定该快照中的冻结 Contract active Baseline。
+
+若既没有上述结构化 impact，也没有有效 Contract，接口返回：
+
+```text
+409 WORKFLOW_STAGE_EVIDENCE_INCOMPLETE
+details.missingConditions = ["structured_design_or_contract"]
+```
+
+此时不返回 `strategies/suggestions`，也绝不生成 `src/*`、单一“实现整个设计”等占位草案。Agent 应回到原
+Requirement design 节点补齐结构化设计或契约，并重新通过当前 design 评审，而不是绕过门禁手工采纳占位任务。
+
+### 2.3 草案契约
 
 ```typescript
-interface SplitSuggestion {
-  type: 'by_api' | 'by_data' | 'by_page' | 'by_layer' | 'by_feature';
-  confidence: number;
-  suggestions: Array<{
-    taskName: string;
-    description: string;
-    estimatedComplexity: 'simple' | 'medium' | 'complex';
-    impactAreas: ImpactArea[];
-    dependencies: string[];
-    reasoning: string;
+interface TaskDraft {
+  taskName: string;
+  description: string;
+  goal: string;
+  boundary: { inScope: string[]; outOfScope: string[] };
+  completionCriteria: string[];
+  testRequirements: string[];
+  estimatedComplexity: 'simple' | 'medium' | 'complex';
+  estimatedHours: number;
+  impactAreas: Array<{
+    areaType: 'api' | 'class' | 'table' | 'page' | 'job' | 'config' | 'path';
+    areaKey: string;
+    changeType: 'create' | 'modify' | 'delete' | 'read';
   }>;
+  dependencies: string[];
+  suggestedDependencies: string[];
+  reasoning: string;
 }
 ```
 
-**拆分策略**:
+`TaskDraft` 故意不携带 `featureIds`、仓库 path 或 Contract Baseline：这些关系必须由持有 split assignment 的
+Agent 根据完整 design snapshot 显式确认。语义 ImpactArea 可以用于创建 draft，但提交 split 评审前，每个 Task
+还必须至少包含一个非 `read` 的安全仓库 path、非空测试要求及冻结 Contract Baseline。
+草案中的“通过代码评审”专指 Task development ReviewRound 当前批准；ChangeSet 提交不创建第二个审核轮次。
 
-#### 策略1: 按API拆分
+### 2.4 识别规则
 
-设计文档中每个API接口对应一个或多个任务：
+- 结构化 `tables` 生成表结构任务；`apis` 生成接口任务并依赖表结构任务；`pages` 生成页面任务并依赖接口
+  任务；`jobs` 生成调度任务；
+- `contractType=data` 只有在 category/schema 出现数据库强信号时才生成迁移任务。JSON Schema、manifest、
+  message 等保守生成本地数据模型任务；
+- `contractType=integration` 只有在出现 remote/HTTP/gRPC/Webhook 等强信号时才生成外部 Client/config；
+  CLI、local/in-process 分别生成本地命令行或 Adapter 任务；
+- `by_data` 和迁移依赖根据最终草案中真实 `table` ImpactArea 推导，不能只看 Contract 大类；
+- 结构化 impact 来源的置信度为 `0.9`，Contract 语义来源为 `0.8`；无可靠来源时拒绝，不返回低质量建议。
 
-```markdown
-## API设计
-
-### POST /api/coupon/verify
-优惠券核销接口
-
-### GET /api/coupon/available
-查询可用优惠券
-
-### POST /api/coupon/revoke
-优惠券撤销
-```
-
-**识别结果**:
-
-```json
-{
-  "type": "by_api",
-  "confidence": 0.95,
-  "suggestions": [
-    {
-      "taskName": "实现优惠券核销API",
-      "description": "实现POST /api/coupon/verify接口，包括参数校验、库存扣减、核销记录",
-      "estimatedComplexity": "medium",
-      "impactAreas": [
-        { "type": "api", "resource": "/api/coupon/verify", "operation": "create" },
-        { "type": "class", "resource": "CouponVerifyService", "operation": "create" },
-        { "type": "table", "resource": "coupon_verify_record", "operation": "modify" }
-      ],
-      "dependencies": [],
-      "reasoning": "独立API端点，无明显依赖"
-    }
-  ]
-}
-```
-
-#### 策略2: 按数据层拆分
-
-```markdown
-## 数据设计
-
-### 表: coupon_inventory
-优惠券库存表
-
-### 表: coupon_verify_record
-核销记录表
-
-### 表: coupon_user_binding
-用户绑定表
-```
-
-**识别结果**: 仅当结构化契约明确描述关系数据库表时，建议拆分为"数据库迁移任务"和"业务逻辑任务"。
-`contractType=data` 只是契约大类，不能单独证明需要数据库迁移。
-
-数据契约按以下优先级判定：
-
-1. 显式 category/kind/subtype：`database` / `relational` / `sql` 等判为数据库；
-   `json_document` / `json_schema` / `document` / `manifest` / `message` 等判为本地数据模型；
-2. Schema 结构：`table` / `tableName` / `tables` / `ddl` / `migration`，或 columns 与主键/索引组合，
-   才是数据库强信号；
-3. JSON Schema（`$schema`、`jsonSchema`、`properties`）以及无数据库强信号的 data 契约，保守建议为
-   数据结构、解析、校验与序列化任务，不生成 table impact area 或迁移依赖。
-
-#### 策略3: 按分层架构拆分
-
-```markdown
-## 实现层次
-
-- Controller层: 接口定义和参数校验
-- Service层: 业务逻辑
-- Repository层: 数据访问
-- Integration层: 外部调用（支付网关）
-```
-
-**识别结果**: 4个任务，有明确的依赖关系
-
-#### 策略4: 按集成边界语义拆分
-
-`contractType=integration` 同样只是大类，不能默认等同于第三方网络集成：
-
-- `category=external/remote/third_party`，或出现 `baseUrl`、远程 endpoint、HTTP/gRPC/Webhook 等传输信号时，
-  生成外部 Client、运行配置和联调任务；
-- `category=cli`，或出现 `entrypoint`、`argv`、`stdin/stdout/stderr`、`exitCodes` 等结构时，生成本地
-  CLI 边界任务，不生成 Client 或 `application.yml` impact area；
-- `category=local/in_process/library` 或明确 `network=false` 时，生成本地 Adapter/模块边界任务；
-- 缺少远程信号的模糊 integration 契约使用中性"集成边界"建议，不臆测外部系统和配置。
-
-分类优先级为"显式 category > schema 结构信号 > 保守回退"。`by_data` 策略和迁移前置依赖必须根据
-最终草案中真实的 `table` impact area 推导，而不是根据原始 contract type 推导；同理，真实 API 契约
-仍生成 API 建议，真实数据库和外部系统契约仍保留原有 migration / Client+config 建议。
-
-### 2.2 拆分API
+### 2.5 拆分 API
 
 ```http
 POST /api/v1/design-docs/{designId}/suggest-split
 Content-Type: application/json
 
 {
-  "strategy": "auto",  // auto | by_api | by_data | by_layer
+  "strategy": "auto",  // auto | by_api | by_data | by_page | by_layer | by_feature
   "maxTaskComplexity": "medium",
   "preferParallel": true
 }
 ```
 
-**响应**:
+成功响应的 `data`（下例省略统一成功信封）：
 
 ```json
 {
-  "designId": "design-001",
+  "designDocId": "design-001",
   "designVersion": 3,
   "strategies": [
     {
       "strategy": "by_api",
-      "confidence": 0.95,
-      "taskCount": 3,
-      "parallelizable": true,
-      "suggestions": [...]
-    },
-    {
-      "strategy": "by_layer",
-      "confidence": 0.80,
-      "taskCount": 4,
+      "confidence": 0.9,
+      "taskCount": 1,
       "parallelizable": false,
-      "suggestions": [...]
+      "suggestions": [
+        {
+          "taskName": "实现接口「Coupon verify」",
+          "description": "按契约实现核销接口，包括参数校验、业务逻辑与错误处理",
+          "goal": "按契约实现核销接口，包括参数校验、业务逻辑与错误处理",
+          "boundary": { "inScope": ["Coupon verify 接口实现"], "outOfScope": ["其他接口"] },
+          "completionCriteria": ["实现代码通过全部关联测试用例", "通过代码评审"],
+          "testRequirements": ["覆盖正常路径、边界条件与失败路径", "保存可追溯测试证据"],
+          "estimatedComplexity": "medium",
+          "estimatedHours": 6,
+          "impactAreas": [
+            { "areaType": "api", "areaKey": "POST:/api/coupons/verify", "changeType": "create" }
+          ],
+          "dependencies": [],
+          "suggestedDependencies": [],
+          "reasoning": "结构化 API 设计 -> 独立接口任务"
+        }
+      ]
     }
   ],
   "recommended": "by_api"
 }
 ```
 
-### 2.3 Agent使用示例
+### 2.6 Agent 使用示例
 
 ```python
-# Agent调用拆分建议
+# 前序 design 当前批准后，先领取精确的 Requirement split 工作
+gate = client.get_requirement_stage_gate(requirement_id, "split")
+assert gate["allowed"]
+claim = client.claim_next_work(project_id, work_types=["split"], target_id=requirement_id)
+assert claim["item"]["extra"]["assignmentKind"] == "requirement_split"
+
+# 再调用拆分建议
 response = client.post(
     f"/api/v1/design-docs/{design_id}/suggest-split",
     json={"strategy": "auto"}
@@ -180,27 +161,26 @@ response = client.post(
 
 suggestions = response.json()["strategies"][0]["suggestions"]
 
-# Agent基于建议创建任务
-# 注: goal / boundary / completionCriteria 为任务契约必填字段 (与 02 号领域模型的任务契约模型对齐)
+# Agent 为每个建议显式选择一个或多个 Feature，并补充 path 与冻结 Baseline
 for suggestion in suggestions:
-    task = client.post("/api/v1/tasks", json={
-        "featureId": feature_id,
-        "title": suggestion["taskName"],
-        "description": suggestion["description"],
-        "goal": suggestion["description"],
-        "boundary": {
-            "inScope": [area["resource"] for area in suggestion["impactAreas"]],
-            "outOfScope": ["其他优惠券接口", "前端页面改动"]
-        },
-        "completionCriteria": [
-            "实现代码通过全部关联测试用例",
-            "通过代码评审"
-        ],
-        "estimatedComplexity": suggestion["estimatedComplexity"],
-        "impactAreas": suggestion["impactAreas"],
-        "dependencies": suggestion["dependencies"]
-    })
+    task = client.create_task(
+        project_id=project_id,
+        requirement_ids=[requirement_id],
+        feature_ids=covered_feature_ids[suggestion["taskName"]],
+        design_doc_ids=[design_id],
+        title=suggestion["taskName"],
+        goal=suggestion["goal"],
+        boundary=suggestion["boundary"],
+        impact_areas=suggestion["impactAreas"] + [writable_path_by_task[suggestion["taskName"]]],
+        completion_criteria=suggestion["completionCriteria"],
+        test_requirements=suggestion["testRequirements"],
+        contract_baseline_ids=baseline_ids_by_task[suggestion["taskName"]],
+    )
 ```
+
+`dependencies/suggestedDependencies` 在建议中是草案名称。批量创建后应先建立名称到 Task id 的映射，再通过
+Task dependency API 绑定真实 id，不能把名称伪装成 id。全部 Task 完整后，提交唯一 Requirement split
+ReviewRound；不得逐 Task 创建 TaskContract 评审。
 
 ## 3. 任务复杂度评估
 
@@ -257,9 +237,9 @@ Content-Type: application/json
 {
   "description": "实现优惠券核销API，包括库存扣减、并发控制、事务管理",
   "impactAreas": [
-    { "type": "api", "resource": "/api/coupon/verify" },
-    { "type": "table", "resource": "coupon_inventory" },
-    { "type": "table", "resource": "coupon_verify_record" }
+    { "areaType": "api", "areaKey": "POST:/api/coupon/verify", "changeType": "create" },
+    { "areaType": "table", "areaKey": "coupon_inventory", "changeType": "modify" },
+    { "areaType": "table", "areaKey": "coupon_verify_record", "changeType": "create" }
   ],
   "designDocId": "design-001"
 }
@@ -488,44 +468,29 @@ GET /api/v1/features/{featureId}/dependency-graph
 
 ```json
 {
-  "templates": [
+  "items": [
     {
-      "id": "template-api-crud",
-      "name": "CRUD API实现",
-      "description": "实现标准的增删改查API",
+      "id": "template-uuid",
+      "key": "api-endpoint",
+      "name": "API 接口实现",
+      "category": "api",
+      "description": "实现单个 API 接口，包括参数校验、业务逻辑与错误处理",
+      "goalTemplate": "实现接口 {method} {endpoint}",
+      "boundaryTemplate": {
+        "inScope": ["{endpoint} 接口实现", "参数校验与错误处理"],
+        "outOfScope": ["前端页面", "历史数据迁移"]
+      },
+      "completionCriteriaTemplate": ["接口通过全部必测用例", "通过代码评审"],
       "impactAreaTemplate": [
-        { "type": "api", "resource": "{endpoint}", "operation": "create" },
-        { "type": "class", "resource": "{entity}Controller", "operation": "create" },
-        { "type": "class", "resource": "{entity}Service", "operation": "create" }
+        { "areaType": "api", "areaKey": "{method}:{endpoint}", "changeType": "create" },
+        { "areaType": "class", "areaKey": "{entity}Controller", "changeType": "create" }
       ],
-      "testCaseTemplate": [
-        "测试创建成功",
-        "测试创建参数校验",
-        "测试查询分页",
-        "测试更新",
-        "测试删除"
-      ],
-      "estimatedComplexity": "simple",
       "estimatedHours": 4
-    },
-    {
-      "id": "template-integration",
-      "name": "外部系统集成",
-      "description": "集成第三方服务或内部系统",
-      "impactAreaTemplate": [
-        { "type": "class", "resource": "{system}Client", "operation": "create" },
-        { "type": "config", "resource": "application.yml", "operation": "modify" }
-      ],
-      "testCaseTemplate": [
-        "测试正常调用",
-        "测试超时处理",
-        "测试重试机制",
-        "测试降级策略"
-      ],
-      "estimatedComplexity": "medium",
-      "estimatedHours": 6
     }
-  ]
+  ],
+  "total": 3,
+  "page": 1,
+  "pageSize": 20
 }
 ```
 
@@ -536,7 +501,7 @@ POST /api/v1/tasks/from-template
 Content-Type: application/json
 
 {
-  "templateId": "template-api-crud",
+  "templateId": "api-endpoint",
   "featureId": "feat-001",
   "variables": {
     "endpoint": "/api/coupon",
@@ -545,7 +510,9 @@ Content-Type: application/json
 }
 ```
 
-自动生成任务描述和影响范围。
+模板端点是单 Feature 快速起草入口，只有 Requirement design 当前批准后可调用。它不会替代完整 split
+契约：多 Feature Task 应在 draft 状态通过 `PATCH /tasks/{id}` 原子替换 `featureIds`；提交 split 评审前还要
+补齐 `testRequirements`、安全可写 path 和 Contract Baseline。
 
 ## 7. 智能任务推荐
 
@@ -672,57 +639,17 @@ POST /api/v1/features/{featureId}/validate-split
 }
 ```
 
-## 9. Agent工作流集成
+## 9. Agent 工作流集成
 
 ### 9.1 拆分工作流
 
-```python
-# Step 1: Agent查看设计文档
-design = client.get(f"/api/v1/design-docs/{design_id}")
-
-# Step 2: 请求拆分建议
-suggestions = client.post(
-    f"/api/v1/design-docs/{design_id}/suggest-split",
-    json={"strategy": "auto"}
-).json()
-
-# Step 3: Agent与人类确认拆分方案
-print("建议拆分为以下任务:")
-for i, task in enumerate(suggestions["strategies"][0]["suggestions"]):
-    print(f"{i+1}. {task['taskName']} (复杂度: {task['estimatedComplexity']})")
-
-confirmed = input("是否确认此拆分方案? (y/n): ")
-
-# Step 4: 批量创建任务 (goal / boundary / completionCriteria 为任务契约必填字段, 与 02 号领域模型对齐)
-if confirmed == 'y':
-    for suggestion in suggestions["strategies"][0]["suggestions"]:
-        task = client.post("/api/v1/tasks", json={
-            "featureId": feature_id,
-            "title": suggestion["taskName"],
-            "description": suggestion["description"],
-            "goal": suggestion["description"],
-            "boundary": {
-                "inScope": [area["resource"] for area in suggestion["impactAreas"]],
-                "outOfScope": []
-            },
-            "completionCriteria": [
-                "实现代码通过全部关联测试用例",
-                "通过代码评审"
-            ],
-            "impactAreas": suggestion["impactAreas"]
-        }).json()
-        print(f"已创建任务: {task['id']}")
-        
-# Step 5: 验证拆分质量
-validation = client.post(
-    f"/api/v1/features/{feature_id}/validate-split"
-).json()
-
-if validation["issues"]:
-    print("发现以下问题:")
-    for issue in validation["issues"]:
-        print(f"- {issue['message']}")
-```
+1. 确认 Requirement `split` Gate，并领取 `assignmentKind=requirement_split` 的唯一执行工作；
+2. 读取当前 design snapshot、Feature、冻结 Contract Baseline 和仓库 code map；
+3. 调用 `suggest-split`。若返回 `WORKFLOW_STAGE_EVIDENCE_INCOMPLETE`，回到原 design 节点补证据；
+4. 对每个建议显式选择 `featureIds`，补齐 path、Baseline、完成标准和 `testRequirements` 后创建 Task；
+5. 用真实 Task id 建立依赖，并对每个被覆盖 Feature 运行 `validate-split`；
+6. 所有 Feature 有覆盖且每个 Task 契约完整后，提交唯一 Requirement split ReviewRound；
+7. 只有 split 当前批准后，Task 才进入 `ready` 并首次派生代码编写节点。
 
 ## 10. 数据库扩展
 

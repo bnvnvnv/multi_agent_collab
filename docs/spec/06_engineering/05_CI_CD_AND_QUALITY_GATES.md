@@ -1,8 +1,8 @@
 # CI/CD 与质量门禁
 
-> 版本：v0.3
+> 版本：v0.4
 >
-> 实现基线：Phase 5-J
+> 实现基线：Phase 17
 
 ## 1. 目标与边界
 
@@ -23,7 +23,7 @@
 | Required check | 运行环境 | 精确命令 | 阻断条件 |
 | --- | --- | --- | --- |
 | `backend` | Node.js 22 + PostgreSQL 16 | `npm ci`、`npm run typecheck`、`npm test`（目录 `backend`） | 依赖安装、类型检查或任一后端测试失败 |
-| `openapi` | Node.js 22 | 根目录 `npm run check:docs`，后端 `npm ci`，根目录 `npm run check:openapi` | 文档 manifest/checksum 漂移；运行时路由、OpenAPI path、`operationId` 不一一对应；或计数不是 `runtime=156, documented=156, operationIds=156` |
+| `openapi` | Node.js 22 | 根目录 `npm run check:docs`，后端 `npm ci`，根目录 `npm run check:openapi` | 文档 manifest/checksum 漂移；运行时路由、OpenAPI path、`operationId` 不一一对应；或计数不是 `runtime=168, documented=168, operationIds=168` |
 | `frontend` | Node.js 22 | `npm ci`、`npm test`、`npm run typecheck`、`npm run build`（目录 `frontend`） | 单测、类型检查、Vite 构建或 bundle budget 失败 |
 | `api-e2e` | Node.js 22 + PostgreSQL 16 | 后端和 E2E 分别 `npm ci`，E2E 目录执行 `npm run typecheck`、`npm test` | E2E harness 类型错误或任一 API 集成场景失败 |
 | `browser` | Node.js 22 + PostgreSQL 16 + Chromium | 三个工作区分别 `npm ci`，`npx playwright install --with-deps chromium`，`npm run test:browser -- --workers=1` | 任一浏览器流程、响应式 UI 或 axe serious/critical 门禁失败 |
@@ -46,7 +46,7 @@
 4. 输出精确包含：
 
 ```text
-OpenAPI route coverage passed: runtime=156, documented=156, operationIds=156
+OpenAPI route coverage passed: runtime=168, documented=168, operationIds=168
 ```
 
 前三项保证双向一致，固定计数额外防止“同时删除实现和文档”绕过门禁。任何有意增删路由的变更必须同步更新实现、OpenAPI、工作流固定值和本文件中的批准基线。
@@ -70,14 +70,16 @@ Service health check 始终探测维护库 `postgres`。测试库名不得使用
 
 `frontend` 依次执行测试、独立类型检查和构建。`frontend/package.json` 的 `build` 已串联 `npm run budget`，因此预算超限与编译失败具有相同的阻断级别，不能通过跳过独立步骤绕过。
 
-`browser` 串行执行全部 `*.pw.spec.ts`，当前包括：
+`browser` 串行执行全部 `*.pw.spec.ts`，当前共 4 个 spec 文件、5 个测试：
 
 - `collaboration.pw.spec.ts`；
 - `planning.pw.spec.ts`；
 - `canvas-scale.pw.spec.ts`；
-- `ui-quality.pw.spec.ts`。
+- `ui-quality.pw.spec.ts`（严格前序派生和桌面/移动质量 2 个测试）。
 
-`--workers=1` 与 Playwright 配置共同保证共享浏览器数据库上的确定性。UI 质量场景覆盖 desktop/mobile viewport、横向溢出、键盘焦点、画布/抽屉布局及 axe serious/critical 违规；Chromium 及系统依赖通过 Playwright 官方安装命令准备。
+`--workers=1` 与 Playwright 配置共同保证共享浏览器数据库上的确定性。UI 质量场景覆盖严格六阶段派生、
+原节点返工、desktop/mobile viewport、横向溢出、键盘焦点、画布/抽屉布局及 axe serious/critical 违规；
+Chromium 及系统依赖通过 Playwright 官方安装命令准备。
 
 ## 6. 依赖缓存与制品
 
@@ -124,7 +126,7 @@ GitHub 的 secret scanning、push protection、依赖更新与最小权限设置
 
 1. PR 的八个门禁全部通过并按分支保护合并；
 2. `main` 上同一 SHA 的八个门禁再次通过，形成发布候选；
-3. staging 部署该 SHA 对应的不可变制品，先执行迁移，再执行 health/readiness 与核心 smoke；
+3. staging 部署该 SHA 对应的不可变制品；不兼容迁移先摘除旧写副本，再执行迁移、health/readiness 与核心 smoke；
 4. production 晋级需要人工批准、可验证备份、迁移计划和回滚责任人；
 5. production 部署后再次执行 health/readiness 与核心 smoke，结果写入发布记录。
 

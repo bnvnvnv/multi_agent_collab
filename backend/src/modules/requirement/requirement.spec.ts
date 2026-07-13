@@ -55,14 +55,18 @@ describe('需求：CRUD、版本与评审链路', () => {
     expect(stale.body.code).toBe('VERSION_CONFLICT');
   });
 
-  it('submit-review 创建 Revision 评审轮次；评论不闭轮，批准后推进状态；自评审 403', async () => {
+  it('analysis stage submit-review 创建 Revision 评审轮次；评论不闭轮，批准后推进状态；自评审 403', async () => {
     const r = await createRequirement(app, projectId, '待评审需求');
-    const submitted = await request(app).post(`/api/v1/requirements/${r.id}/submit-review`).set(DEV_AUTH);
-    expect(submitted.status).toBe(200);
-    expect(submitted.body.status).toBe('submitted_for_review');
+    const submitted = await request(app)
+      .post(`/api/v1/requirements/${r.id}/stages/analysis/submit-review`)
+      .set(DEV_AUTH)
+      .send({});
+    expect(submitted.status).toBe(201);
+    expect(submitted.body).toMatchObject({ scopeType: 'requirement', scopeId: r.id, stage: 'analysis' });
     expect(submitted.body.reviewRound).toEqual(expect.objectContaining({
       targetType: 'requirement',
       targetId: r.id,
+      targetStage: null,
       revisionNumber: 1,
       roundNumber: 1,
       status: 'open',
@@ -103,6 +107,12 @@ describe('需求：CRUD、版本与评审链路', () => {
       .query({ targetType: 'requirement', targetId: r.id })
       .set(DEV_AUTH);
     expect(noCurrent.status).toBe(409);
+  });
+
+  it('已删除不绑定阶段执行占用的旧 Requirement submit-review 路由', async () => {
+    const r = await createRequirement(app, projectId, '旧评审入口不可用');
+    const res = await request(app).post(`/api/v1/requirements/${r.id}/submit-review`).set(DEV_AUTH);
+    expect(res.status).toBe(404);
   });
 
   it('已删除绕过评审轮次的 direct approve 路由', async () => {

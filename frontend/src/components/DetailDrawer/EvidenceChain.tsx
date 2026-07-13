@@ -20,6 +20,29 @@ const ISSUE_SOURCE_LABELS: Record<string, string> = {
   review: '评审打回', test_run: '测试失败', ci_run: 'CI 失败',
   conflict: '冲突', escalation: '自动升级', manual: '人工创建',
 };
+const STAGE_LABELS: Record<string, string> = {
+  development: '代码编写',
+  verification: '测试',
+  acceptance: '验收',
+};
+
+export function taskStageReviews(reviews: Review[], taskId: string): Review[] {
+  return reviews.filter((review) => (
+    review.targetType === 'task' && review.targetId === taskId && Boolean(review.targetStage)
+  ));
+}
+
+export function hasApprovedDevelopmentReview(
+  taskId: string,
+  reviews: Review[],
+): boolean {
+  return reviews.some((review) => (
+    review.status === 'approved'
+    && review.targetType === 'task'
+    && review.targetId === taskId
+    && review.targetStage === 'development'
+  ));
+}
 
 export default function EvidenceChain({ taskId, taskStatus }: { taskId: string; taskStatus?: string }) {
   const openDrawer = useCanvasStore((s) => s.openDrawer);
@@ -40,7 +63,7 @@ export default function EvidenceChain({ taskId, taskStatus }: { taskId: string; 
   const reviews = useQuery({
     queryKey: ['task-related', taskId, 'all-reviews'],
     queryFn: async () => {
-      const taskReviews = await api.listReviews('task', taskId);
+      const taskReviews = await api.listReviews('task', taskId, 100);
       const csList = await api.listChangesets(taskId, 10);
       const nested = await Promise.all(csList.items.map((cs) => api.listReviews('changeset', cs.id)));
       return [...taskReviews.items, ...nested.flatMap((n) => n.items)];
@@ -54,13 +77,20 @@ export default function EvidenceChain({ taskId, taskStatus }: { taskId: string; 
   const csItems = changesets.data?.items ?? [];
   const runItems = runs.data?.items ?? [];
   const reviewItems = reviews.data ?? [];
+  const stageReviews = taskStageReviews(reviewItems, taskId);
   const issueItems = issues.data?.items ?? [];
   const active = csItems.find((c) => c.status !== 'superseded');
 
   return (
     <>
       {taskStatus === 'done' && (
-        <DoneBasis active={active} runs={runItems} reviews={reviewItems} openIssues={issueItems.filter((i) => !ISSUE_SETTLED.has(i.status)).length} />
+        <DoneBasis
+          taskId={taskId}
+          active={active}
+          runs={runItems}
+          reviews={reviewItems}
+          openIssues={issueItems.filter((i) => !ISSUE_SETTLED.has(i.status)).length}
+        />
       )}
 
       {csItems.length === 0 && <div className="drawer__hint">尚未提交变更集——证据链从第一次提交开始生长</div>}
@@ -73,6 +103,33 @@ export default function EvidenceChain({ taskId, taskStatus }: { taskId: string; 
           reviews={reviewItems.filter((r) => r.targetType === 'changeset' && r.targetId === cs.id)}
         />
       ))}
+
+      <section className="drawer__section">
+        <h4>阶段对抗审核（{stageReviews.length}）</h4>
+        {stageReviews.length === 0 && <div className="drawer__hint">尚无阶段审核结论</div>}
+        <ul className="drawer__related-list">
+          {stageReviews.map((review) => (
+            <li key={review.id}>
+              <button
+                className={`drawer__related-item${statusTone(review.status) === 'red' ? ' is-red' : ''}`}
+                onClick={() => openDrawer({
+                  entityType: 'review',
+                  entityId: review.id,
+                  label: `${STAGE_LABELS[String(review.targetStage)] ?? String(review.targetStage)}审核`,
+                  status: review.status,
+                  taskId,
+                })}
+              >
+                <StatusBadge status={review.status} size="small" />
+                <span className="drawer__related-title">
+                  {STAGE_LABELS[String(review.targetStage)] ?? String(review.targetStage)} · {review.comments || statusLabel(review.status)}
+                </span>
+                {review.createdAt && <span className="drawer__related-time">{formatRelative(review.createdAt)}</span>}
+              </button>
+            </li>
+          ))}
+        </ul>
+      </section>
 
       <section className="drawer__section">
         <h4>关联问题（{issueItems.length}）</h4>
@@ -100,14 +157,14 @@ export default function EvidenceChain({ taskId, taskStatus }: { taskId: string; 
 
 /** done 任务的完成依据摘要（前端按同批查询汇总，与服务端 complete 裁决同口径） */
 function DoneBasis({
-  active, runs, reviews, openIssues,
-}: { active?: ChangeSet; runs: TestRun[]; reviews: Review[]; openIssues: number }) {
-  const approved = active?.reviewStatus === 'approved' || reviews.some((r) => r.status === 'approved');
+  taskId, active, runs, reviews, openIssues,
+}: { taskId: string; active?: ChangeSet; runs: TestRun[]; reviews: Review[]; openIssues: number }) {
+  const approved = hasApprovedDevelopmentReview(taskId, reviews);
   const activeRuns = runs.filter((r) => r.changesetId === active?.id);
   const passedRuns = activeRuns.filter((r) => r.status === 'passed').length;
   const checks: Array<{ ok: boolean; text: string }> = [
     { ok: !!active, text: active ? `有效变更集 CS-${active.seq ?? '?'}（${active.branch ?? '未记录分支'}）` : '缺少有效变更集' },
-    { ok: approved, text: approved ? '代码评审已通过' : '未找到通过的评审记录' },
+    { ok: approved, text: approved ? '代码编写审核已通过' : '未找到通过的代码编写审核' },
     { ok: passedRuns > 0, text: `测试执行通过 ${passedRuns} 条` },
     { ok: openIssues === 0, text: openIssues === 0 ? '关联问题已全部了结' : `仍有 ${openIssues} 个未了结问题` },
   ];
@@ -123,7 +180,7 @@ function DoneBasis({
   );
 }
 
-/** 单个变更集的证据分组：commits → CI → 测试 → 评审 */
+/** 单个变更集的证据分组：commits → CI → 测试 → 历史兼容评审。 */
 function ChangesetGroup({ cs, taskId, runs, reviews }: { cs: ChangeSet; taskId: string; runs: TestRun[]; reviews: Review[] }) {
   const openDrawer = useCanvasStore((s) => s.openDrawer);
   const superseded = cs.status === 'superseded';
@@ -189,13 +246,13 @@ function ChangesetGroup({ cs, taskId, runs, reviews }: { cs: ChangeSet; taskId: 
 
       {reviews.length > 0 && (
         <div className="evi-line evi-line--col">
-          <span className="evi-line__k">评审结论（{reviews.length}）</span>
+          <span className="evi-line__k">历史兼容评审（{reviews.length}）</span>
           <ul className="drawer__related-list">
             {reviews.map((rv) => (
               <li key={rv.id}>
                 <button
                   className={`drawer__related-item${statusTone(rv.status) === 'red' ? ' is-red' : ''}`}
-                  onClick={() => openDrawer({ entityType: 'review', entityId: rv.id, label: `评审`, status: rv.status, taskId })}
+                  onClick={() => openDrawer({ entityType: 'review', entityId: rv.id, label: '历史 ChangeSet 评审', status: rv.status, taskId })}
                 >
                   <StatusBadge status={rv.status} size="small" />
                   <span className="drawer__related-title">{rv.comments || statusLabel(rv.status)}</span>

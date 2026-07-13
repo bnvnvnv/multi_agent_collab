@@ -17,8 +17,7 @@ import * as api from '../../api/client';
 import type {
   CanvasData,
   CanvasDesignGateSummary,
-  FeatureReviewStage,
-  FeatureStageReviewSummaryResponse,
+  Feature,
   Issue,
   IssueEvidenceRef,
   ListResponse,
@@ -26,6 +25,10 @@ import type {
   ReviewRound,
   Task,
   TestRun,
+  WorkflowReviewStage,
+  WorkflowScopeType,
+  WorkflowStageSubmissionEvidence,
+  WorkflowStageReviewSummaryResponse,
 } from '../../api/types';
 import { useFocusContainment } from '../../hooks/useFocusContainment';
 import {
@@ -39,9 +42,12 @@ import { toast, toastApiError } from '../../state/ui';
 import { statusLabel, statusTone } from '../../utils/status';
 import { entityRef } from '../../utils/refs';
 import {
-  featureReviewStageLabel,
   stageReviewActionMode,
   stageReviewPresentation,
+  workflowStageReviewState,
+  workflowStageReviewStateLabel,
+  workflowReviewStageForScope,
+  workflowReviewStageLabel,
 } from '../../utils/stageReview';
 import { formatRelative } from '../../utils/time';
 import { entityLabel } from '../Canvas/canvasMapping';
@@ -53,6 +59,16 @@ import TimelinePanel from '../Timeline/TimelinePanel';
 import ActionBar from './ActionBar';
 import EvidenceChain from './EvidenceChain';
 import MarkdownEditor from './MarkdownEditor';
+import {
+  shouldDefaultTaskToEvidence,
+  WorkflowStageEvidencePanel,
+  WorkflowStageIssuesPanel,
+  WorkflowStageTabContent,
+  WorkflowStageTabs,
+  WorkflowStageWorkItemsPanel,
+  workflowDrawerTabFromTaskTab,
+  type WorkflowDrawerTab,
+} from './WorkflowStageTabs';
 
 const NO_EDITORS: DocumentEditorPresence[] = [];
 
@@ -66,14 +82,20 @@ export interface DetailDrawerProps {
   fallbackStatus?: string;
   /** 关联任务 id（test_run/review/changeset 经任务列表接口取单条） */
   taskId?: string;
-  /** synthetic 阶段节点对应的真实 Feature 子资源。 */
-  featureId?: string;
-  reviewStage?: FeatureReviewStage;
-  /** 需求根节点内折叠的逐功能点方案 Gate。 */
-  designGates?: CanvasDesignGateSummary[];
+  /** Requirement/Task 六阶段评审上下文。 */
+  workflowStage?: WorkflowReviewStage;
+  /** 需求设计阶段的功能点、设计文档和契约产物摘要。 */
+  designArtifacts?: CanvasDesignGateSummary[];
   /** 从功能点工作项列表进入时默认打开完整证据链。 */
   initialTaskTab?: DrawerTaskTab;
   onClose: () => void;
+}
+
+export function workflowDrawerReviewState(
+  review: WorkflowStageReviewSummaryResponse['review'] | undefined,
+  underlyingStatus: string | null | undefined,
+) {
+  return workflowStageReviewState(review, underlyingStatus);
 }
 
 /** 状态行说明（P0-7 定位声明） */
@@ -163,7 +185,8 @@ export function evidenceBlockerDetails(blocker: { details?: Record<string, unkno
   ];
 }
 
-export function FeatureStageReviewPanel({
+export function WorkflowStageReviewPanel({
+  scopeType,
   stage,
   data,
   loading = false,
@@ -174,12 +197,15 @@ export function FeatureStageReviewPanel({
   openRoundError,
   onRetryOpenRound,
   actionPending = false,
+  currentVersion,
+  onEditAnalysis,
   onSubmitReview,
   onApprove,
   onRequestChanges,
 }: {
-  stage: FeatureReviewStage;
-  data?: FeatureStageReviewSummaryResponse;
+  scopeType: WorkflowScopeType;
+  stage: WorkflowReviewStage;
+  data?: WorkflowStageReviewSummaryResponse;
   loading?: boolean;
   error?: Error | null;
   onRetry?: () => void;
@@ -188,23 +214,39 @@ export function FeatureStageReviewPanel({
   openRoundError?: Error | null;
   onRetryOpenRound?: () => void;
   actionPending?: boolean;
-  onSubmitReview?: () => void;
+  currentVersion?: number;
+  onEditAnalysis?: () => void;
+  onSubmitReview?: (evidence: WorkflowStageSubmissionEvidence) => void;
   onApprove?: () => void;
   onRequestChanges?: (comments: string) => void;
 }) {
-  const label = featureReviewStageLabel(stage) ?? stage;
+  const label = workflowReviewStageLabel(stage);
   const presentation = stageReviewPresentation(data?.review);
   const review = data?.review;
+  const reviewState = workflowStageReviewState(review);
   const actionMode = stageReviewActionMode(review);
   const [rejecting, setRejecting] = useState(false);
   const [comments, setComments] = useState('');
+  const [completionSummary, setCompletionSummary] = useState('');
+  const isResubmission = actionMode === 'submit' && (review?.rounds ?? 0) > 0;
+  const analysisRevisionUpdated = stage === 'analysis'
+    && currentVersion != null
+    && review?.revisionNumber != null
+    && currentVersion > review.revisionNumber;
+  const analysisMustBeEdited = isResubmission && stage === 'analysis' && !analysisRevisionUpdated;
+  const remediationSummaryRequired = isResubmission && stage !== 'analysis';
 
   useEffect(() => {
     setRejecting(false);
     setComments('');
+    setCompletionSummary('');
   }, [review?.latestRound, review?.effectiveStatus]);
   return (
-    <section className="drawer__section stage-review" data-review-validity={presentation.validity}>
+    <section
+      className="drawer__section stage-review"
+      data-review-validity={presentation.validity}
+      data-review-scope={scopeType}
+    >
       <div className="drawer__section-head">
         <h4>阶段对抗评审 · {label}</h4>
         {review && <span className="drawer__meta-item num">共 {review.rounds} 轮</span>}
@@ -220,7 +262,7 @@ export function FeatureStageReviewPanel({
         <>
           <div className="drawer__kv">
             {presentation.status
-              ? <StatusBadge status={presentation.status} />
+              ? <StatusBadge status={reviewState} label={workflowStageReviewStateLabel(reviewState)} />
               : <span className="drawer__meta-item">尚未提交评审</span>}
             {review.latestRound != null && <span className="drawer__meta-item num">最新第 {review.latestRound} 轮</span>}
             {review.revisionNumber != null && <span className="drawer__meta-item num">Revision v{review.revisionNumber}</span>}
@@ -249,7 +291,7 @@ export function FeatureStageReviewPanel({
               </ul>
             )}
           </div>
-          <div className="drawer__summary" data-testid="feature-stage-evidence-gate">
+          <div className="drawer__summary" data-testid="workflow-stage-evidence-gate">
             <strong>{data.evidenceGate.allowed ? '当前事实证据已满足' : '当前事实证据未满足'}</strong>
             {!data.evidenceGate.allowed && data.evidenceGate.blockers.length > 0 && (
               <ul className="drawer__list">
@@ -264,15 +306,48 @@ export function FeatureStageReviewPanel({
               </ul>
             )}
           </div>
-          {actionMode === 'submit' && onSubmitReview && (
+          {analysisMustBeEdited && (
+            <div className="drawer__actions-form" data-testid="analysis-revision-required">
+              <p className="drawer__actions-hint">
+                需求分析被打回或已失效，请先编辑 Requirement 形成新版本，再提交原节点复审。
+              </p>
+              {onEditAnalysis && (
+                <div className="drawer__actions-row">
+                  <button type="button" className="btn btn--sm btn--primary" onClick={onEditAnalysis}>
+                    编辑需求分析
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          {actionMode === 'submit' && onSubmitReview && !analysisMustBeEdited && (
             <div className="drawer__actions-form">
+              {remediationSummaryRequired && (
+                <label className="drawer__actions-field">
+                  <span>整改完成说明</span>
+                  <textarea
+                    className="input drawer__actions-textarea"
+                    data-testid="workflow-stage-remediation-summary"
+                    aria-label="整改完成说明"
+                    value={completionSummary}
+                    disabled={actionPending}
+                    maxLength={20_000}
+                    onChange={(event) => setCompletionSummary(event.target.value)}
+                  />
+                </label>
+              )}
               <div className="drawer__actions-row">
                 <button
                   type="button"
                   className="btn btn--sm btn--primary"
-                  data-testid="feature-stage-review-submit"
+                  data-testid="workflow-stage-review-submit"
                   aria-label="提交阶段评审"
-                  disabled={actionPending || !data.entryGate.allowed || !data.evidenceGate.allowed}
+                  disabled={
+                    actionPending
+                    || !data.entryGate.allowed
+                    || !data.evidenceGate.allowed
+                    || (remediationSummaryRequired && completionSummary.trim().length === 0)
+                  }
                   title={
                     !data.entryGate.allowed
                       ? '前序门禁未满足'
@@ -280,7 +355,11 @@ export function FeatureStageReviewPanel({
                         ? '当前事实证据未满足'
                         : undefined
                   }
-                  onClick={onSubmitReview}
+                  onClick={() => onSubmitReview(
+                    remediationSummaryRequired
+                      ? { completionSummary: completionSummary.trim() }
+                      : {},
+                  )}
                 >
                   {review.rounds > 0 ? '提交下一轮评审' : '提交阶段评审'}
                 </button>
@@ -312,7 +391,7 @@ export function FeatureStageReviewPanel({
                       <button
                         type="button"
                         className="btn btn--sm btn--primary"
-                        data-testid="feature-stage-review-approve"
+                        data-testid="workflow-stage-review-approve"
                         disabled={actionPending}
                         onClick={onApprove}
                       >
@@ -323,7 +402,7 @@ export function FeatureStageReviewPanel({
                       <button
                         type="button"
                         className="btn btn--sm btn--danger"
-                        data-testid="feature-stage-review-reject"
+                        data-testid="workflow-stage-review-reject"
                         aria-expanded={rejecting}
                         disabled={actionPending}
                         onClick={() => setRejecting((value) => !value)}
@@ -338,7 +417,7 @@ export function FeatureStageReviewPanel({
                         <span>打回意见</span>
                         <textarea
                           className="input drawer__actions-textarea"
-                          data-testid="feature-stage-review-comments"
+                          data-testid="workflow-stage-review-comments"
                           aria-label="评审打回意见"
                           value={comments}
                           disabled={actionPending}
@@ -350,7 +429,7 @@ export function FeatureStageReviewPanel({
                         <button
                           type="button"
                           className="btn btn--sm btn--danger"
-                          data-testid="feature-stage-review-confirm-reject"
+                          data-testid="workflow-stage-review-confirm-reject"
                           disabled={actionPending || comments.trim().length === 0}
                           onClick={() => onRequestChanges(comments.trim())}
                         >
@@ -529,16 +608,101 @@ function BoundaryView({ boundary }: { boundary: Record<string, unknown> }) {
   );
 }
 
-/* ---------------------- 需求方案 Gate / 功能点工作项 ---------------------- */
+/* ---------------------- 任务契约 / 需求设计产物 ---------------------- */
 
-export function designGateDrawerTarget(gate: CanvasDesignGateSummary): DrawerTarget {
+export type TaskContractDetail = Task & {
+  featureIds?: string[];
+  requirementIds?: string[];
+};
+
+function stringItems(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
+}
+
+export function TaskContractFacts({
+  task,
+  features,
+}: {
+  task: TaskContractDetail;
+  features: Feature[];
+}) {
+  const featureById = new Map(features.map((feature) => [feature.id, feature]));
+  const featureIds = [...new Set(task.featureIds ?? [])];
+  const acceptanceCriteria = stringItems(task.completionCriteria);
+  const testRequirements = stringItems(task.testRequirements);
+  return (
+    <div className="task-contract-facts" data-testid={`task-contract-facts-${task.id}`}>
+      <section className="drawer__section">
+        <h4>覆盖功能点（{featureIds.length}）</h4>
+        {featureIds.length > 0 ? (
+          <ul className="drawer__list">
+            {featureIds.map((featureId) => {
+              const feature = featureById.get(featureId);
+              return (
+                <li key={featureId}>
+                  {feature && <RefBadge entityType="feature" seq={feature.seq} />}
+                  {' '}{feature?.title ?? featureId}
+                </li>
+              );
+            })}
+          </ul>
+        ) : <p className="drawer__hint">未声明覆盖功能点</p>}
+      </section>
+      <section className="drawer__section">
+        <h4>验收标准</h4>
+        {acceptanceCriteria.length > 0 ? (
+          <ul className="drawer__list">
+            {acceptanceCriteria.map((criterion, index) => <li key={index}>{criterion}</li>)}
+          </ul>
+        ) : <p className="drawer__hint">未声明验收标准</p>}
+      </section>
+      <section className="drawer__section">
+        <h4>测试要求</h4>
+        {testRequirements.length > 0 ? (
+          <ul className="drawer__list">
+            {testRequirements.map((requirement, index) => <li key={index}>{requirement}</li>)}
+          </ul>
+        ) : <p className="drawer__hint">未声明测试要求</p>}
+      </section>
+    </div>
+  );
+}
+
+export function RequirementSplitTaskContracts({
+  tasks,
+  features,
+}: {
+  tasks: TaskContractDetail[];
+  features: Feature[];
+}) {
+  return (
+    <section className="drawer__section" data-testid="requirement-split-task-contracts">
+      <h4>任务拆分产物（{tasks.length} 个开发任务）</h4>
+      {tasks.length === 0 ? <p className="drawer__hint">尚未拆分开发任务</p> : (
+        <ul className="drawer__related-list">
+          {tasks.map((task) => (
+            <li key={task.id}>
+              <article className="drawer__evidence-entry">
+                <div className="drawer__section-head">
+                  <h4><RefBadge entityType="task" seq={task.seq} /> {task.title}</h4>
+                  <StatusBadge status={task.status} size="small" />
+                </div>
+                <TaskContractFacts task={task} features={features} />
+              </article>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+export function designArtifactDrawerTarget(artifact: CanvasDesignGateSummary): DrawerTarget {
   return {
     entityType: 'feature',
-    entityId: gate.featureId,
-    featureId: gate.featureId,
-    reviewStage: 'design',
-    label: gate.featureTitle,
-    status: gate.status,
+    entityId: artifact.featureId,
+    label: artifact.featureTitle,
+    status: artifact.status,
   };
 }
 
@@ -554,6 +718,48 @@ export function taskEvidenceDrawerTarget(task: Task): DrawerTarget {
 }
 
 export const FEATURE_WORK_ITEM_PAGE_SIZE = 100;
+
+async function loadTaskSummaries(
+  projectId: string,
+  filters: { requirementId?: string; featureId?: string },
+): Promise<Task[]> {
+  const summaries = new Map<string, Task>();
+  let page = 1;
+  let total = 0;
+  do {
+    const response = await api.listTasks(projectId, {
+      ...filters,
+      page,
+      pageSize: FEATURE_WORK_ITEM_PAGE_SIZE,
+    });
+    total = Math.max(total, response.total);
+    for (const task of response.items) summaries.set(task.id, task);
+    if (response.items.length === 0 || summaries.size >= total) break;
+    page += 1;
+  } while (page <= Math.ceil(total / FEATURE_WORK_ITEM_PAGE_SIZE) + 1);
+
+  return [...summaries.values()];
+}
+
+async function loadRequirementTaskContracts(
+  projectId: string,
+  requirementId: string,
+): Promise<TaskContractDetail[]> {
+  const [directTasks, requirementFeatures] = await Promise.all([
+    loadTaskSummaries(projectId, { requirementId }),
+    api.listFeatures(projectId, requirementId),
+  ]);
+  const featureTaskGroups = await Promise.all(
+    requirementFeatures.items.map((feature) => loadTaskSummaries(projectId, { featureId: feature.id })),
+  );
+  const summaries = new Map(
+    [...directTasks, ...featureTaskGroups.flat()].map((task) => [task.id, task]),
+  );
+
+  return Promise.all([...summaries.keys()].map(async (id) => (
+    await api.getTask(id) as TaskContractDetail
+  )));
+}
 
 export function nextFeatureWorkItemPage(
   lastPage: ListResponse<Task>,
@@ -577,52 +783,52 @@ export function featureWorkItemSnapshotTotal(pages: Array<ListResponse<Task>>, l
   return Math.max(loaded, pages[0]?.total ?? 0);
 }
 
-export function requirementDesignGatesFromCanvas(
+export function requirementDesignArtifactsFromCanvas(
   canvas: CanvasData | undefined,
   requirementId: string,
 ): CanvasDesignGateSummary[] | undefined {
-  return canvas?.nodes.find((node) => (
+  const nodes = canvas?.nodes ?? [];
+  const designNode = nodes.find((node) => {
+    const target = node.detailTarget ?? node.workflow?.detailTarget;
+    const phase = node.phase ?? node.workflow?.phase;
+    return phase === 'design'
+      && api.normalizeEntityType(target?.entityType ?? '') === 'requirement'
+      && target?.entityId === requirementId;
+  });
+  if (designNode?.workflow?.designGates) return designNode.workflow.designGates;
+  return nodes.find((node) => (
     api.normalizeEntityType(node.entityType) === 'requirement'
     && node.entityId === requirementId
   ))?.workflow?.designGates;
 }
 
-export function RequirementDesignGateList({
-  gates,
+export function RequirementDesignArtifactList({
+  artifacts,
   onOpenFeature,
 }: {
-  gates: CanvasDesignGateSummary[];
-  onOpenFeature: (gate: CanvasDesignGateSummary) => void;
+  artifacts: CanvasDesignGateSummary[];
+  onOpenFeature: (artifact: CanvasDesignGateSummary) => void;
 }) {
-  if (gates.length === 0) return null;
+  if (artifacts.length === 0) return null;
   return (
-    <section className="drawer__section" data-testid="requirement-design-gates">
-      <h4>功能点方案 Gate（{gates.length}）</h4>
+    <section className="drawer__section" data-testid="requirement-design-artifacts">
+      <h4>需求设计产物（{artifacts.length} 个功能点）</h4>
       <ul className="drawer__related-list">
-        {gates.map((gate) => {
-          const presentation = stageReviewPresentation(gate.review);
-          const reviewStatus = presentation.status ?? gate.status ?? 'draft';
-          const round = gate.review.latestRound ?? gate.review.rounds;
-          const issues = gate.issues ?? [];
-          const firstIssueRef = issues[0]
-            ? entityRef('issue', issues[0].seq) ?? issues[0].id.slice(0, 8)
-            : null;
-          const issueRefs = issues.map((issue) => entityRef('issue', issue.seq) ?? issue.id).join('、');
+        {artifacts.map((artifact) => {
+          const ready = artifact.designs > 0 && artifact.contracts > 0;
           return (
-            <li key={gate.featureId}>
+            <li key={artifact.featureId}>
               <button
                 type="button"
-                className={`drawer__related-item${statusTone(reviewStatus) === 'red' ? ' is-red' : ''}`}
-                aria-label={`打开${gate.featureTitle}的方案设计评审`}
-                title={`${presentation.title}${issueRefs ? `；关联问题：${issueRefs}` : ''}`}
-                onClick={() => onOpenFeature(gate)}
+                className="drawer__related-item"
+                aria-label={`打开${artifact.featureTitle}的功能点详情`}
+                title={`${artifact.featureTitle}：设计文档 ${artifact.designs}，契约 ${artifact.contracts}`}
+                onClick={() => onOpenFeature(artifact)}
               >
-                <RefBadge entityType="feature" seq={gate.featureSeq} />
-                <StatusBadge status={reviewStatus} size="small" />
-                <span className="drawer__related-title">{gate.featureTitle}</span>
+                <RefBadge entityType="feature" seq={artifact.featureSeq} />
+                <span className="drawer__related-title">{artifact.featureTitle}</span>
                 <span className="drawer__related-time">
-                  {round > 0 ? `第 ${round} 轮` : '未发起'} · 文档 {gate.designs} / 契约 {gate.contracts}
-                  {firstIssueRef ? ` · 问题 ${issues.length}（${firstIssueRef}${issues.length > 1 ? ' 等' : ''}）` : ''}
+                  设计文档 {artifact.designs} · 契约 {artifact.contracts} · {ready ? '产物已就绪' : '待补充产物'}
                 </span>
               </button>
             </li>
@@ -657,7 +863,7 @@ export function FeatureWorkItemList({
   const remaining = Math.max(0, total - tasks.length);
   return (
     <section className="drawer__section" data-testid="feature-work-items">
-      <h4>Agent 工作项（已加载 {tasks.length} / 共 {total}）</h4>
+      <h4>开发任务（已加载 {tasks.length} / 共 {total}）</h4>
       {loading && <div className="drawer__hint">工作项加载中…</div>}
       {error && (
         <div className="drawer__hint">
@@ -666,7 +872,7 @@ export function FeatureWorkItemList({
         </div>
       )}
       {!loading && !error && tasks.length === 0 && (
-        <div className="drawer__hint">该功能点尚无 Agent 工作项</div>
+        <div className="drawer__hint">该功能点尚无开发任务</div>
       )}
       {tasks.length > 0 && (
         <ul className="drawer__related-list">
@@ -709,18 +915,14 @@ export function FeatureWorkItemList({
 /** 任务抽屉三页签（§5.4）：概览（契约）/ 证据（D2 交付链）/ 历史（时间线） */
 type DrawerTab = DrawerTaskTab;
 
-/** 打开即需要看证据的状态：红/阻塞类默认落在证据页签（验收：红色对象 ≤2 次点击到失败原因） */
-const EVIDENCE_FIRST_STATUSES = new Set(['test_failed', 'review_failed', 'blocked', 'context_stale']);
-
 export default function DetailDrawer({
   entityType,
   entityId,
   fallbackLabel,
   fallbackStatus,
   taskId,
-  featureId,
-  reviewStage,
-  designGates,
+  workflowStage,
+  designArtifacts,
   initialTaskTab,
   onClose,
 }: DetailDrawerProps) {
@@ -733,6 +935,7 @@ export default function DetailDrawer({
   const closeBtnRef = useRef<HTMLButtonElement>(null);
 
   const type = api.normalizeEntityType(entityType);
+  const resolvedWorkflowStage = workflowReviewStageForScope(type, workflowStage);
   const editable = api.isEditableEntity(entityType);
   const documentType = type === 'design' ? 'design_doc' : type;
   const editors = useRealtimeStore((state) =>
@@ -742,9 +945,16 @@ export default function DetailDrawer({
 
   // 任务三页签（组件按 entityId 作 key 重挂，状态天然按对象隔离）
   const [tab, setTab] = useState<DrawerTab>(initialTaskTab ?? 'overview');
+  const [workflowTab, setWorkflowTab] = useState<WorkflowDrawerTab>(() => (
+    workflowDrawerTabFromTaskTab(initialTaskTab)
+  ));
   const tabDefaulted = useRef(Boolean(initialTaskTab));
+  const workflowPanelId = `workflow-stage-panel-${entityId}`;
 
-  useEffect(() => setTab(initialTaskTab ?? 'overview'), [initialTaskTab]);
+  useEffect(() => {
+    setTab(initialTaskTab ?? 'overview');
+    setWorkflowTab(workflowDrawerTabFromTaskTab(initialTaskTab));
+  }, [initialTaskTab]);
 
   useFocusContainment({
     active: true,
@@ -775,8 +985,10 @@ export default function DetailDrawer({
   const featureTasks = mergeFeatureWorkItemPages(featureTaskPages);
   const featureTaskTotal = featureWorkItemSnapshotTotal(featureTaskPages, featureTasks.length);
 
-  // 侧栏“详情”和刷新/分享深链没有画布节点 data；仅此时从同一 canvas 投影补齐 Gate。
+  // 侧栏“详情”和刷新/分享深链没有画布节点 data；从同一 canvas 投影补齐需求设计产物摘要。
   // key 与 CanvasWorkspace 的单需求默认窗口一致，命中已有缓存时不会产生第二份状态真源。
+  const shouldLoadDesignArtifacts = type === 'requirement'
+    && (resolvedWorkflowStage === undefined || resolvedWorkflowStage === 'design');
   const requirementCanvasQuery = useQuery({
     queryKey: [
       'canvas',
@@ -790,10 +1002,32 @@ export default function DetailDrawer({
       nodeLimit: DEFAULT_CANVAS_NODE_LIMIT,
       signal,
     }),
-    enabled: type === 'requirement' && designGates === undefined && !!detail?.projectId,
+    enabled: shouldLoadDesignArtifacts && designArtifacts === undefined && !!detail?.projectId,
   });
-  const resolvedDesignGates = designGates
-    ?? requirementDesignGatesFromCanvas(requirementCanvasQuery.data, entityId);
+  const resolvedDesignArtifacts = shouldLoadDesignArtifacts
+    ? designArtifacts ?? requirementDesignArtifactsFromCanvas(requirementCanvasQuery.data, entityId)
+    : undefined;
+
+  const splitTaskContractsQuery = useQuery({
+    queryKey: ['task-contracts', 'requirement', detail?.projectId ?? '', entityId],
+    queryFn: () => loadRequirementTaskContracts(detail!.projectId, entityId),
+    enabled: type === 'requirement' && resolvedWorkflowStage === 'split' && !!detail?.projectId,
+  });
+  const currentTaskContract = type === 'task' && detail
+    ? detail as unknown as TaskContractDetail
+    : undefined;
+  const visibleTaskContracts = currentTaskContract
+    ? [currentTaskContract]
+    : splitTaskContractsQuery.data ?? [];
+  const visibleTaskFeatureIds = [...new Set(
+    visibleTaskContracts.flatMap((task) => task.featureIds ?? []),
+  )].sort();
+  const taskContractFeaturesQuery = useQuery({
+    queryKey: ['task-contract-features', ...visibleTaskFeatureIds],
+    queryFn: () => Promise.all(visibleTaskFeatureIds.map((featureId) => api.getFeature(featureId))),
+    enabled: visibleTaskFeatureIds.length > 0,
+  });
+  const taskContractFeatures = taskContractFeaturesQuery.data ?? [];
 
   // issue：独立详情接口（含 links）
   const issueQuery = useQuery({
@@ -813,7 +1047,7 @@ export default function DetailDrawer({
     queryFn: () => api.listChangesets(taskId!),
     enabled: type === 'changeset' && !!taskId,
   });
-  // review：先查任务评审，未命中再查该任务变更集的评审
+  // review：先查历史 Task Review，未命中再查该任务变更集的评审
   const reviewsQuery = useQuery({
     queryKey: ['task-related', taskId ?? '', 'review-lookup', entityId],
     queryFn: async () => {
@@ -826,19 +1060,49 @@ export default function DetailDrawer({
     enabled: type === 'review' && !!taskId,
   });
 
-  const stageReviewQuery = useQuery({
-    queryKey: ['feature-stage-review', featureId ?? '', reviewStage ?? ''],
-    queryFn: () => api.getFeatureStageReviewSummary(featureId!, reviewStage!),
-    enabled: !!featureId && !!reviewStage,
+  const stageReviewTarget: {
+    scopeType: WorkflowScopeType; id: string; stage: WorkflowReviewStage;
+  } | null = resolvedWorkflowStage && (type === 'requirement' || type === 'task')
+    ? { scopeType: type, id: entityId, stage: resolvedWorkflowStage }
+    : null;
+
+  const stageReviewQuery = useQuery<WorkflowStageReviewSummaryResponse>({
+    queryKey: [
+      'stage-review',
+      stageReviewTarget?.scopeType ?? '',
+      stageReviewTarget?.id ?? '',
+      stageReviewTarget?.stage ?? '',
+    ],
+    queryFn: async () => {
+      if (!stageReviewTarget) throw new api.ApiError('STAGE_REVIEW_TARGET_REQUIRED', '缺少阶段评审目标');
+      return api.getWorkflowStageReviewSummary(
+        stageReviewTarget.scopeType,
+        stageReviewTarget.id,
+        stageReviewTarget.stage,
+      );
+    },
+    enabled: !!stageReviewTarget,
   });
   const stageReviewIsOpen = (
     stageReviewQuery.data?.review.effectiveStatus
     ?? stageReviewQuery.data?.review.latestStatus
   ) === 'open';
   const stageReviewRoundQuery = useQuery({
-    queryKey: ['feature-stage-review-round', featureId ?? '', reviewStage ?? ''],
-    queryFn: () => api.getCurrentFeatureStageReviewRound(featureId!, reviewStage!),
-    enabled: !!featureId && !!reviewStage && stageReviewIsOpen,
+    queryKey: [
+      'stage-review-round',
+      stageReviewTarget?.scopeType ?? '',
+      stageReviewTarget?.id ?? '',
+      stageReviewTarget?.stage ?? '',
+    ],
+    queryFn: () => {
+      if (!stageReviewTarget) throw new api.ApiError('STAGE_REVIEW_TARGET_REQUIRED', '缺少阶段评审目标');
+      return api.getCurrentWorkflowStageReviewRound(
+        stageReviewTarget.scopeType,
+        stageReviewTarget.id,
+        stageReviewTarget.stage,
+      );
+    },
+    enabled: !!stageReviewTarget && stageReviewIsOpen,
     retry: false,
   });
 
@@ -846,12 +1110,18 @@ export default function DetailDrawer({
     mutationFn: async (input: {
       kind: 'submit' | 'approve' | 'request_changes';
       comments?: string;
+      evidence?: WorkflowStageSubmissionEvidence;
     }) => {
-      if (!featureId || !reviewStage) {
-        throw new api.ApiError('FEATURE_STAGE_REQUIRED', '缺少功能点阶段评审目标');
+      if (!stageReviewTarget) {
+        throw new api.ApiError('STAGE_REVIEW_TARGET_REQUIRED', '缺少阶段评审目标');
       }
       if (input.kind === 'submit') {
-        return api.submitFeatureStageReview(featureId, reviewStage);
+        return api.submitWorkflowStageReview(
+          stageReviewTarget.scopeType,
+          stageReviewTarget.id,
+          stageReviewTarget.stage,
+          input.evidence,
+        );
       }
       const round = stageReviewRoundQuery.data;
       if (!round) {
@@ -873,8 +1143,8 @@ export default function DetailDrawer({
         'success',
       );
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['feature-stage-review'] }),
-        queryClient.invalidateQueries({ queryKey: ['feature-stage-review-round'] }),
+        queryClient.invalidateQueries({ queryKey: ['stage-review'] }),
+        queryClient.invalidateQueries({ queryKey: ['stage-review-round'] }),
         queryClient.invalidateQueries({ queryKey: ['canvas'] }),
         queryClient.invalidateQueries({ queryKey: ['work-queue'] }),
         queryClient.invalidateQueries({ queryKey: ['timeline'] }),
@@ -894,13 +1164,18 @@ export default function DetailDrawer({
   const title = detail?.title ?? issue?.title ?? fallbackLabel ?? entityId;
   const status =
     detail?.status ?? issue?.status ?? testRun?.status ?? review?.status ?? changeset?.status ?? fallbackStatus;
+  const workflowHeaderState = stageReviewTarget
+    ? workflowDrawerReviewState(stageReviewQuery.data?.review, status)
+    : null;
 
   // 详情首载后一次性决定默认页签：失败/阻塞态直接落在"证据"（为什么红即刻可见）
   useEffect(() => {
     if (type !== 'task' || tabDefaulted.current || !detail?.status) return;
     tabDefaulted.current = true;
-    if (EVIDENCE_FIRST_STATUSES.has(detail.status)) setTab('evidence');
-  }, [type, detail?.status]);
+    if (!shouldDefaultTaskToEvidence(detail.status)) return;
+    if (stageReviewTarget) setWorkflowTab('evidence');
+    else setTab('evidence');
+  }, [type, detail?.status, stageReviewTarget]);
 
   return (
     <aside
@@ -927,7 +1202,10 @@ export default function DetailDrawer({
       <div className="drawer__meta">
         {/* 状态定位说明 tooltip：状态由 Agent 推进，界面是人工干预入口 */}
         <span title={STATUS_TOOLTIP} className="drawer__status-wrap">
-          <StatusBadge status={status} />
+          <StatusBadge
+            status={workflowHeaderState ?? status}
+            label={workflowHeaderState ? workflowStageReviewStateLabel(workflowHeaderState) : undefined}
+          />
           <span className="drawer__status-help" aria-label={STATUS_TOOLTIP}>?</span>
         </span>
         {detail && <span className="drawer__meta-item num" data-testid="document-version">版本 v{detail.version}</span>}
@@ -945,17 +1223,28 @@ export default function DetailDrawer({
       </div>
 
       {/* 合法动作按钮（P0-7）：requirement/design/task/issue */}
-      {status && (
+      {status && !stageReviewTarget && (
         <ActionBar entityType={type} entityId={entityId} status={status} version={detail?.version} />
       )}
 
-      {/* 任务三页签（§5.4）：概览 / 证据 / 历史；编辑态占据全部空间不显示页签 */}
-      {type === 'task' && mode === 'view' && (
-        <nav className="drawer__tabs" aria-label="Agent 工作项详情页签">
+      {stageReviewTarget && mode === 'view' && (
+        <WorkflowStageTabs
+          activeTab={workflowTab}
+          panelId={workflowPanelId}
+          onSelect={setWorkflowTab}
+        />
+      )}
+
+      {/* 非阶段 Task 保留原三页签；阶段节点统一使用上方六页签。 */}
+      {type === 'task' && !stageReviewTarget && mode === 'view' && (
+        <nav className="drawer__tabs" role="tablist" aria-label="开发任务详情页签">
           {([['overview', '概览'], ['evidence', '证据'], ['history', '历史']] as Array<[DrawerTab, string]>).map(([key, label]) => (
             <button
               key={key}
+              type="button"
               className={`drawer__tab${tab === key ? ' is-active' : ''}`}
+              role="tab"
+              aria-selected={tab === key}
               onClick={() => {
                 setTab(key);
                 setDrawerTaskTab(key);
@@ -967,44 +1256,144 @@ export default function DetailDrawer({
         </nav>
       )}
 
-      <div className="drawer__body">
-        {type === 'requirement' && resolvedDesignGates && (
-          <RequirementDesignGateList
-            gates={resolvedDesignGates}
-            onOpenFeature={(gate) => openDrawer(designGateDrawerTarget(gate))}
+      <div
+        id={stageReviewTarget ? workflowPanelId : undefined}
+        className="drawer__body"
+        role={stageReviewTarget && mode === 'view' ? 'tabpanel' : undefined}
+        aria-labelledby={stageReviewTarget && mode === 'view'
+          ? `${workflowPanelId}-tab-${workflowTab}`
+          : undefined}
+      >
+        {mode === 'view'
+          && (!stageReviewTarget || workflowTab === 'overview')
+          && type === 'requirement'
+          && resolvedDesignArtifacts && (
+          <RequirementDesignArtifactList
+            artifacts={resolvedDesignArtifacts}
+            onOpenFeature={(artifact) => openDrawer(designArtifactDrawerTarget(artifact))}
           />
         )}
-        {type === 'requirement' && designGates === undefined && detail && requirementCanvasQuery.isLoading && (
-          <div className="drawer__hint">功能点方案 Gate 加载中…</div>
+        {mode === 'view'
+          && (!stageReviewTarget || workflowTab === 'overview')
+          && shouldLoadDesignArtifacts
+          && designArtifacts === undefined
+          && detail
+          && requirementCanvasQuery.isLoading && (
+          <div className="drawer__hint">需求设计产物加载中…</div>
         )}
-        {type === 'requirement' && designGates === undefined && requirementCanvasQuery.isError && (
+        {mode === 'view'
+          && (!stageReviewTarget || workflowTab === 'overview')
+          && shouldLoadDesignArtifacts
+          && designArtifacts === undefined
+          && requirementCanvasQuery.isError && (
           <div className="drawer__hint">
-            功能点方案 Gate 加载失败：
+            需求设计产物加载失败：
             {requirementCanvasQuery.error instanceof Error ? requirementCanvasQuery.error.message : '未知错误'}
             <button type="button" className="btn btn--sm" onClick={() => void requirementCanvasQuery.refetch()}>
               重试
             </button>
           </div>
         )}
-        {featureId && reviewStage && (
-          <FeatureStageReviewPanel
-            stage={reviewStage}
-            data={stageReviewQuery.data}
-            loading={stageReviewQuery.isLoading}
-            error={stageReviewQuery.error instanceof Error ? stageReviewQuery.error : null}
-            onRetry={() => void stageReviewQuery.refetch()}
-            openRound={stageReviewRoundQuery.data}
-            openRoundLoading={stageReviewRoundQuery.isLoading && stageReviewIsOpen}
-            openRoundError={stageReviewRoundQuery.error instanceof Error ? stageReviewRoundQuery.error : null}
-            onRetryOpenRound={() => void stageReviewRoundQuery.refetch()}
-            actionPending={stageReviewAction.isPending}
-            onSubmitReview={() => stageReviewAction.mutate({ kind: 'submit' })}
-            onApprove={() => stageReviewAction.mutate({ kind: 'approve' })}
-            onRequestChanges={(comments) => stageReviewAction.mutate({
-              kind: 'request_changes',
-              comments,
-            })}
+        {stageReviewTarget && mode === 'view' && (
+          <WorkflowStageTabContent
+            activeTab={workflowTab}
+            panels={{
+              overview: null,
+              work: detail?.projectId ? (
+                <WorkflowStageWorkItemsPanel
+                  projectId={detail.projectId}
+                  scopeType={stageReviewTarget.scopeType}
+                  scopeId={stageReviewTarget.id}
+                  stage={stageReviewTarget.stage}
+                />
+              ) : null,
+              review: (
+                <WorkflowStageReviewPanel
+                  scopeType={stageReviewTarget.scopeType}
+                  stage={stageReviewTarget.stage}
+                  data={stageReviewQuery.data}
+                  loading={stageReviewQuery.isLoading}
+                  error={stageReviewQuery.error instanceof Error ? stageReviewQuery.error : null}
+                  onRetry={() => void stageReviewQuery.refetch()}
+                  openRound={stageReviewRoundQuery.data}
+                  openRoundLoading={stageReviewRoundQuery.isLoading && stageReviewIsOpen}
+                  openRoundError={stageReviewRoundQuery.error instanceof Error ? stageReviewRoundQuery.error : null}
+                  onRetryOpenRound={() => void stageReviewRoundQuery.refetch()}
+                  actionPending={stageReviewAction.isPending}
+                  currentVersion={detail?.version}
+                  onEditAnalysis={() => setMode('edit')}
+                  onSubmitReview={(evidence) => stageReviewAction.mutate({ kind: 'submit', evidence })}
+                  onApprove={() => stageReviewAction.mutate({ kind: 'approve' })}
+                  onRequestChanges={(comments) => stageReviewAction.mutate({
+                    kind: 'request_changes',
+                    comments,
+                  })}
+                />
+              ),
+              evidence: stageReviewTarget.scopeType === 'requirement' ? (
+                <WorkflowStageEvidencePanel
+                  stage={stageReviewTarget.stage}
+                  data={stageReviewQuery.data}
+                  loading={stageReviewQuery.isLoading}
+                  error={stageReviewQuery.error instanceof Error ? stageReviewQuery.error : null}
+                  onRetry={() => void stageReviewQuery.refetch()}
+                />
+              ) : detail ? (
+                <EvidenceChain taskId={stageReviewTarget.id} taskStatus={detail.status} />
+              ) : null,
+              issues: detail?.projectId ? (
+                <WorkflowStageIssuesPanel
+                  projectId={detail.projectId}
+                  scopeType={stageReviewTarget.scopeType}
+                  scopeId={stageReviewTarget.id}
+                  stage={stageReviewTarget.stage}
+                  onOpenIssue={(stageIssue) => openDrawer({
+                    entityType: 'issue',
+                    entityId: stageIssue.id,
+                    label: stageIssue.title,
+                    status: stageIssue.status,
+                    ...(stageReviewTarget.scopeType === 'task'
+                      ? { taskId: stageReviewTarget.id }
+                      : {}),
+                  })}
+                />
+              ) : null,
+              timeline: (
+                <section className="drawer__section">
+                  <h4>版本历史 / 提交记录</h4>
+                  <TimelinePanel
+                    projectId={detail?.projectId}
+                    targetType={stageReviewTarget.scopeType}
+                    targetId={stageReviewTarget.id}
+                    pageSize={15}
+                  />
+                </section>
+              ),
+            }}
           />
+        )}
+        {mode === 'view'
+          && workflowTab === 'overview'
+          && stageReviewTarget?.scopeType === 'requirement'
+          && stageReviewTarget.stage === 'split' && (
+          <>
+            {splitTaskContractsQuery.isLoading && <div className="drawer__hint">任务契约加载中…</div>}
+            {splitTaskContractsQuery.isError && (
+              <div className="drawer__hint">
+                任务契约加载失败：
+                {splitTaskContractsQuery.error instanceof Error ? splitTaskContractsQuery.error.message : '未知错误'}
+                <button type="button" className="btn btn--sm" onClick={() => void splitTaskContractsQuery.refetch()}>
+                  重试
+                </button>
+              </div>
+            )}
+            {splitTaskContractsQuery.data && (
+              <RequirementSplitTaskContracts
+                tasks={splitTaskContractsQuery.data}
+                features={taskContractFeatures}
+              />
+            )}
+          </>
         )}
         {type === 'feature' && mode === 'view' && detail && (
           <FeatureWorkItemList
@@ -1042,7 +1431,11 @@ export default function DetailDrawer({
                 onCancel={() => setMode('view')}
               />
             )}
-            {detail && mode === 'view' && (type !== 'task' || tab === 'overview') && (
+            {detail && mode === 'view' && (
+              stageReviewTarget
+                ? workflowTab === 'overview'
+                : type !== 'task' || tab === 'overview'
+            ) && (
               <>
                 <div className="drawer__section-head">
                   <h4>内容</h4>
@@ -1056,32 +1449,27 @@ export default function DetailDrawer({
                 {/* 任务专属结构化字段 */}
                 {detail.goal && (
                   <section className="drawer__section">
-                    <h4>工作项目标</h4>
+                    <h4>开发任务目标</h4>
                     <p>{detail.goal}</p>
                   </section>
                 )}
-                {detail.completionCriteria && detail.completionCriteria.length > 0 && (
-                  <section className="drawer__section">
-                    <h4>完成标准</h4>
-                    <ul className="drawer__list">
-                      {detail.completionCriteria.map((c, i) => <li key={i}>{c}</li>)}
-                    </ul>
-                  </section>
+                {type === 'task' && currentTaskContract && (
+                  <TaskContractFacts task={currentTaskContract} features={taskContractFeatures} />
                 )}
                 {detail.boundary && Object.keys(detail.boundary).length > 0 && (
                   <section className="drawer__section">
-                    <h4>工作项边界</h4>
+                    <h4>开发任务边界</h4>
                     <BoundaryView boundary={detail.boundary} />
                   </section>
                 )}
               </>
             )}
             {/* 证据页签（§5.4，D2）：变更集 → CI → 测试 → 评审 → Issue 的交付证据链 */}
-            {detail && mode === 'view' && type === 'task' && tab === 'evidence' && (
+            {detail && mode === 'view' && type === 'task' && !stageReviewTarget && tab === 'evidence' && (
               <EvidenceChain taskId={entityId} taskStatus={detail.status} />
             )}
             {/* 历史页签：对象时间线（版本快照 diff 走时间线事件） */}
-            {detail && mode === 'view' && type === 'task' && tab === 'history' && (
+            {detail && mode === 'view' && type === 'task' && !stageReviewTarget && tab === 'history' && (
               <section className="drawer__section">
                 <h4>版本历史 / 提交记录</h4>
                 <TimelinePanel targetType={entityType} targetId={entityId} pageSize={15} />
@@ -1109,13 +1497,13 @@ export default function DetailDrawer({
         ) : type === 'test_run' ? (
           testRun ? <TestRunDetail run={testRun} /> : (
             <div className="drawer__hint">
-              {taskId ? (runsQuery.isLoading ? '测试执行加载中…' : '未找到该测试执行记录') : '缺少关联 Agent 工作项，无法拉取测试执行详情'}
+              {taskId ? (runsQuery.isLoading ? '测试执行加载中…' : '未找到该测试执行记录') : '缺少关联开发任务，无法拉取测试执行详情'}
             </div>
           )
         ) : type === 'review' ? (
           review ? <ReviewDetail review={review} /> : (
             <div className="drawer__hint">
-              {taskId ? (reviewsQuery.isLoading ? '评审详情加载中…' : '未找到该评审记录') : '缺少关联 Agent 工作项，无法拉取评审详情'}
+              {taskId ? (reviewsQuery.isLoading ? '评审详情加载中…' : '未找到该评审记录') : '缺少关联开发任务，无法拉取评审详情'}
             </div>
           )
         ) : type === 'changeset' ? (
@@ -1125,7 +1513,7 @@ export default function DetailDrawer({
                 <h4>变更集</h4>
                 <div className="drawer__kv">
                   <StatusBadge status={changeset.status} />
-                  {changeset.reviewStatus && <span className="drawer__meta-item">评审：{statusLabel(changeset.reviewStatus)}</span>}
+                  {changeset.reviewStatus && <span className="drawer__meta-item">历史 ChangeSet 评审：{statusLabel(changeset.reviewStatus)}</span>}
                   {changeset.ciStatus && <span className="drawer__meta-item">CI：{statusLabel(changeset.ciStatus)}</span>}
                 </div>
                 {changeset.branch && <p className="drawer__summary">分支：{changeset.branch}</p>}
@@ -1140,7 +1528,7 @@ export default function DetailDrawer({
             </>
           ) : (
             <div className="drawer__hint">
-              {taskId ? (changesetsQuery.isLoading ? '变更集加载中…' : '未找到该变更集') : '缺少关联 Agent 工作项，无法拉取变更集详情'}
+              {taskId ? (changesetsQuery.isLoading ? '变更集加载中…' : '未找到该变更集') : '缺少关联开发任务，无法拉取变更集详情'}
             </div>
           )
         ) : (
@@ -1150,7 +1538,7 @@ export default function DetailDrawer({
         )}
 
         {/* 版本历史 / 提交记录（非任务类型的通用区块；任务在"历史"页签内呈现） */}
-        {type !== 'task' && (
+        {type !== 'task' && !stageReviewTarget && (
           <section className="drawer__section">
             <h4>版本历史 / 提交记录</h4>
             <TimelinePanel targetType={entityType} targetId={entityId} pageSize={10} />

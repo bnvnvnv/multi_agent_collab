@@ -1,13 +1,18 @@
 import {
   BadgeCheck,
   Blocks,
+  ClipboardList,
   Code2,
   FilePenLine,
   FlaskConical,
   type LucideIcon,
 } from 'lucide-react';
 import type { CanvasWorkflowPhase } from '../../api/types';
-import { aggregatedTone, STATUS_COLORS, statusLabel, type StatusTone } from '../../utils/status';
+import { aggregatedTone, STATUS_COLORS, type StatusTone } from '../../utils/status';
+import {
+  workflowStageReviewState,
+  workflowStageReviewStateLabel,
+} from '../../utils/stageReview';
 import type { CSSProperties } from 'react';
 import type { EntityFlowNode } from './canvasMapping';
 
@@ -25,7 +30,7 @@ const RAIL_STYLE: CSSProperties = {
 };
 const LIST_STYLE: CSSProperties = {
   display: 'grid',
-  gridTemplateColumns: 'repeat(5, minmax(0, 1fr))',
+  gridTemplateColumns: 'repeat(6, minmax(0, 1fr))',
   margin: 0,
   padding: 0,
   listStyle: 'none',
@@ -60,11 +65,12 @@ interface StageDefinition {
 }
 
 export const WORKFLOW_STAGES: readonly StageDefinition[] = [
-  { phase: 'requirement', label: '需求与方案', icon: FilePenLine },
-  { phase: 'feature', label: '功能点', icon: Blocks },
-  { phase: 'development', label: '编码实现', icon: Code2 },
-  { phase: 'verification', label: '测试用例', icon: FlaskConical },
-  { phase: 'acceptance', label: '完整验收', icon: BadgeCheck },
+  { phase: 'analysis', label: '需求分析', icon: ClipboardList },
+  { phase: 'design', label: '需求设计', icon: FilePenLine },
+  { phase: 'split', label: '任务拆分', icon: Blocks },
+  { phase: 'development', label: '代码编写', icon: Code2 },
+  { phase: 'verification', label: '测试', icon: FlaskConical },
+  { phase: 'acceptance', label: '验收', icon: BadgeCheck },
 ] as const;
 
 const TONE_WEIGHT: Record<StatusTone, number> = {
@@ -91,16 +97,20 @@ export function summarizeWorkflowStages(nodes: EntityFlowNode[]): WorkflowStageS
   return WORKFLOW_STAGES.map((definition) => {
     const matching = nodes.filter((node) => node.data.phase === definition.phase);
     const tones = matching.map((node) => aggregatedTone(node.data.aggregatedStatus, node.data.status));
+    const reviewStates = matching.map((node) => workflowStageReviewState(
+      node.data.review ?? node.data.workflow?.review,
+      node.data.status,
+    ));
     const tone = tones.reduce<StatusTone>(
       (worst, candidate) => TONE_WEIGHT[candidate] > TONE_WEIGHT[worst] ? candidate : worst,
       matching.length > 0 ? 'green' : 'gray',
     );
-    const completed = tones.filter((candidate) => candidate === 'green').length;
+    const completed = reviewStates.filter((candidate) => candidate === 'approved').length;
     const statusText = matching.length === 0
       ? '尚未生成'
       : matching.length === 1
-        ? statusLabel(matching[0].data.status)
-        : `${completed}/${matching.length} 已完成`;
+        ? workflowStageReviewStateLabel(reviewStates[0])
+        : `${completed}/${matching.length} 审核通过`;
     return { ...definition, count: matching.length, completed, tone, statusText };
   });
 }
@@ -108,7 +118,7 @@ export function summarizeWorkflowStages(nodes: EntityFlowNode[]): WorkflowStageS
 export function suggestedWorkflowPhase(summaries: WorkflowStageSummary[]): CanvasWorkflowPhase {
   const firstIncomplete = summaries.find((stage) => stage.count > 0 && stage.tone !== 'green');
   if (firstIncomplete) return firstIncomplete.phase;
-  return [...summaries].reverse().find((stage) => stage.count > 0)?.phase ?? 'requirement';
+  return [...summaries].reverse().find((stage) => stage.count > 0)?.phase ?? 'analysis';
 }
 
 interface WorkflowStageRailProps {
@@ -122,7 +132,7 @@ export default function WorkflowStageRail({ summaries, activePhase, onSelect }: 
     <nav
       className="workflow-rail"
       style={RAIL_STYLE}
-      aria-label="研发五阶段导航"
+      aria-label="研发六阶段导航"
       data-testid="workflow-stage-rail"
     >
       <ol className="workflow-rail__list" style={LIST_STYLE}>

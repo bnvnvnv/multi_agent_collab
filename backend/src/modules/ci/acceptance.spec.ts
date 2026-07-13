@@ -5,13 +5,12 @@ import { createTestApp, destroyTestApp, DEV_AUTH, seedIds } from '../../test/set
 import { getPool } from '../../database/db.js';
 import {
   registerMember,
-  approveFeatureStage,
+  approveWorkflowStage,
   prepareFeatureDesignApproved,
   freezeContract,
   createTask,
   approveTask,
   submitChangeset,
-  submitReviewDecision,
   type Actor,
 } from '../../test/helpers.js';
 
@@ -45,8 +44,10 @@ async function preparedMachineTask(title: string) {
   });
   expect(contract.status).toBe(201);
   const frozen = await freezeContract(app, reviewer, contract.body.id);
-  // 新增机器契约会使上一轮设计阶段快照过期，必须基于完整冻结事实重新评审。
-  await approveFeatureStage(app, prepared.designStageReviewer, prepared.feature.id, 'design');
+  // 新增机器契约会使上一轮需求设计快照过期，必须基于完整冻结事实重新评审。
+  await approveWorkflowStage(
+    app, prepared.designStageReviewer, 'requirement', prepared.requirement.id, 'design',
+  );
   const task = await createTask(app, projectId, [prepared.feature.id], {
     title: `${title}-任务`,
     requirementIds: [prepared.requirement.id],
@@ -60,8 +61,7 @@ async function preparedMachineTask(title: string) {
   expect(started.status).toBe(200);
   const contextSnapshotId = claimed.body.contextSnapshotId as string;
   const changeset = await submitChangeset(app, task.id, contextSnapshotId);
-  await submitReviewDecision(app, reviewer, changeset.reviewRound.id, 'approved');
-  await approveFeatureStage(app, reviewer, prepared.feature.id, 'development');
+  await approveWorkflowStage(app, prepared.designStageReviewer, 'task', task.id, 'development');
   return { ...prepared, task, contract: contract.body, changeset, contextSnapshotId };
 }
 

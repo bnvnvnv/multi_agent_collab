@@ -1,6 +1,6 @@
 # 测试策略
 
-版本：v0.4
+版本：v0.5
 
 > 声明：本系统一次交付完整端到端系统，验收采用全功能一次验收口径，无 MVP 分期裁剪。测试项上的 P0/P1 标签仅表示执行优先顺序，全部为交付必测项。
 
@@ -58,7 +58,8 @@
 覆盖完整流程：
 
 ```text
-Requirement -> Feature -> Design -> Contract -> Task -> Claim -> Context -> ChangeSet -> TestRun -> Review -> Complete
+Requirement -> Analysis Review -> Design Review（Feature 为设计产物）-> Split Review
+ -> N Task branches -> Development Review -> Task Test Review -> Task Acceptance Review approved（atomic done）
 ```
 
 ### 2.4 前端测试
@@ -66,14 +67,16 @@ Requirement -> Feature -> Design -> Contract -> Task -> Claim -> Context -> Chan
 覆盖：
 
 - 单需求画布加载；
-- `1 + 4N` 节点、`4N` 主边及每 Feature 一对一泳道；
-- 阶段节点 current-approved/ready/open/stale/打回颜色与下游不回染；
-- Requirement Design Gate Drawer 和 Feature 全工作项聚合 Drawer；
+- `3 + 3N` 节点、`2 + 3N` 主边及每 Task 一对一交付泳道；
+- 前序 current-approved 后首次派生；已派生节点遇上游 stale 时保留并 blocked/context_stale；
+- 四态审核与 active execution 正交、下游不回染；
+- Requirement 分析/设计/拆分 Drawer 和 Task 代码编写/测试/验收 Drawer；
+- Feature 仅为设计产物、每 Task 多 TestCase 不增加主画布节点；
 - Markdown 编辑；
 - 红色节点问题查看；
 - Q 版小人动画与节点状态绑定（含视口外暂停）；
 - 多人协作呈现（在线用户列表、软锁徽标、节点位置同步）；
-- 未锁定节点自动重排/根居中，以及拖拽与保存布局后位置锁持久化。
+- 未锁定节点自动重排/公共链居中，以及拖拽与保存布局后位置锁持久化。
 
 ## 3. 测试数据
 
@@ -85,7 +88,8 @@ Requirement -> Feature -> Design -> Contract -> Task -> Claim -> Context -> Chan
 
 ### TS-001 正常完成链路
 
-一个需求，一个功能点，一个设计，一个任务，测试和评审均通过，任务和需求完成。
+一个需求完成分析、设计和拆分评审，设计产出功能点，拆分产出一个 Task；Task 代码编写、测试和验收均通过，
+任务和需求完成。
 
 ### TS-002 测试失败链路
 
@@ -94,7 +98,7 @@ Requirement -> Feature -> Design -> Contract -> Task -> Claim -> Context -> Chan
 - 生成 Issue；
 - 任务变 test_failed；
 - 画布节点变红；
-- complete task 失败；
+- acceptance 批准门禁失败，Task 不进入 done；
 - 修复后通过。
 
 ### TS-003 评审失败链路
@@ -103,7 +107,7 @@ Requirement -> Feature -> Design -> Contract -> Task -> Claim -> Context -> Chan
 
 - 生成 Issue；
 - 任务变 review_failed；
-- complete task 失败；
+- acceptance 批准门禁失败，Task 不进入 done；
 - 新 ChangeSet 修复后通过。
 
 ### TS-004 版本冲突

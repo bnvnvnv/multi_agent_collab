@@ -1,7 +1,7 @@
 {
   "name": "multi_agent_collab_system_docs",
-  "version": "v0.3",
-  "generated_at": "2026-07-12",
+  "version": "v0.4",
+  "generated_at": "2026-07-13",
   "description": "多 Agent 协作开发系统完整工程文档包",
   "maintenance_note": "由 scripts/check-docs-metadata.mjs 从仓库根 AGENTS.md 与 docs/spec 目录确定性生成；CI 使用 npm run check:docs 校验，更新时运行 npm run check:docs -- --write。",
   "start_files": [
@@ -12,7 +12,7 @@
   "files": [
     {
       "path": "../../AGENTS.md",
-      "size_bytes": 5753,
+      "size_bytes": 6171,
       "type": "md"
     },
     {
@@ -22,27 +22,27 @@
     },
     {
       "path": "00_START_HERE.md",
-      "size_bytes": 5920,
+      "size_bytes": 6445,
       "type": "md"
     },
     {
       "path": "01_product/01_PRODUCT_BRIEF.md",
-      "size_bytes": 3469,
+      "size_bytes": 3498,
       "type": "md"
     },
     {
       "path": "01_product/02_PRODUCT_REQUIREMENTS.md",
-      "size_bytes": 5439,
+      "size_bytes": 6605,
       "type": "md"
     },
     {
       "path": "01_product/03_SCOPE_AND_MVP_PLAN.md",
-      "size_bytes": 6324,
+      "size_bytes": 6733,
       "type": "md"
     },
     {
       "path": "01_product/04_USER_STORIES.md",
-      "size_bytes": 4691,
+      "size_bytes": 5756,
       "type": "md"
     },
     {
@@ -52,27 +52,27 @@
     },
     {
       "path": "02_architecture/02_DOMAIN_MODEL.md",
-      "size_bytes": 7687,
+      "size_bytes": 8340,
       "type": "md"
     },
     {
       "path": "02_architecture/03_COLLABORATION_GRAPH.md",
-      "size_bytes": 13387,
+      "size_bytes": 13600,
       "type": "md"
     },
     {
       "path": "02_architecture/04_STATUS_MACHINES.md",
-      "size_bytes": 16636,
+      "size_bytes": 18933,
       "type": "md"
     },
     {
       "path": "02_architecture/05_EVENT_AND_TIMELINE_MODEL.md",
-      "size_bytes": 5794,
+      "size_bytes": 6253,
       "type": "md"
     },
     {
       "path": "02_architecture/06_SECURITY_AND_PERMISSION_MODEL.md",
-      "size_bytes": 5919,
+      "size_bytes": 5968,
       "type": "md"
     },
     {
@@ -87,7 +87,7 @@
     },
     {
       "path": "02_architecture/09_TASK_SPLITTING_DESIGN.md",
-      "size_bytes": 19950,
+      "size_bytes": 20748,
       "type": "md"
     },
     {
@@ -97,52 +97,52 @@
     },
     {
       "path": "02_architecture/11_AGENT_IDENTITY_PERMISSION_DESIGN.md",
-      "size_bytes": 19774,
+      "size_bytes": 19799,
       "type": "md"
     },
     {
       "path": "03_backend/01_BACKEND_MODULE_DESIGN.md",
-      "size_bytes": 6503,
+      "size_bytes": 7366,
       "type": "md"
     },
     {
       "path": "03_backend/02_DATABASE_DESIGN.md",
-      "size_bytes": 4900,
+      "size_bytes": 7232,
       "type": "md"
     },
     {
       "path": "03_backend/03_DATABASE_SCHEMA.sql",
-      "size_bytes": 32441,
+      "size_bytes": 59386,
       "type": "sql"
     },
     {
       "path": "03_backend/04_API_DESIGN.md",
-      "size_bytes": 23705,
+      "size_bytes": 23796,
       "type": "md"
     },
     {
       "path": "03_backend/05_OPENAPI.yaml",
-      "size_bytes": 319369,
+      "size_bytes": 339054,
       "type": "yaml"
     },
     {
       "path": "03_backend/06_AGENT_CONTEXT_API.md",
-      "size_bytes": 7334,
+      "size_bytes": 7650,
       "type": "md"
     },
     {
       "path": "03_backend/07_STATE_TRANSITION_RULES.md",
-      "size_bytes": 22961,
+      "size_bytes": 26464,
       "type": "md"
     },
     {
       "path": "03_backend/08_CONFLICT_DETECTION.md",
-      "size_bytes": 5146,
+      "size_bytes": 5158,
       "type": "md"
     },
     {
       "path": "03_backend/09_CI_INTEGRATION.md",
-      "size_bytes": 12338,
+      "size_bytes": 12488,
       "type": "md"
     },
     {
@@ -152,57 +152,57 @@
     },
     {
       "path": "04_frontend/01_FRONTEND_UX_SPEC.md",
-      "size_bytes": 14988,
+      "size_bytes": 14925,
       "type": "md"
     },
     {
       "path": "04_frontend/02_CANVAS_INTERACTION_SPEC.md",
-      "size_bytes": 15226,
+      "size_bytes": 15743,
       "type": "md"
     },
     {
       "path": "04_frontend/03_NODE_VISUAL_SPEC.md",
-      "size_bytes": 11425,
+      "size_bytes": 11757,
       "type": "md"
     },
     {
       "path": "04_frontend/04_FRONTEND_COMPONENTS.md",
-      "size_bytes": 8985,
+      "size_bytes": 8872,
       "type": "md"
     },
     {
       "path": "04_frontend/05_UI_DESIGN_SYSTEM.md",
-      "size_bytes": 16533,
+      "size_bytes": 16243,
       "type": "md"
     },
     {
       "path": "05_agent_skill/01_AGENT_WORKFLOW_PROTOCOL.md",
-      "size_bytes": 12316,
+      "size_bytes": 13674,
       "type": "md"
     },
     {
       "path": "05_agent_skill/02_AGENT_API_CLIENT_SPEC.md",
-      "size_bytes": 13024,
+      "size_bytes": 14572,
       "type": "md"
     },
     {
       "path": "05_agent_skill/03_AGENT_CONTEXT_PACKAGE_SPEC.md",
-      "size_bytes": 5697,
+      "size_bytes": 5996,
       "type": "md"
     },
     {
       "path": "05_agent_skill/04_AGENT_ROLE_PROMPTS.md",
-      "size_bytes": 6911,
+      "size_bytes": 7440,
       "type": "md"
     },
     {
       "path": "05_agent_skill/05_AGENT_GUARDRAILS.md",
-      "size_bytes": 4338,
+      "size_bytes": 4892,
       "type": "md"
     },
     {
       "path": "05_agent_skill/SKILL.md",
-      "size_bytes": 29342,
+      "size_bytes": 35050,
       "type": "md"
     },
     {
@@ -212,12 +212,12 @@
     },
     {
       "path": "06_engineering/01_IMPLEMENTATION_ROADMAP.md",
-      "size_bytes": 4542,
+      "size_bytes": 4572,
       "type": "md"
     },
     {
       "path": "06_engineering/02_ENGINEERING_TASK_BREAKDOWN.md",
-      "size_bytes": 9013,
+      "size_bytes": 9944,
       "type": "md"
     },
     {
@@ -232,7 +232,7 @@
     },
     {
       "path": "06_engineering/05_CI_CD_AND_QUALITY_GATES.md",
-      "size_bytes": 9626,
+      "size_bytes": 9784,
       "type": "md"
     },
     {
@@ -242,32 +242,32 @@
     },
     {
       "path": "06_engineering/implementation_backlog.yaml",
-      "size_bytes": 10578,
+      "size_bytes": 10943,
       "type": "yaml"
     },
     {
       "path": "07_testing_acceptance/01_TEST_STRATEGY.md",
-      "size_bytes": 3753,
+      "size_bytes": 4162,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/02_ACCEPTANCE_CRITERIA.md",
-      "size_bytes": 8573,
+      "size_bytes": 10144,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/03_E2E_SCENARIOS.md",
-      "size_bytes": 4876,
+      "size_bytes": 6598,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/04_API_TEST_CASES.md",
-      "size_bytes": 5629,
+      "size_bytes": 6729,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/05_ENGINEERING_ACCEPTANCE_CHECKLIST.md",
-      "size_bytes": 5359,
+      "size_bytes": 5822,
       "type": "md"
     },
     {
@@ -277,27 +277,27 @@
     },
     {
       "path": "07_testing_acceptance/07_ACCEPTANCE_REPORT_TEMPLATE.md",
-      "size_bytes": 2030,
+      "size_bytes": 2278,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/acceptance_test_matrix.csv",
-      "size_bytes": 3554,
+      "size_bytes": 4200,
       "type": "csv"
     },
     {
       "path": "08_operations/01_DEPLOYMENT_GUIDE.md",
-      "size_bytes": 8117,
+      "size_bytes": 8710,
       "type": "md"
     },
     {
       "path": "08_operations/02_LOCAL_DEVELOPMENT_GUIDE.md",
-      "size_bytes": 1422,
+      "size_bytes": 1425,
       "type": "md"
     },
     {
       "path": "08_operations/03_BACKUP_AND_RECOVERY.md",
-      "size_bytes": 3748,
+      "size_bytes": 4265,
       "type": "md"
     },
     {
@@ -312,7 +312,7 @@
     },
     {
       "path": "08_operations/06_FRONTEND_RELEASE.md",
-      "size_bytes": 4715,
+      "size_bytes": 5324,
       "type": "md"
     },
     {
@@ -377,12 +377,12 @@
     },
     {
       "path": "10_examples/sample_acceptance_e2e.md",
-      "size_bytes": 1437,
+      "size_bytes": 5916,
       "type": "md"
     },
     {
       "path": "10_examples/sample_design_coupon_payment.md",
-      "size_bytes": 2248,
+      "size_bytes": 2501,
       "type": "md"
     },
     {
@@ -397,7 +397,7 @@
     },
     {
       "path": "10_examples/sample_task_coupon_payment_api.md",
-      "size_bytes": 3619,
+      "size_bytes": 3777,
       "type": "md"
     },
     {

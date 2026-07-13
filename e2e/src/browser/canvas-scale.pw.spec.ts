@@ -22,6 +22,9 @@ interface CanvasPayload {
 }
 
 async function canvasPayload(response: Response): Promise<CanvasPayload> {
+  if (!response.ok()) {
+    throw new Error(`Canvas request ${response.status()}: ${await response.text()}`);
+  }
   const envelope = await response.json() as { success?: boolean; data?: CanvasPayload } & CanvasPayload;
   return envelope.success === true ? envelope.data! : envelope;
 }
@@ -30,7 +33,7 @@ function isCanvasResponse(
   response: Response,
   expected: { nodeLimit: string; focusEntityId?: string },
 ): boolean {
-  if (response.request().method() !== 'GET' || !response.ok()) return false;
+  if (response.request().method() !== 'GET') return false;
   const url = new URL(response.url());
   if (!url.pathname.endsWith('/api/v1/canvas')) return false;
   if (url.searchParams.get('nodeLimit') !== expected.nodeLimit) return false;
@@ -91,24 +94,6 @@ async function seedScaleGraph(
     );
     const requirements = requirementRows.rows;
     await client.query(
-      `WITH inserted AS (
-         INSERT INTO features
-           (project_id, title, markdown, structured_json, created_by_account_id, created_at, updated_at)
-         VALUES ($1, 'Scale linked feature', '## Scale linked feature', '{}'::jsonb, $2,
-                 now() + interval '1 second', now() + interval '1 second')
-         RETURNING id, title, summary, markdown, structured_json, version, created_by_account_id
-       ), versioned AS (
-         INSERT INTO feature_versions
-           (feature_id, version, title, summary, markdown_snapshot, structured_json_snapshot,
-            change_summary, created_by_account_id)
-         SELECT id, version, title, summary, markdown, structured_json, 'canvas scale fixture', created_by_account_id
-         FROM inserted
-       )
-       INSERT INTO requirement_features (requirement_id, feature_id)
-       SELECT $3, id FROM inserted`,
-      [projectId, accountId, requirements[0].id],
-    );
-    await client.query(
       `INSERT INTO project_graph_revisions (project_id, revision)
        VALUES ($1, 1)
        ON CONFLICT (project_id) DO UPDATE
@@ -126,6 +111,9 @@ async function seedScaleGraph(
 }
 
 test('large canvas keeps a bounded stable window and focuses a node beyond the first 300', async ({ page }) => {
+  test.setTimeout(240_000);
+  // Hundreds of independent office scenes are a pagination stress case, not an animation test.
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   const owner = await registerHuman('browser-canvas-scale');
   const project = await createProject(owner, 'browser-canvas-scale');
   const requirements = await seedScaleGraph(project.id, owner.accountId);
@@ -133,7 +121,7 @@ test('large canvas keeps a bounded stable window and focuses a node beyond the f
   const initial = await apiCall<CanvasPayload>('GET', `/canvas?projectId=${project.id}`, { actor: owner });
   const total = initial.pageInfo.total;
   expect(total).toBeGreaterThan(300);
-  expect(total).toBeGreaterThan(requirements.length);
+  expect(total).toBe(requirements.length);
   expect(initial.pageInfo).toMatchObject({ returned: 300, hasMore: true });
   expect(initial.pageInfo.nextLimit).toBe(total);
   const expandedLimit = initial.pageInfo.nextLimit!;
@@ -149,19 +137,8 @@ test('large canvas keeps a bounded stable window and focuses a node beyond the f
   expectUniqueWindow(await canvasPayload(await firstWindowResponse));
   await expect(page.getByTestId('canvas-window-count')).toHaveText(`显示 300 / ${total}`);
 
-  const expandedResponse = page.waitForResponse((response) => isCanvasResponse(response, {
-    nodeLimit: String(expandedLimit),
-  }));
-  await page.getByTestId('canvas-load-more').click();
-  const expanded = await canvasPayload(await expandedResponse);
-  expect(expanded.pageInfo).toEqual({ total, returned: total, hasMore: false, nextLimit: null });
-  expect(expanded.edges.length).toBeGreaterThan(0);
-  expectUniqueWindow(expanded);
-  await expect(page.getByTestId('canvas-window-count')).toHaveText(`显示 ${total} / ${total}`);
-  await expect(page.getByTestId('canvas-load-more')).toHaveCount(0);
-
-  // Leave the graph route so the deep link mounts a fresh default-300 window.
-  await page.goto('/#/dashboard');
+  // Enter from another route to cover first-mount query hydration before focus swaps the omitted node in.
+  await page.goto('/#/requirements');
   const focusedResponse = page.waitForResponse((response) => isCanvasResponse(response, {
     nodeLimit: '300',
     focusEntityId: focusRequirement!.id,
@@ -172,7 +149,8 @@ test('large canvas keeps a bounded stable window and focuses a node beyond the f
   expect(focused.nodes.some((node) => node.entityId === focusRequirement!.id)).toBe(true);
   expectUniqueWindow(focused);
 
-  const target = page.getByTestId(`canvas-node-requirement-${focusRequirement!.id}`);
+  const targetTestId = `canvas-node-requirement_analysis_phase-${focusRequirement!.id}`;
+  const target = page.getByTestId(targetTestId);
   await expect(target).toBeVisible();
   await expect(target).toBeInViewport();
   await target.click();
@@ -190,7 +168,7 @@ test('large canvas keeps a bounded stable window and focuses a node beyond the f
   await page.mouse.move(box!.x + box!.width / 2 + 96, box!.y + box!.height / 2 + 54, { steps: 8 });
   await page.mouse.up();
   await moveResponse;
-  const movedTransform = await getNodeTransform(page, `canvas-node-requirement-${focusRequirement!.id}`);
+  const movedTransform = await getNodeTransform(page, targetTestId);
 
   const focusedExpandedResponse = page.waitForResponse((response) => isCanvasResponse(response, {
     nodeLimit: String(expandedLimit),
@@ -198,12 +176,17 @@ test('large canvas keeps a bounded stable window and focuses a node beyond the f
   }));
   await page.getByTestId('canvas-load-more').click();
   const focusedExpanded = await canvasPayload(await focusedExpandedResponse);
+  expect(focusedExpanded.pageInfo).toEqual({ total, returned: total, hasMore: false, nextLimit: null });
+  expect(focusedExpanded.edges).toHaveLength(0);
   expectUniqueWindow(focusedExpanded);
   await expect(page.getByTestId('canvas-window-count')).toHaveText(`显示 ${total} / ${total}`);
+  await expect(page.getByTestId('canvas-load-more')).toHaveCount(0);
+  await expect.poll(() => page.locator('.react-flow__node').count()).toBeLessThan(total);
+  expect(await page.locator('.react-flow__node').count()).toBeGreaterThan(0);
   await expect(target).toBeVisible();
   await expect(target).toBeInViewport();
   await expect(target).toHaveClass(/is-selected/);
   await expect.poll(
-    () => getNodeTransform(page, `canvas-node-requirement-${focusRequirement!.id}`),
+    () => getNodeTransform(page, targetTestId),
   ).toBe(movedTransform);
 });

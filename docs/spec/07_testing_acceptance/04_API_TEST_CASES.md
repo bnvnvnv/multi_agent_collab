@@ -111,6 +111,9 @@ Agent A 领取任务后停止 heartbeat，等待租约过期，Agent B 再 claim
 
 - ChangeSet 创建；
 - commit 记录创建；
+- 响应不含 `reviewRound`，不产生 target=changeset ReviewRound 或 review 工作项；
+- `reviewStatus` 初始为 `pending`，但不存在 ChangeSet ReviewRound；代码审核通过 Task development
+  `submit-review` 创建唯一多轮 ReviewRound；
 - 任务状态 changeset_submitted；
 - timeline 有 changeset.submitted。
 
@@ -163,22 +166,22 @@ Agent A 领取任务后停止 heartbeat，等待租约过期，Agent B 再 claim
 
 - 返回 nodes；
 - 返回 edges；
-- N 个 Feature 时节点数为 `1 + 4N`、`workflow_next` 为 `4N`；
-- 包含 requirement、feature、development_phase、verification_phase、acceptance_phase，不包含
-  design_phase 或 task 主节点；
-- 四个 Feature Stage 仅 current approved 为 done；Evidence 齐全未评审为 ready，open/stale/打回及
-  下游不回染均正确；
-- Requirement workflow 含逐 Feature Design Gate；各分支节点 detailTarget 指向真实 Feature。
-- `stage:*` Issue 只进入原 Feature 阶段，`stage:design` 只进入对应 design Gate；TestRun/Review/CI Issue
+- split 当前批准后派生 N 个 Task 时，完整投影节点数为 `3 + 3N`、`workflow_next` 为 `2 + 3N`；
+- 包含 requirement_analysis_phase、requirement_design_phase、task_split_phase、真实 task、
+  verification_phase、acceptance_phase，不包含 Feature 主节点；
+- 前序批准前不存在下一节点；批准后首次派生；随后上游 stale 时保留原节点并 blocked/context_stale；
+- 四态审核与 active execution 正交，下游不回染上游；
+- 规划节点 detailTarget 指向 Requirement，交付分支 detailTarget 指向真实 Task；
+- `stage:*` Issue 只进入原 Requirement/Task 阶段；TestRun/Review/CI Issue
   按来源精确分流，已有多个 Task 时也不重复或串阶段；
-- 当前非 superseded ChangeSet、active required TestCase 和当前 ChangeSet 最新 TestRun 与 Evidence Gate
+- 单个 Task 增加多个 TestCase/TestRun 不增加主节点；当前非 superseded ChangeSet、active required TestCase 和当前 ChangeSet 最新 TestRun与 Evidence Gate
   使用同一口径，历史/optional/inactive 事实不得改变当前阶段状态或计数。
 
 ### API-CANVAS-002 自动布局与位置锁
 
 期望：
 
-- 新增 Feature 后未锁定分支自动对齐，未锁定 Requirement 根节点垂直居中；
+- 新 Task 分支首次派生后未锁定分支自动对齐，未锁定 Requirement 公共链垂直居中；
 - 节点 PATCH 含 x/y 后，后续投影刷新保留坐标；
 - 批量保存布局后，所有提交节点在投影刷新后保留坐标；
 - 仅更新 collapsed/size/zIndex 不错误改变位置锁。
@@ -261,7 +264,8 @@ Agent 领取环境后停止续约，等待租约过期。
 
 ### API-SPLIT-001 拆分建议返回任务草案
 
-对已批准的设计文档调用：
+Requirement design 当前有效批准并领取唯一 split 执行工作后，对带结构化 impact 或有效 Contract 的
+DesignDoc 调用：
 
 ```http
 POST /api/v1/design-docs/{designId}/suggest-split
@@ -270,4 +274,16 @@ POST /api/v1/design-docs/{designId}/suggest-split
 期望：
 
 - 返回任务草案列表；
-- 每个任务草案包含必填契约字段 goal、boundary、completionCriteria。
+- 每个开发任务草案包含 `goal`、`boundary`、`completionCriteria`、`testRequirements`、ImpactArea、依赖和
+  理由，不额外生成测试 Task；
+- 拆分 Agent 可用 `featureIds` 把一个 Task 绑定到一个或多个 Feature。
+
+### API-SPLIT-002 缺少可靠拆分证据
+
+对既无 `structuredJson.apis/tables/pages/jobs`、也无非 deprecated Contract 的 DesignDoc 调用同一接口。
+
+期望：
+
+- 返回 `409 WORKFLOW_STAGE_EVIDENCE_INCOMPLETE`；
+- `details.missingConditions` 包含 `structured_design_or_contract`；
+- 响应不包含 `strategies/suggestions`，不会生成 `src/*` 或“实现整个设计”占位草案。

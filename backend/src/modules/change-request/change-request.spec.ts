@@ -69,16 +69,13 @@ describe('Change Request：变更流程', () => {
     ).rows[0];
     expect(snapshot.is_stale).toBe(true);
 
-    // 契约变化同时使 design 阶段批准失效；严格阶段门禁在 ChangeSet 命令入口优先拒绝。
+    // 变更先使 Requirement design/split 批准失效，ChangeSet 在前序阶段门禁处失败关闭。
     const submit = await request(app)
       .post(`/api/v1/tasks/${task.id}/changesets`)
       .set(DEV_AUTH)
       .send(changesetPayload(contextSnapshotId));
     expect(submit.status).toBe(409);
-    expect(submit.body.code).toBe('FEATURE_STAGE_GATE_BLOCKED');
-    expect(submit.body.details.blockers).toEqual(
-      expect.arrayContaining([expect.objectContaining({ code: 'STAGE_REVIEW_STALE' })]),
-    );
+    expect(submit.body.code).toBe('WORKFLOW_STAGE_GATE_BLOCKED');
 
     // implement：change_pending 契约重新进入评审；close 收尾
     const implemented = await request(app).post(`/api/v1/change-requests/${crId}/implement`).set(DEV_AUTH);

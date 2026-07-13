@@ -594,7 +594,9 @@ code, pre { font-family: var(--font-mono); }
   -webkit-box-orient: vertical;
   word-break: break-all;
 }
-.gnode__title--workflow { min-height: 34px; font-size: 13px; line-height: 17px; word-break: break-word; }
+.gnode__title-row { display: flex; align-items: flex-start; gap: 5px; min-width: 0; min-height: 34px; }
+.gnode__title-row > .ref-badge { flex: none; margin-top: 1px; }
+.gnode__title--workflow { flex: 1; min-width: 0; min-height: 34px; font-size: 13px; line-height: 17px; word-break: break-word; }
 .gnode__foot { display: flex; align-items: center; gap: 6px; margin-top: auto; flex-wrap: wrap; }
 
 .gnode__review { display: flex; align-items: center; gap: 4px; height: 20px; min-width: 0; overflow: hidden; color: var(--text-sub); font-size: 10px; white-space: nowrap; }
@@ -613,6 +615,7 @@ code, pre { font-family: var(--font-mono); }
 .gnode__office { position: relative; display: grid; grid-template-columns: repeat(auto-fit, minmax(70px, 1fr)); align-items: end; gap: 3px; min-height: 124px; margin-top: auto; padding-top: 5px; }
 .gnode__office::before { position: absolute; top: 5px; right: 0; bottom: 20px; left: 0; border: 1px solid var(--border-strong); border-bottom: 0; background: var(--surface-2); opacity: 0.58; content: ''; }
 .gnode__office::after { position: absolute; right: 0; bottom: 19px; left: 0; height: 1px; background: var(--border); content: ''; }
+.gnode__office-overflow { position: absolute; z-index: 2; top: 8px; right: 4px; padding: 2px 5px; border-radius: 999px; background: var(--surface); color: var(--text-sub); font-size: 10px; font-weight: 700; }
 .office-seat { position: relative; z-index: 1; min-width: 0; text-align: center; --worker-shirt: var(--primary); }
 .office-seat[data-worker-role="design"] { --worker-shirt: var(--c-purple); }
 .office-seat[data-worker-role="test"] { --worker-shirt: var(--c-green); }
@@ -627,14 +630,14 @@ code, pre { font-family: var(--font-mono); }
 .office-seat__name, .office-seat__meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .office-seat__name { color: var(--text); font-size: 10px; font-weight: 650; line-height: 13px; }
 .office-seat__meta { color: var(--text-faint); font-size: 9px; line-height: 11px; }
-@keyframes office-seat-breathe { 50% { transform: translateY(-1px); } }
-@keyframes office-seat-type-front { 50% { transform: rotate(4deg) translateY(1px); } }
-@keyframes office-seat-type-back { 50% { transform: rotate(-5deg) translateY(1px); } }
+@keyframes office-seat-breathe { 50% { transform: translateY(-2px); } }
+@keyframes office-seat-type-front { 50% { transform: rotate(8deg) translateY(1px); } }
+@keyframes office-seat-type-back { 50% { transform: rotate(-8deg) translateY(1px); } }
 @keyframes office-seat-sweat { 50% { opacity: 1; transform: translateY(3px); } }
 @keyframes office-seat-jump { 45% { transform: translateY(-5px); } }
-.office-seat--idle .office-seat__person { animation: office-seat-breathe 2.8s ease-in-out infinite; }
-.office-seat--busy .office-seat__arm--front { animation: office-seat-type-front .32s ease-in-out infinite; }
-.office-seat--busy .office-seat__arm--back { animation: office-seat-type-back .32s ease-in-out infinite .16s; }
+.office-seat--idle .office-seat__person, .office-seat--busy .office-seat__person { animation: office-seat-breathe 3s ease-in-out infinite; }
+.office-seat--busy .office-seat__arm--front { animation: office-seat-type-front .4s ease-in-out infinite; }
+.office-seat--busy .office-seat__arm--back { animation: office-seat-type-back .4s ease-in-out infinite .2s; }
 .office-seat--error .office-seat__screen { fill: var(--c-red-soft); }
 .office-seat--error .office-seat__screen-code { stroke: var(--c-red); }
 .office-seat--error .office-seat__sweat { animation: office-seat-sweat .9s ease-in-out infinite; }
@@ -924,7 +927,6 @@ code, pre { font-family: var(--font-mono); }
 .react-flow__controls-button { background: var(--surface); border-bottom: 1px solid var(--border); fill: var(--text-sub); }
 .react-flow__controls-button:hover { background: var(--surface-2); }
 .react-flow__minimap { background: var(--surface); border-radius: var(--radius); overflow: hidden; box-shadow: var(--shadow-sm); }
-.react-flow__attribution { background: var(--surface); }
 .react-flow__attribution a { color: var(--text-sub); }
 .react-flow__minimap-mask { fill: var(--c-gray-soft); }
 .react-flow__attribution { background: transparent; color: var(--text-faint); }
@@ -1079,13 +1081,6 @@ code, pre { font-family: var(--font-mono); }
 .req-item__meta { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 .req-item__time { font-size: 12px; color: var(--text-sub); }
 .req-item__actions { flex: none; }
-
-/* ------------------------------ Agent 活动页 ------------------------------ */
-
-.agent-online__list { display: flex; flex-wrap: wrap; gap: 14px; }
-.agent-online__item { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius); }
-.agent-online__name { font-size: 13px; font-weight: 600; }
-.agent-online__since { font-size: 11px; color: var(--text-sub); }
 
 /* ------------------------------ Toast ------------------------------ */
 
@@ -1374,7 +1369,7 @@ code, pre { font-family: var(--font-mono); }
 .wq-table td { padding: 10px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 .wq-table tbody tr:last-child td { border-bottom: none; }
 .wq-table tbody tr:hover { background: var(--primary-soft); }
-.wq-table tbody tr.is-held { opacity: 0.72; }
+.wq-table tbody tr.is-held { background: var(--surface-2); }
 .wq-table__type { white-space: nowrap; color: var(--text-sub); }
 .wq-table__type .lucide { width: 14px; height: 14px; vertical-align: -2px; margin-right: 4px; }
 .wq-table__title { max-width: 380px; }
@@ -1391,7 +1386,7 @@ code, pre { font-family: var(--font-mono); }
 .wq-readiness .lucide { width: 12px; height: 12px; vertical-align: -2px; }
 .wq-holder {
   display: inline-flex; align-items: center; gap: 5px;
-  margin-left: 8px; font-size: 12px; color: var(--text-sub); white-space: nowrap;
+  font-size: 12px; color: var(--text-sub); white-space: nowrap;
 }
 .wq-muted { font-size: 12px; color: var(--text-sub); }
 .wq-table__actions { text-align: right; white-space: nowrap; }

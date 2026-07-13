@@ -2,13 +2,12 @@ import { expect, test } from '@playwright/test';
 import {
   addProjectMember,
   apiCall,
-  approveFeatureStage,
+  approveWorkflowStage,
   attachScreenshot,
   createProject,
   getNodeTransform,
   login,
   registerHuman,
-  submitReviewDecision,
 } from './fixtures.js';
 
 test('two human browser sessions collaborate without losing drafts or graph updates', async ({ browser }, testInfo) => {
@@ -26,6 +25,7 @@ test('two human browser sessions collaborate without losing drafts or graph upda
       structuredJson: {},
     },
   });
+  await approveWorkflowStage(humanA, humanB, requirement.id, 'analysis');
   const feature = await apiCall<{ id: string }>('POST', '/features', {
     actor: humanA,
     body: {
@@ -33,15 +33,9 @@ test('two human browser sessions collaborate without losing drafts or graph upda
       requirementIds: [requirement.id],
       title: 'Realtime editing feature',
       markdown: '## Realtime editing feature',
+      acceptanceCriteriaIds: ['collaboration-editing-preserved'],
     },
   });
-  const requirementSubmission = await apiCall<{ reviewRound: { id: string } }>(
-    'POST',
-    `/requirements/${requirement.id}/submit-review`,
-    { actor: humanA, body: {} },
-  );
-  await submitReviewDecision(humanB, requirementSubmission.reviewRound.id);
-  await approveFeatureStage(humanA, humanB, feature.id, 'feature');
   const initialContent = '# Collaborative design\nShared baseline\nClosing baseline';
   const design = await apiCall<{ id: string; version: number }>('POST', '/design-docs', {
     actor: humanA,
@@ -144,19 +138,19 @@ test('two human browser sessions collaborate without losing drafts or graph upda
     await pageB.getByRole('button', { name: '取消', exact: true }).click();
     await pageA.getByRole('button', { name: '关闭抽屉' }).click();
     await pageB.getByRole('button', { name: '关闭抽屉' }).click();
-    const featureTestId = `canvas-node-feature-${feature.id}`;
-    await expect(pageA.getByTestId(featureTestId)).toBeVisible();
-    await expect(pageB.getByTestId(featureTestId)).toBeVisible();
+    const designStageTestId = `canvas-node-requirement_design_phase-${requirement.id}`;
+    await expect(pageA.getByTestId(designStageTestId)).toBeVisible();
+    await expect(pageB.getByTestId(designStageTestId)).toBeVisible();
     await pageA.waitForTimeout(1200);
-    const before = await getNodeTransform(pageB, featureTestId);
-    const box = await pageA.getByTestId(featureTestId).boundingBox();
+    const before = await getNodeTransform(pageB, designStageTestId);
+    const box = await pageA.getByTestId(designStageTestId).boundingBox();
     expect(box).not.toBeNull();
     const startedAt = Date.now();
     await pageA.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
     await pageA.mouse.down();
     await pageA.mouse.move(box!.x + box!.width / 2 + 120, box!.y + box!.height / 2 + 70, { steps: 10 });
     await pageA.mouse.up();
-    await expect.poll(() => getNodeTransform(pageB, featureTestId), { timeout: 2000 }).not.toBe(before);
+    await expect.poll(() => getNodeTransform(pageB, designStageTestId), { timeout: 2000 }).not.toBe(before);
     expect(Date.now() - startedAt).toBeLessThanOrEqual(2000);
     await attachScreenshot(pageB, testInfo, 'collaboration-canvas-drag-synced');
   } finally {

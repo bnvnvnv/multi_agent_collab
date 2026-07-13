@@ -123,8 +123,8 @@ function scheduleBusinessRefresh(
   scheduler.schedule(['timeline']);
   scheduler.schedule(['project-stats', projectId]);
   scheduler.schedule(['canvas', projectId]);
-  // 任一研发事实变化都可能让已批准阶段的 evidence hash 或前序批准链失效。
-  scheduler.schedule(['feature-stage-review']);
+  // 任一研发事实变化都可能让六阶段批准的 evidence hash 或前序批准链失效。
+  scheduler.schedule(['stage-review']);
   if (targetType === 'task' || event.eventType.startsWith('task.')) {
     scheduler.schedule(['work-queue', projectId]);
     scheduler.schedule(['tasks', projectId]);

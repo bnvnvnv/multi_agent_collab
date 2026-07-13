@@ -7,7 +7,6 @@ import {
   registerMember,
   createRequirement,
   approveRequirement,
-  approveFeatureStage,
   createFeature,
   createDesignDoc,
   createContract,
@@ -29,9 +28,8 @@ afterAll(destroyTestApp);
 
 async function preparedFeatureId(title: string) {
   const requirement = await createRequirement(app, projectId, `${title}-需求`);
-  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
   await approveRequirement(app, reviewer, requirement.id);
-  await approveFeatureStage(app, reviewer, feature.id, 'feature');
+  const feature = await createFeature(app, projectId, [requirement.id], `${title}-功能点`);
   return feature.id as string;
 }
 
@@ -43,13 +41,31 @@ async function preparedDevelopmentFeatureId(title: string) {
 interface Draft {
   taskName: string; goal: string; description: string;
   boundary: { inScope: string[]; outOfScope: string[] };
-  completionCriteria: string[]; estimatedComplexity: string; estimatedHours: number;
+  completionCriteria: string[]; testRequirements: string[]; estimatedComplexity: string; estimatedHours: number;
   impactAreas: Array<{ areaType: string; areaKey: string; changeType: string }>;
   dependencies: string[]; suggestedDependencies: string[]; reasoning: string;
 }
 
 describe('POST /design-docs/{id}/suggest-split', () => {
-  it('按契约类型生成任务草案（字段完整），外加测试任务；api 依赖 data', async () => {
+  it('缺少结构化设计和契约时拒绝生成可创建的占位草案', async () => {
+    const featureId = await preparedFeatureId('ss-missing-evidence');
+    const design = await createDesignDoc(app, projectId, [featureId], 'ss-无拆分依据设计');
+
+    const res = await request(app).post(`/api/v1/design-docs/${design.id}/suggest-split`).set(DEV_AUTH).send({});
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('WORKFLOW_STAGE_EVIDENCE_INCOMPLETE');
+    expect(res.body.message).toContain('结构化设计或契约');
+    expect(res.body.details).toMatchObject({
+      stage: 'split',
+      designDocId: design.id,
+      designVersion: design.version,
+      missingConditions: ['structured_design_or_contract'],
+    });
+    expect(res.body.strategies).toBeUndefined();
+  });
+
+  it('按契约类型生成可交付任务草案并内嵌测试要求；api 依赖 data', async () => {
     const featureId = await preparedFeatureId('ss-contract');
     const design = await createDesignDoc(app, projectId, [featureId], 'ss-契约设计');
     await createContract(app, projectId, design.id, 'ss-核销接口'); // api 契约
@@ -67,28 +83,30 @@ describe('POST /design-docs/{id}/suggest-split', () => {
     expect(strategy.strategy).toBe('by_api');
     expect(strategy.taskCount).toBe(strategy.suggestions.length);
     const drafts = strategy.suggestions as Draft[];
-    // api 契约 → 接口任务；data 契约 → 表结构任务；外加测试任务
+    // api 契约 → 接口任务；data 契约 → 表结构任务；测试要求归属各实现任务。
     const apiDraft = drafts.find((d) => d.impactAreas.some((a) => a.areaType === 'api'))!;
     const dataDraft = drafts.find((d) => d.impactAreas.some((a) => a.areaType === 'table'))!;
-    const testDraft = drafts.find((d) => d.taskName.startsWith('测试'))!;
     expect(apiDraft).toBeTruthy();
     expect(dataDraft).toBeTruthy();
-    expect(testDraft).toBeTruthy();
+    expect(drafts).toHaveLength(2);
+    expect(drafts.some((d) => d.taskName.startsWith('测试'))).toBe(false);
     // 任务草案字段完整性（可直接用于 POST /tasks 的契约要素）
     for (const d of drafts) {
       expect(d.goal).toBeTruthy();
       expect(d.boundary.inScope.length).toBeGreaterThan(0);
       expect(Array.isArray(d.boundary.outOfScope)).toBe(true);
       expect(d.completionCriteria.length).toBeGreaterThan(0);
+      expect(d.testRequirements.length).toBeGreaterThan(0);
       expect(d.impactAreas.length).toBeGreaterThan(0);
       expect(typeof d.estimatedHours).toBe('number');
       expect(['simple', 'medium', 'complex']).toContain(d.estimatedComplexity);
       expect(Array.isArray(d.suggestedDependencies)).toBe(true);
       expect(d.reasoning).toBeTruthy();
     }
-    // api 任务依赖表结构任务；测试任务依赖全部实现任务
+    // api 任务依赖表结构任务；每个实现任务携带自己的测试要求。
     expect(apiDraft.suggestedDependencies).toContain(dataDraft.taskName);
-    expect(testDraft.suggestedDependencies).toEqual(expect.arrayContaining([apiDraft.taskName, dataDraft.taskName]));
+    expect(apiDraft.testRequirements.join(' ')).toContain(apiDraft.taskName);
+    expect(dataDraft.testRequirements.join(' ')).toContain(dataDraft.taskName);
     expect(apiDraft.impactAreas[0].areaKey).toBe('POST:/api/orders/{orderId}/pay'); // 契约 schema_json 的 method+path
   });
 

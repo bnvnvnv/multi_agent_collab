@@ -15,45 +15,46 @@
 1. 创建项目。
 2. 创建仓库 order-service。
 3. 创建需求“订单支付支持优惠券抵扣”。
-4. 创建功能点“支付接口支持 couponId”。
-5. 创建设计文档。
-6. 创建 API Contract。
-7. 创建 Data Contract。
-8. 冻结 Contract。
-9. 创建任务“改造订单支付接口”。
-10. 任务提交评审并 approved。
-11. Agent 领取任务。
-12. Agent 获取 Context Package。
-13. Agent 提交 ChangeSet 和 commit。
-14. 测试 Agent 创建测试用例。
-15. 测试 Agent 提交 passed TestRun。
-16. 评审 Agent 提交 ChangeSet approved Review。
-17. 调用 complete task。
-18. 验证任务 done。
-19. 验证需求 done 或 progressing to done。
+4. 提交 Requirement analysis 评审并由独立 reviewer approved；批准前断言 design 节点不存在。
+5. analysis 批准后断言需求设计节点首次出现。
+6. 创建设计文档、API Contract、Data Contract，并分别评审和冻结。
+7. 在需求设计中创建 Feature“支付接口支持 couponId”并绑定验收标准。
+8. 提交 Requirement design 评审并 approved；批准前断言 split 节点不存在。
+9. design 批准后断言任务拆分节点首次出现。
+10. 创建任务“改造订单支付接口”，声明 Feature 覆盖、边界、影响范围、依赖和完成标准。
+11. 提交唯一 Requirement split 评审并 approved；该 Revision 固化全部 TaskContract，不逐 Task 创建契约评审。
+12. split 批准事务原子将 Task 释放到 ready；断言真实代码编写节点首次出现，Feature 不作为主节点。
+13. Agent 领取 Task、获取 Context Package 并开始开发。
+14. Agent 提交 ChangeSet 和 commit；断言响应无 reviewRound，工作池无 target=changeset 的 review 工作。
+15. 提交 Task development 阶段评审；独立 reviewer 检出该 Revision 固化的 commit 并 approved，随后测试节点首次出现。
+16. 测试 Agent 在同一测试节点创建多个 TestCase，并对当前 ChangeSet 提交 passed TestRun。
+17. 提交 Task verification 阶段评审并 approved，随后验收节点首次出现。
+18. 验收 Agent 重算完整 Completion Gate，提交 Task acceptance 阶段评审。
+19. 独立 reviewer approved 后，验证批准事务已原子将 Task 和 Requirement 置为 done，无额外 complete task。
 
 ### 期望
 
 - 所有关键步骤有 Timeline；
 - 任务最终 done；
 - 需求状态正确；
-- 画布节点绿色。
+- 完整单 Task 画布恰好 6 个主节点、5 条 `workflow_next` 边；
+- 每一步只有当前节点批准后才派生下一节点。
 
 ## 场景 2：测试失败后修复
 
 ### 步骤
 
-1. 完成场景 1 到提交 ChangeSet。
+1. 完成场景 1 到 Task development 当前批准、测试节点首次出现。
 2. 创建测试用例。
 3. 提交 failed TestRun，原因：payAmount 未抵扣。
 4. 验证任务状态 test_failed。
 5. 验证 Issue 自动生成。
-6. 验证 complete task 失败。
+6. 验证 acceptance 阶段不能通过完成门禁，Task 不进入 done。
 7. 开发 Agent 获取 failed tests。
 8. 提交第二个 ChangeSet。
 9. 提交 passed TestRun。
-10. 提交 Review approved。
-11. complete task。
+10. 重新提交 development/verification 阶段并分别由独立 reviewer approved。
+11. 提交 acceptance 阶段并由独立 reviewer approved，验证 Task 自动 done。
 
 ### 期望
 
@@ -66,18 +67,19 @@
 
 ### 步骤
 
-1. 提交 ChangeSet。
-2. 评审 Agent 提交 changes_requested。
+1. 提交 ChangeSet，并提交 Task development 阶段评审。
+2. 评审 Agent 对该 Task development ReviewRound 提交 changes_requested。
 3. 验证 Issue 自动生成。
 4. 验证任务状态 review_failed。
 5. 开发 Agent 提交新 ChangeSet。
-6. 评审 Agent approved。
-7. 测试通过。
-8. complete task。
+6. 重新提交 Task development 阶段，并由独立 reviewer 检出新 ChangeSet commit 后 approved。
+7. 测试通过并完成 verification 当前批准。
+8. acceptance 当前批准时验证 Task 自动 done。
 
 ### 期望
 
-- 评审必须绑定 ChangeSet 版本或 id；
+- development 评审必须绑定 Task 阶段 Revision，且 snapshot 固化当前 ChangeSet id/commit；
+- 不创建独立 ChangeSet ReviewRound 或双重代码审核；
 - 打回原因可查看；
 - 任务完成前必须关闭高优先级 Issue。
 

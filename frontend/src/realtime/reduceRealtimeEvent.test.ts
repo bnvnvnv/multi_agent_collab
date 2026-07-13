@@ -82,7 +82,7 @@ describe('reduceRealtimeEvent', () => {
     expect(useRealtimeStore.getState().resyncRequiredByProject['project-a']).toBe(true);
     expect(invalidations.schedule).toHaveBeenCalledWith(['canvas', 'project-a']);
     expect(invalidations.schedule).toHaveBeenCalledWith(['planning', 'tasks', 'project-a']);
-    expect(invalidations.schedule).toHaveBeenCalledWith(['feature-stage-review']);
+    expect(invalidations.schedule).toHaveBeenCalledWith(['stage-review']);
 
     expect(reduceRealtimeEvent(queryClient, invalidations, 'project-a', {
       eventType: 'task.updated', projectId: 'project-a', sequence: '44', schemaVersion: 1,

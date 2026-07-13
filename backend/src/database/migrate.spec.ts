@@ -58,6 +58,28 @@ async function writeMigration(name: string, sql: string): Promise<void> {
   await fs.writeFile(path.join(migrationsDir, name), sql, 'utf8');
 }
 
+async function waitForGrantedTableLock(pool: pg.Pool, tableName: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const locked = (
+      await pool.query(
+        `SELECT EXISTS (
+           SELECT 1
+             FROM pg_locks held
+             JOIN pg_class relation ON relation.oid = held.relation
+             JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+            WHERE namespace.nspname = 'public' AND relation.relname = $1
+              AND held.mode = 'ShareRowExclusiveLock' AND held.granted
+         ) AS locked`,
+        [tableName],
+      )
+    ).rows[0].locked;
+    if (locked === true) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Timed out waiting for ${tableName} write barrier`);
+}
+
 beforeAll(async () => {
   const baseUrl = process.env.TEST_DATABASE_URL?.trim()
     || process.env.DATABASE_URL?.trim()
@@ -209,4 +231,374 @@ describe('runMigrations', () => {
       { id: '00000000-0000-0000-0000-000000000002', position_locked: true },
     ]);
   });
+
+  it('retires Feature-stage writes while preserving closed rounds and inactive assignments in migration 043', async () => {
+    await writeMigration('001_legacy_feature_stage.sql', `
+      CREATE TABLE review_rounds (
+        id TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        target_id TEXT,
+        target_stage TEXT,
+        status TEXT NOT NULL,
+        closed_at TIMESTAMPTZ
+      );
+      CREATE TABLE work_assignments (
+        id TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+      );
+      INSERT INTO review_rounds(id, target_type, status, closed_at) VALUES
+        ('feature-open', 'feature', 'open', NULL),
+        ('feature-approved', 'feature', 'approved', '2026-01-01T00:00:00Z'),
+        ('requirement-open', 'requirement', 'open', NULL);
+      INSERT INTO work_assignments(id, target_type, status, updated_at) VALUES
+        ('feature-active', 'feature', 'active', '2026-01-01T00:00:00Z'),
+        ('feature-completed', 'feature', 'completed', '2026-01-01T00:00:00Z'),
+        ('task-active', 'task', 'active', '2026-01-01T00:00:00Z');
+    `);
+    const pool = createPool();
+    await runMigrations(pool, { migrationsDir });
+    const retirementMigration = await fs.readFile(
+      path.resolve(__dirname, '../../migrations/043_retire_legacy_feature_stage_writes.sql'),
+      'utf8',
+    );
+    await writeMigration('043_retire_legacy_feature_stage_writes.sql', retirementMigration);
+
+    await expect(runMigrations(pool, { migrationsDir })).resolves.toEqual([
+      '043_retire_legacy_feature_stage_writes.sql',
+    ]);
+    const rounds = await pool.query(
+      'SELECT id, status, closed_at FROM review_rounds ORDER BY id',
+    );
+    expect(rounds.rows).toEqual([
+      { id: 'feature-approved', status: 'approved', closed_at: new Date('2026-01-01T00:00:00Z') },
+      { id: 'feature-open', status: 'superseded', closed_at: expect.any(Date) },
+      { id: 'requirement-open', status: 'open', closed_at: null },
+    ]);
+    const assignments = await pool.query(
+      'SELECT id, status, updated_at FROM work_assignments ORDER BY id',
+    );
+    expect(assignments.rows).toEqual([
+      { id: 'feature-active', status: 'released', updated_at: expect.any(Date) },
+      { id: 'feature-completed', status: 'completed', updated_at: new Date('2026-01-01T00:00:00Z') },
+      { id: 'task-active', status: 'active', updated_at: new Date('2026-01-01T00:00:00Z') },
+    ]);
+    expect(assignments.rows[0].updated_at.getTime()).toBeGreaterThan(new Date('2026-01-01T00:00:00Z').getTime());
+
+    await expect(
+      pool.query(
+        `INSERT INTO review_rounds(id, target_type, status) VALUES ('feature-reopened', 'feature', 'open')`,
+      ),
+    ).rejects.toThrow(/review_rounds_no_feature_stage_review_check/);
+    await expect(
+      pool.query(
+        `INSERT INTO review_rounds(id, target_type, status, closed_at)
+         VALUES ('feature-forged-closed', 'feature', 'approved', now())`,
+      ),
+    ).rejects.toThrow(/review_rounds_no_feature_stage_review_check/);
+    await expect(
+      pool.query(
+        `UPDATE review_rounds SET closed_at = now() WHERE id = 'feature-approved'`,
+      ),
+    ).rejects.toThrow(/review_rounds_no_feature_stage_review_check/);
+    await expect(
+      pool.query(
+        `INSERT INTO work_assignments(id, target_type, status, updated_at)
+         VALUES ('feature-reclaimed', 'feature', 'active', now())`,
+      ),
+    ).rejects.toThrow(/work_assignments_no_active_feature_check/);
+  });
+
+  it('retires duplicate ChangeSet reviews and prevents new ones in migration 044', async () => {
+    await writeMigration('001_legacy_changeset_reviews.sql', `
+      CREATE TABLE review_rounds (
+        id TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        target_id TEXT,
+        target_stage TEXT,
+        status TEXT NOT NULL,
+        closed_at TIMESTAMPTZ
+      );
+      CREATE TABLE work_assignments (
+        id TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        previous_status TEXT,
+        assignee_account_id TEXT,
+        assignee_api_key_id TEXT,
+        assignee_agent_id TEXT,
+        deleted_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE changesets (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        review_status TEXT,
+        submitted_at TIMESTAMPTZ NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE task_leases (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        status TEXT NOT NULL
+      );
+      CREATE TABLE timeline_events (
+        project_id TEXT,
+        event_type TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT,
+        actor_display_name TEXT,
+        summary TEXT NOT NULL,
+        payload JSONB NOT NULL
+      );
+      INSERT INTO review_rounds(id, target_type, status, closed_at) VALUES
+        ('changeset-open', 'changeset', 'open', NULL),
+        ('changeset-approved', 'changeset', 'approved', '2026-01-01T00:00:00Z'),
+        ('task-open', 'task', 'open', NULL);
+      INSERT INTO work_assignments(id, target_type, status, updated_at) VALUES
+        ('changeset-active', 'changeset', 'active', '2026-01-01T00:00:00Z'),
+        ('changeset-completed', 'changeset', 'completed', '2026-01-01T00:00:00Z'),
+        ('task-active', 'task', 'active', '2026-01-01T00:00:00Z');
+      INSERT INTO tasks
+        (id, project_id, title, status, assignee_account_id, assignee_api_key_id,
+         assignee_agent_id, updated_at)
+      VALUES
+        ('legacy-task', 'project-1', 'Legacy delivery', 'code_reviewing', 'account-1',
+         'key-1', 'agent-1', '2026-01-01T00:00:00Z'),
+        ('done-task', 'project-1', 'Completed delivery', 'done', NULL, NULL, NULL,
+         '2026-01-01T00:00:00Z');
+      INSERT INTO changesets(id, task_id, status, review_status, submitted_at, updated_at) VALUES
+        ('legacy-changeset', 'legacy-task', 'code_reviewing', 'approved',
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+        ('done-changeset', 'done-task', 'approved', 'approved',
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO task_leases(id, task_id, status) VALUES
+        ('legacy-lease', 'legacy-task', 'active'),
+        ('done-lease', 'done-task', 'released');
+    `);
+    const pool = createPool();
+    await runMigrations(pool, { migrationsDir });
+    const retirementMigration = await fs.readFile(
+      path.resolve(__dirname, '../../migrations/044_retire_changeset_reviews.sql'),
+      'utf8',
+    );
+    await writeMigration('044_retire_changeset_reviews.sql', retirementMigration);
+
+    await expect(runMigrations(pool, { migrationsDir })).resolves.toEqual([
+      '044_retire_changeset_reviews.sql',
+    ]);
+    expect((await pool.query('SELECT id, status, closed_at FROM review_rounds ORDER BY id')).rows).toEqual([
+      { id: 'changeset-approved', status: 'approved', closed_at: new Date('2026-01-01T00:00:00Z') },
+      { id: 'changeset-open', status: 'superseded', closed_at: expect.any(Date) },
+      { id: 'task-open', status: 'open', closed_at: null },
+    ]);
+    expect((await pool.query('SELECT id, status, updated_at FROM work_assignments ORDER BY id')).rows).toEqual([
+      { id: 'changeset-active', status: 'released', updated_at: expect.any(Date) },
+      { id: 'changeset-completed', status: 'completed', updated_at: new Date('2026-01-01T00:00:00Z') },
+      { id: 'task-active', status: 'active', updated_at: new Date('2026-01-01T00:00:00Z') },
+    ]);
+    expect((await pool.query(
+      `SELECT id, status, previous_status, assignee_account_id
+         FROM tasks ORDER BY id`,
+    )).rows).toEqual([
+      { id: 'done-task', status: 'done', previous_status: null, assignee_account_id: null },
+      { id: 'legacy-task', status: 'ready', previous_status: 'code_reviewing', assignee_account_id: null },
+    ]);
+    expect((await pool.query(
+      `SELECT id, status, review_status FROM changesets ORDER BY id`,
+    )).rows).toEqual([
+      { id: 'done-changeset', status: 'approved', review_status: 'approved' },
+      { id: 'legacy-changeset', status: 'submitted', review_status: null },
+    ]);
+    expect((await pool.query('SELECT id, status FROM task_leases ORDER BY id')).rows).toEqual([
+      { id: 'done-lease', status: 'released' },
+      { id: 'legacy-lease', status: 'released' },
+    ]);
+    expect((await pool.query(
+      `SELECT event_type, target_id, payload FROM timeline_events`,
+    )).rows).toEqual([{
+      event_type: 'task.phase17_delivery_requeued',
+      target_id: 'legacy-task',
+      payload: expect.objectContaining({
+        fromStatus: 'code_reviewing',
+        toStatus: 'ready',
+        changesetId: 'legacy-changeset',
+      }),
+    }]);
+
+    await expect(
+      pool.query(
+        `INSERT INTO review_rounds(id, target_type, status)
+         VALUES ('changeset-reopened', 'changeset', 'open')`,
+      ),
+    ).rejects.toThrow(/review_rounds_no_changeset_review_check/);
+    await expect(
+      pool.query(
+        `INSERT INTO work_assignments(id, target_type, status, updated_at)
+         VALUES ('changeset-reclaimed', 'changeset', 'active', now())`,
+      ),
+    ).rejects.toThrow(/work_assignments_no_active_changeset_review_check/);
+  });
+
+  it.each([
+    {
+      migrationName: '043_retire_legacy_feature_stage_writes.sql',
+      targetType: 'feature',
+      reviewConstraint: 'review_rounds_no_feature_stage_review_check',
+      assignmentConstraint: 'work_assignments_no_active_feature_check',
+    },
+    {
+      migrationName: '044_retire_changeset_reviews.sql',
+      targetType: 'changeset',
+      reviewConstraint: 'review_rounds_no_changeset_review_check',
+      assignmentConstraint: 'work_assignments_no_active_changeset_review_check',
+    },
+  ])(
+    '$migrationName blocks concurrent legacy writes before cleanup',
+    async ({ migrationName, targetType, reviewConstraint, assignmentConstraint }) => {
+      await writeMigration('001_legacy_retirement_race.sql', `
+        CREATE TABLE review_rounds (
+          id TEXT PRIMARY KEY,
+          target_type TEXT NOT NULL,
+          target_id TEXT,
+          target_stage TEXT,
+          status TEXT NOT NULL,
+          closed_at TIMESTAMPTZ
+        );
+        CREATE TABLE work_assignments (
+          id TEXT PRIMARY KEY,
+          target_type TEXT NOT NULL,
+          status TEXT NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL,
+          previous_status TEXT,
+          assignee_account_id TEXT,
+          assignee_api_key_id TEXT,
+          assignee_agent_id TEXT,
+          deleted_at TIMESTAMPTZ,
+          updated_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE TABLE changesets (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          review_status TEXT,
+          submitted_at TIMESTAMPTZ NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE TABLE task_leases (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          status TEXT NOT NULL
+        );
+        CREATE TABLE timeline_events (
+          project_id TEXT,
+          event_type TEXT NOT NULL,
+          target_type TEXT NOT NULL,
+          target_id TEXT,
+          actor_display_name TEXT,
+          summary TEXT NOT NULL,
+          payload JSONB NOT NULL
+        );
+        CREATE FUNCTION hold_retirement_cleanup()
+        RETURNS TRIGGER
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+          PERFORM pg_advisory_xact_lock(1704, 1744);
+          RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER hold_retirement_cleanup
+          BEFORE UPDATE ON review_rounds
+          FOR EACH ROW EXECUTE FUNCTION hold_retirement_cleanup();
+        INSERT INTO review_rounds(id, target_type, status)
+          VALUES ('legacy-open', '${targetType}', 'open');
+        INSERT INTO work_assignments(id, target_type, status, updated_at)
+          VALUES ('legacy-active', '${targetType}', 'active', now());
+      `);
+      const setupPool = createPool();
+      await runMigrations(setupPool, { migrationsDir });
+      const retirementMigration = await fs.readFile(
+        path.resolve(__dirname, `../../migrations/${migrationName}`),
+        'utf8',
+      );
+      expect(retirementMigration).toContain(
+        'LOCK TABLE review_rounds, work_assignments IN SHARE ROW EXCLUSIVE MODE;',
+      );
+      await writeMigration(migrationName, retirementMigration);
+
+      const gatePool = createPool();
+      const migrationPool = createPool();
+      const writerPool = createPool();
+      const observerPool = createPool();
+      const gateClient = await gatePool.connect();
+      const writerClient = await writerPool.connect();
+      let gateHeld = false;
+      let migrationPromise: Promise<string[]> | null = null;
+      try {
+        await gateClient.query('SELECT pg_advisory_lock($1, $2)', [1_704, 1_744]);
+        gateHeld = true;
+        migrationPromise = runMigrations(migrationPool, { migrationsDir });
+        await waitForGrantedTableLock(observerPool, 'review_rounds');
+        await waitForGrantedTableLock(observerPool, 'work_assignments');
+
+        await writerClient.query("SET lock_timeout = '200ms'");
+        await expect(
+          writerClient.query(
+            `INSERT INTO review_rounds(id, target_type, status)
+             VALUES ('racing-round', $1, 'open')`,
+            [targetType],
+          ),
+        ).rejects.toThrow(/lock timeout/i);
+        await expect(
+          writerClient.query(
+            `INSERT INTO work_assignments(id, target_type, status, updated_at)
+             VALUES ('racing-assignment', $1, 'active', now())`,
+            [targetType],
+          ),
+        ).rejects.toThrow(/lock timeout/i);
+
+        await gateClient.query('SELECT pg_advisory_unlock($1, $2)', [1_704, 1_744]);
+        gateHeld = false;
+        await expect(migrationPromise).resolves.toEqual([migrationName]);
+        await writerClient.query("SET lock_timeout = '0'");
+        await expect(
+          writerClient.query(
+            `INSERT INTO review_rounds(id, target_type, status)
+             VALUES ('post-migration-round', $1, 'open')`,
+            [targetType],
+          ),
+        ).rejects.toThrow(new RegExp(reviewConstraint));
+        await expect(
+          writerClient.query(
+            `INSERT INTO work_assignments(id, target_type, status, updated_at)
+             VALUES ('post-migration-assignment', $1, 'active', now())`,
+            [targetType],
+          ),
+        ).rejects.toThrow(new RegExp(assignmentConstraint));
+      } finally {
+        if (gateHeld) {
+          await gateClient.query('SELECT pg_advisory_unlock($1, $2)', [1_704, 1_744]);
+        }
+        writerClient.release();
+        gateClient.release();
+        if (migrationPromise) await migrationPromise.catch(() => undefined);
+      }
+    },
+  );
 });

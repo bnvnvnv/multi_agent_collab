@@ -86,7 +86,7 @@
 - Commit：见 ChangeSet 中 commit 记录
 - 测试用例：优惠券抵扣测试用例 ID
 - 测试结果：对应 TestRun ID
-- 评审记录：ChangeSet Review ID
+- 评审记录：Task development ReviewRound ID（Revision 固化当前 ChangeSet）
 
 > commit 记录使用 changeset_template.md 承载、测试记录使用 test_case_template.md + test_run_template.md 承载，任务契约中仅引用其 ID。
 
@@ -98,7 +98,7 @@
 - 已使用优惠券返回 COUPON_USED；
 - 不传 couponId 时原支付流程不受影响；
 - 必要测试全部通过；
-- 代码评审通过。
+- Task development、verification 与 acceptance 对抗评审均为当前有效批准，且 acceptance 批准事务已完成 Task。
 
 ## 10. 测试要求
 

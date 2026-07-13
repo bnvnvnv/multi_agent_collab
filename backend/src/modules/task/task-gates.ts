@@ -1,8 +1,7 @@
 import type pg from 'pg';
 import { Errors } from '../../common/errors.js';
-import { parseRepositoryPathScope } from '../../common/path-scope.js';
 import { getActiveChangeset, requiredCaseLatestRuns } from '../changeset/delivery-status.js';
-import { latestApprovedFeatureStage } from '../review/feature-stage-review.js';
+import { latestApprovedWorkflowStage } from '../review/workflow-stage-review.js';
 
 export interface GateCheck {
   code: string;
@@ -174,77 +173,41 @@ async function conflictCheck(db: Db, taskId: string): Promise<GateCheck> {
   };
 }
 
-async function featureDesignStageCheck(db: Db, taskId: string): Promise<GateCheck> {
-  const featureIds = (
+async function requirementSplitStageCheck(db: Db, taskId: string): Promise<GateCheck> {
+  const requirementIds = (
     await db.query(
-      `SELECT feature_id FROM feature_tasks
-        WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
+      `SELECT requirement_id FROM task_requirements
+        WHERE task_id = $1 AND deleted_at IS NULL
+       UNION
+       SELECT requirement_feature.requirement_id
+         FROM feature_tasks feature_task
+         JOIN requirement_features requirement_feature
+           ON requirement_feature.feature_id = feature_task.feature_id
+          AND requirement_feature.deleted_at IS NULL
+        WHERE feature_task.task_id = $1 AND feature_task.deleted_at IS NULL
+       ORDER BY requirement_id`,
       [taskId],
     )
-  ).rows.map((row) => row.feature_id as string);
-  const approvals = await Promise.all(
-    featureIds.map(async (featureId) => ({
-      featureId,
-      approval: await latestApprovedFeatureStage(db, featureId, 'design'),
-    })),
-  );
-  const blockedFeatureIds = approvals.filter((item) => !item.approval).map((item) => item.featureId);
+  ).rows.map((row) => row.requirement_id as string);
+  const approvals: Array<{ requirementId: string; approval: unknown }> = [];
+  for (const requirementId of requirementIds) {
+    approvals.push({
+      requirementId,
+      approval: await latestApprovedWorkflowStage(db, 'requirement', requirementId, 'split'),
+    });
+  }
+  const blockedRequirementIds = approvals.filter((item) => !item.approval).map((item) => item.requirementId);
   return {
-    code: 'feature_design_stage_approved',
-    passed: featureIds.length > 0 && blockedFeatureIds.length === 0,
-    details: { featureIds, blockedFeatureIds },
+    code: 'requirement_split_stage_approved',
+    passed: requirementIds.length > 0 && blockedRequirementIds.length === 0,
+    details: { requirementIds, blockedRequirementIds },
   };
-}
-
-/** Task Contract 是否具备进入评审的结构化要素。 */
-export async function evaluateTaskReviewGate(db: Db, taskId: string): Promise<GateResult> {
-  const task = await loadTask(db, taskId);
-  const boundary = (task.boundary_json ?? {}) as { inScope?: unknown[] };
-  const impactCount = (
-    await db.query('SELECT count(*)::int AS n FROM impact_areas WHERE task_id = $1', [taskId])
-  ).rows[0].n as number;
-  const pathAreas = (
-    await db.query(
-      `SELECT area_key, change_type FROM impact_areas WHERE task_id = $1 AND area_type = 'path'`,
-      [taskId],
-    )
-  ).rows;
-  const writablePathScopes = pathAreas.filter(
-    (area) => area.change_type !== 'read' && parseRepositoryPathScope(area.area_key as string),
-  );
-  const featureCount = (
-    await db.query(
-      'SELECT count(*)::int AS n FROM feature_tasks WHERE task_id = $1 AND deleted_at IS NULL',
-      [taskId],
-    )
-  ).rows[0].n as number;
-  const revision = (
-    await db.query('SELECT id FROM task_versions WHERE task_id = $1 AND version = $2', [taskId, task.version])
-  ).rows[0];
-
-  return result([
-    { code: 'goal_present', passed: typeof task.goal === 'string' && task.goal.trim().length > 0 },
-    { code: 'boundary_in_scope_present', passed: Array.isArray(boundary.inScope) && boundary.inScope.length > 0 },
-    {
-      code: 'completion_criteria_present',
-      passed: Array.isArray(task.completion_criteria) && task.completion_criteria.length > 0,
-    },
-    { code: 'impact_areas_present', passed: impactCount > 0, details: { count: impactCount } },
-    {
-      code: 'writable_path_scope_present',
-      passed: writablePathScopes.length > 0,
-      details: { count: writablePathScopes.length },
-    },
-    { code: 'feature_links_present', passed: featureCount > 0, details: { count: featureCount } },
-    { code: 'immutable_revision_present', passed: Boolean(revision), details: { revisionId: revision?.id ?? null } },
-    await contractBaselineCheck(db, taskId),
-  ]);
 }
 
 /** 任务领取前置条件，供直连 claim、claim-next 和可解释 Gate API 共用。 */
 export async function evaluateTaskClaimGate(db: Db, taskId: string): Promise<GateResult> {
   return result([
-    await featureDesignStageCheck(db, taskId),
+    await requirementSplitStageCheck(db, taskId),
     await hardDependencyCheck(db, taskId),
     await issueCheck(db, taskId, ['critical'], 'critical_issues_closed'),
     await conflictCheck(db, taskId),
@@ -281,22 +244,14 @@ export async function evaluateTaskCompletionGate(db: Db, taskId: string): Promis
         headCommitSha: gitVerification?.head_commit_sha ?? null,
       },
     });
-    const reviewRound = (
-      await db.query(
-        `SELECT id, status, revision_id
-           FROM review_rounds
-          WHERE target_type = 'changeset' AND target_id = $1
-          ORDER BY round_number DESC LIMIT 1`,
-        [changeset.id],
-      )
-    ).rows[0];
+    const developmentApproval = await latestApprovedWorkflowStage(db, 'task', taskId, 'development');
     checks.push({
       code: 'code_review_approved',
-      passed: changeset.review_status === 'approved' && reviewRound?.status === 'approved'
-        && reviewRound.revision_id === changeset.id,
+      passed: changeset.review_status === 'approved' && Boolean(developmentApproval),
       details: {
-        reviewRoundId: reviewRound?.id ?? null,
-        reviewRoundStatus: reviewRound?.status ?? null,
+        reviewRoundId: developmentApproval?.reviewRoundId ?? null,
+        reviewRoundStatus: developmentApproval ? 'approved' : null,
+        targetStage: 'development',
       },
     });
     const cases = await requiredCaseLatestRuns(db, taskId, changeset.id);

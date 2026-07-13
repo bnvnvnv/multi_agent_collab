@@ -6,11 +6,13 @@ import { STATUS_COLORS, STATUS_TEXT_COLORS, statusLabel, statusTone } from '../.
 
 interface StatusBadgeProps {
   status: string | undefined | null;
+  /** Workflow cards may use product-facing wording without changing the canonical status. */
+  label?: string;
   /** small：画布节点内使用的紧凑尺寸 */
   size?: 'normal' | 'small';
 }
 
-export default function StatusBadge({ status, size = 'normal' }: StatusBadgeProps) {
+export default function StatusBadge({ status, label, size = 'normal' }: StatusBadgeProps) {
   const tone = statusTone(status);
   const color = STATUS_COLORS[tone];
   // 文字用加深变体，保证浅色背景上的可读性（点/边保持原状态色）
@@ -23,7 +25,7 @@ export default function StatusBadge({ status, size = 'normal' }: StatusBadgeProp
     >
       {/* 色点 + 文本，双通道表达状态 */}
       <span className="status-badge__dot" style={{ background: color }} aria-hidden="true" />
-      {statusLabel(status)}
+      {label ?? statusLabel(status)}
     </span>
   );
 }

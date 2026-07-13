@@ -1,10 +1,25 @@
 import type {
   CanvasReviewSummary,
-  CanvasWorkflowPhase,
-  FeatureReviewStage,
+  WorkflowReviewStage,
 } from '../api/types';
 
 export type StageReviewValidity = 'none' | 'current' | 'stale' | 'unknown';
+
+/**
+ * Product-facing state of one six-stage node. Execution, evidence and blockers are
+ * orthogonal qualifiers and must never introduce another value here.
+ */
+export type WorkflowStageReviewState =
+  | 'available'
+  | 'pending_review'
+  | 'approved'
+  | 'changes_requested';
+
+export interface WorkflowStageReviewFacts {
+  latestStatus?: string | null;
+  effectiveStatus?: string | null;
+  isCurrent?: boolean;
+}
 
 export interface StageReviewPresentation {
   status: string | null;
@@ -14,26 +29,89 @@ export interface StageReviewPresentation {
 
 export type StageReviewActionMode = 'submit' | 'review' | 'none';
 
-const STAGE_LABELS: Record<FeatureReviewStage, string> = {
-  feature: '功能点',
-  design: '方案设计',
-  development: '编码实现',
-  verification: '测试用例',
-  acceptance: '完整验收',
+const WORKFLOW_STAGE_LABELS: Record<WorkflowReviewStage, string> = {
+  analysis: '需求分析',
+  design: '需求设计',
+  split: '任务拆分',
+  development: '代码编写',
+  verification: '测试',
+  acceptance: '验收',
 };
 
-export function isFeatureReviewStage(stage: string | null | undefined): stage is FeatureReviewStage {
-  return Boolean(stage && stage in STAGE_LABELS);
+const WORKFLOW_REVIEW_STATE_LABELS: Record<WorkflowStageReviewState, string> = {
+  available: '待领取',
+  pending_review: '待审核',
+  approved: '审核通过',
+  changes_requested: '审核不通过',
+};
+
+const PENDING_REVIEW_STATUSES = new Set(['open', 'pending_review', 'submitted_for_review']);
+const REJECTED_REVIEW_STATUSES = new Set(['changes_requested', 'rejected']);
+const INVALID_APPROVAL_STATUSES = new Set([
+  'stale',
+  'stale_review',
+  'context_stale',
+  'approval_unknown',
+]);
+
+function normalizedStatus(status: string | null | undefined): string {
+  return (status ?? '').trim().toLowerCase();
 }
 
-export function featureReviewStageForPhase(
-  phase: CanvasWorkflowPhase | undefined,
-): FeatureReviewStage | undefined {
-  return phase && phase !== 'requirement' ? phase : undefined;
+/**
+ * Resolves the strict four-state review lifecycle. In particular, an historical
+ * approval is fail-closed unless the server explicitly returns both
+ * effectiveStatus=approved and isCurrent=true.
+ */
+export function workflowStageReviewState(
+  facts: WorkflowStageReviewFacts | null | undefined,
+  fallbackStatus?: string | null,
+): WorkflowStageReviewState {
+  const effectiveStatus = normalizedStatus(facts?.effectiveStatus);
+  const latestStatus = normalizedStatus(facts?.latestStatus);
+
+  if (INVALID_APPROVAL_STATUSES.has(effectiveStatus)) return 'available';
+  if (effectiveStatus === 'approved') {
+    return facts?.isCurrent === true ? 'approved' : 'available';
+  }
+  if (REJECTED_REVIEW_STATUSES.has(effectiveStatus)) return 'changes_requested';
+  if (PENDING_REVIEW_STATUSES.has(effectiveStatus)) return 'pending_review';
+
+  // latestStatus remains useful for open/rejected rounds, but is never sufficient
+  // to prove an approval current.
+  if (latestStatus === 'approved' || INVALID_APPROVAL_STATUSES.has(latestStatus)) return 'available';
+  if (REJECTED_REVIEW_STATUSES.has(latestStatus)) return 'changes_requested';
+  if (PENDING_REVIEW_STATUSES.has(latestStatus)) return 'pending_review';
+
+  const fallback = normalizedStatus(fallbackStatus);
+  if (REJECTED_REVIEW_STATUSES.has(fallback)) return 'changes_requested';
+  if (PENDING_REVIEW_STATUSES.has(fallback)) return 'pending_review';
+  return 'available';
 }
 
-export function featureReviewStageLabel(stage: FeatureReviewStage | string | null | undefined): string | null {
-  return isFeatureReviewStage(stage) ? STAGE_LABELS[stage] : null;
+export function workflowStageReviewStateLabel(
+  state: WorkflowStageReviewState,
+): string {
+  return WORKFLOW_REVIEW_STATE_LABELS[state];
+}
+
+export function isWorkflowReviewStage(stage: string | null | undefined): stage is WorkflowReviewStage {
+  return Boolean(stage && stage in WORKFLOW_STAGE_LABELS);
+}
+
+export function workflowReviewStageForScope(
+  scopeType: string | null | undefined,
+  stage: string | null | undefined,
+): WorkflowReviewStage | undefined {
+  if (!isWorkflowReviewStage(stage)) return undefined;
+  const type = (scopeType ?? '').toLowerCase();
+  if (type === 'requirement' && (stage === 'analysis' || stage === 'design' || stage === 'split')) return stage;
+  if (type === 'task' && (stage === 'development' || stage === 'verification' || stage === 'acceptance')) return stage;
+  return undefined;
+}
+
+export function workflowReviewStageLabel(stage: string | null | undefined): string | null {
+  return isWorkflowReviewStage(stage) ? WORKFLOW_STAGE_LABELS[stage] : null;
 }
 
 /**

@@ -91,5 +91,7 @@ sequenceDiagram
 - 改造支付接口；
 - 增加优惠券校验 client；
 - 增加支付记录字段；
-- 增加接口测试；
 - 支付成功核销优惠券。
+
+上述每个开发 Task 都必须内含正常路径、边界和失败路径的 `testRequirements`；后续在各自唯一测试节点中
+展开多个 TestCase，不另拆“增加接口测试”任务。拆分 Agent 可按边界让一个 Task 覆盖一个或多个 Feature。

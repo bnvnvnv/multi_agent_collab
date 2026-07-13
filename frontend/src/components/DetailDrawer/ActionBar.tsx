@@ -1,7 +1,7 @@
 /**
  * 详情抽屉操作栏：按实体类型 + 当前状态渲染合法的人工干预动作按钮。
  * 状态主要由协作 Agent 通过 API 推进，这里是人工兜底入口（P0-7）。
- * 所有动作失败统一走 toastApiError（code + message）；complete 失败时把
+ * 所有动作失败统一走 toastApiError（code + message）；服务端门禁失败时把
  * missingConditions 翻译成中文逐项提示。
  */
 import { useState } from 'react';
@@ -23,7 +23,7 @@ export interface ActionBarProps {
 /** complete 裁决缺失条件 → 中文 */
 const MISSING_CONDITION_LABELS: Record<string, string> = {
   has_valid_changeset: '缺少有效的变更集',
-  code_review_approved: '代码评审未通过',
+  code_review_approved: '代码编写阶段审核未通过',
   required_tests_passed: '必测用例未全部通过',
   critical_high_issues_closed: '存在未关闭的严重/高危问题',
   hard_dependencies_done: '存在未完成的依赖 Agent 工作项',
@@ -84,7 +84,7 @@ export default function ActionBar({ entityType, entityId, status }: ActionBarPro
     queryClient.invalidateQueries({ queryKey: ['issue', entityId] });
     queryClient.invalidateQueries({ queryKey: ['work-queue'] });
     queryClient.invalidateQueries({ queryKey: ['project-stats'] });
-    queryClient.invalidateQueries({ queryKey: ['feature-stage-review'] });
+    queryClient.invalidateQueries({ queryKey: ['stage-review'] });
   };
 
   const action = useMutation({
@@ -128,7 +128,8 @@ export default function ActionBar({ entityType, entityId, status }: ActionBarPro
   const buttons: React.ReactNode[] = [];
   const hints: string[] = [];
 
-  if (entityType === 'requirement' || entityType === 'design' || entityType === 'contract' || entityType === 'task') {
+  // Requirement 六阶段主流程由 WorkflowStageReviewPanel 独占提交与裁决入口。
+  if (entityType === 'design' || entityType === 'contract') {
     if (s === 'draft' || s === 'changes_requested' || s === 'clarifying' || s === 'change_pending') {
       buttons.push(
         <button key="submit" className="btn btn--sm btn--primary" disabled={busy}
@@ -237,15 +238,6 @@ export default function ActionBar({ entityType, entityId, status }: ActionBarPro
     }
     if (s === 'test_failed' || s === 'review_failed') {
       hints.push('等待 Agent 修复（测试/评审未通过由负责 Agent 提交新变更集修复）');
-    }
-    // 交付期状态：complete 由服务端裁决（缺条件时 409 并列出 missingConditions）
-    if (['in_progress', 'changeset_submitted', 'code_reviewing', 'testing', 'passed', 'ci_passed'].includes(s)) {
-      buttons.push(
-        <button key="complete" className="btn btn--sm btn--primary" disabled={busy}
-          onClick={() => run('标记完成', () => api.completeTask(entityId))}>
-          标记完成
-        </button>,
-      );
     }
   }
 

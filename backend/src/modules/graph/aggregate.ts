@@ -62,7 +62,7 @@ export async function loadProjectEntities(db: Queryable, projectId: string): Pro
   const requirements = rowsToMap(
     (
       await db.query(
-        `SELECT id, title, status, priority, seq, created_at
+        `SELECT id, title, status, priority, seq, version, created_at
          FROM requirements WHERE project_id = $1 AND deleted_at IS NULL`,
         [projectId],
       )
@@ -98,7 +98,7 @@ export async function loadProjectEntities(db: Queryable, projectId: string): Pro
   const tasks = rowsToMap(
     (
       await db.query(
-        `SELECT task.id, task.title, task.status, task.priority, task.seq,
+        `SELECT task.id, task.title, task.status, task.priority, task.seq, task.version,
                 task.assignee_agent_id, agent.name AS assignee_agent_name, task.created_at
          FROM tasks task
          LEFT JOIN agent_identities agent ON agent.id = task.assignee_agent_id

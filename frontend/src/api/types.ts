@@ -152,6 +152,7 @@ export interface TaskDraftSuggestion {
   goal: string;
   boundary: { inScope: string[]; outOfScope: string[] };
   completionCriteria: string[];
+  testRequirements: string[];
   estimatedComplexity: 'simple' | 'medium' | 'complex';
   estimatedHours: number;
   impactAreas: ImpactAreaInput[];
@@ -192,7 +193,8 @@ export interface ReviewRound {
   projectId: string;
   targetType: 'requirement' | 'feature' | 'design_doc' | 'contract' | 'task' | 'changeset';
   targetId: string;
-  targetStage?: FeatureReviewStage | null;
+  /** Generic review targets may retain historical stage names; product workflow uses WorkflowReviewStage. */
+  targetStage?: WorkflowReviewStage | string | null;
   revisionId: string;
   revisionNumber: number;
   roundNumber: number;
@@ -210,6 +212,10 @@ export type EntityDetail = BaseDoc & {
   goal?: string | null;
   boundary?: Record<string, unknown> | null;
   completionCriteria?: string[] | null;
+  testRequirements?: unknown;
+  deliverables?: unknown;
+  featureIds?: string[];
+  requirementIds?: string[];
   assigneeAgentId?: string | null;
   assigneeAccountId?: string | null;
   previousStatus?: string | null;
@@ -217,21 +223,19 @@ export type EntityDetail = BaseDoc & {
 };
 
 export type CanvasWorkflowPhase =
-  | 'requirement'
-  | 'feature'
-  | 'development'
-  | 'verification'
-  | 'acceptance';
-
-/** Domain review stages include design even though design is folded into the requirement canvas node. */
-export type FeatureReviewStage =
-  | 'feature'
+  | 'analysis'
   | 'design'
+  | 'split'
   | 'development'
   | 'verification'
   | 'acceptance';
 
-export interface FeatureStageReviewInvalidReason {
+export type RequirementReviewStage = 'analysis' | 'design' | 'split';
+export type TaskReviewStage = 'development' | 'verification' | 'acceptance';
+export type WorkflowReviewStage = RequirementReviewStage | TaskReviewStage;
+export type WorkflowScopeType = 'requirement' | 'task';
+
+export interface StageReviewInvalidReason {
   code: string;
   message: string;
   details?: Record<string, unknown>;
@@ -252,61 +256,22 @@ export interface CanvasReviewSummary {
   effectiveStatus?: string | null;
   /** 缺失时代表旧服务契约，前端不得据此把 approved 当作当前有效。 */
   isCurrent?: boolean;
-  invalidReason?: FeatureStageReviewInvalidReason | null;
+  invalidReason?: StageReviewInvalidReason | null;
 }
 
-export interface FeatureStageReviewSummary extends CanvasReviewSummary {
-  latestReviewRoundId: string | null;
-  effectiveStatus: string | null;
-  isCurrent: boolean;
-  invalidReason: FeatureStageReviewInvalidReason | null;
-  revisionId: string | null;
-  revisionNumber: number | null;
-  evidenceHash: string | null;
-  contentHash: string | null;
-  basisReviewRoundId: string | null;
-  submittedAt: string | null;
-  closedAt: string | null;
-}
-
-export interface FeatureStageGateBlocker {
+export interface StageGateBlocker {
   code: string;
   message: string;
   details?: Record<string, unknown>;
 }
 
-export interface FeatureStageGate {
-  featureId: string;
-  stage: FeatureReviewStage;
-  predecessorStage: FeatureReviewStage | null;
-  allowed: boolean;
-  approvedReviewRoundId: string | null;
-  blockers: FeatureStageGateBlocker[];
-}
-
-export interface FeatureStageEvidenceCheck {
+export interface StageEvidenceCheck {
   code: string;
   passed: boolean;
   details?: Record<string, unknown>;
 }
 
-export interface FeatureStageEvidenceGate {
-  featureId: string;
-  stage: FeatureReviewStage;
-  allowed: boolean;
-  checks: FeatureStageEvidenceCheck[];
-  blockers: FeatureStageGateBlocker[];
-}
-
-export interface FeatureStageReviewSummaryResponse {
-  featureId: string;
-  stage: FeatureReviewStage;
-  review: FeatureStageReviewSummary;
-  entryGate: FeatureStageGate;
-  evidenceGate: FeatureStageEvidenceGate;
-}
-
-export interface FeatureStageReviewContributor {
+export interface StageReviewContributor {
   accountId: string | null;
   apiKeyId: string | null;
   agentId: string | null;
@@ -314,27 +279,70 @@ export interface FeatureStageReviewContributor {
   sourceId: string;
 }
 
-export interface FeatureStageReviewRevision {
+export interface WorkflowStageReviewSummary extends CanvasReviewSummary {
+  latestReviewRoundId: string | null;
+  effectiveStatus: string | null;
+  isCurrent: boolean;
+  revisionId: string | null;
+  revisionNumber: number | null;
+  evidenceHash: string | null;
+  contentHash: string | null;
+  basisReviewRoundIds: string[];
+  submittedAt: string | null;
+  closedAt: string | null;
+}
+
+export interface WorkflowStageGate {
+  scopeType: WorkflowScopeType;
+  scopeId: string;
+  stage: WorkflowReviewStage;
+  allowed: boolean;
+  approvedReviewRoundIds: string[];
+  blockers: StageGateBlocker[];
+}
+
+export interface WorkflowStageEvidenceGate {
+  scopeType: WorkflowScopeType;
+  scopeId: string;
+  stage: WorkflowReviewStage;
+  allowed: boolean;
+  checks: StageEvidenceCheck[];
+  blockers: StageGateBlocker[];
+}
+
+export interface WorkflowStageReviewSummaryResponse {
+  scopeType: WorkflowScopeType;
+  scopeId: string;
+  stage: WorkflowReviewStage;
+  review: WorkflowStageReviewSummary;
+  entryGate: WorkflowStageGate;
+  evidenceGate: WorkflowStageEvidenceGate;
+}
+
+export interface WorkflowStageReviewRevision {
   id: string;
   revisionNumber: number;
-  basisReviewRoundId: string | null;
   evidenceHash: string;
   contentHash: string;
   snapshot: Record<string, unknown>;
-  contributors: FeatureStageReviewContributor[];
-  submittedBy: {
-    accountId: string;
-    apiKeyId: string;
-    agentId: string | null;
-  };
-  createdAt: string;
+  contributors: StageReviewContributor[];
+  basisReviewRoundIds: string[];
 }
 
-export interface FeatureStageReviewSubmission {
-  featureId: string;
-  stage: FeatureReviewStage;
-  revision: FeatureStageReviewRevision;
+export interface WorkflowStageReviewSubmission {
+  scopeType: WorkflowScopeType;
+  scopeId: string;
+  stage: WorkflowReviewStage;
+  /** analysis aliases the native Requirement revision and therefore has no workflow revision object. */
+  revision?: WorkflowStageReviewRevision;
   reviewRound: ReviewRound;
+}
+
+export interface WorkflowStageSubmissionEvidence {
+  completionSummary?: string;
+  checklist?: string[];
+  evidenceRefs?: Array<{ type: string; id: string; note?: string }>;
+  structuredEvidence?: Record<string, unknown>;
 }
 
 export interface CanvasWorkflowMetric {
@@ -368,11 +376,12 @@ export interface CanvasWorkflowData {
   detailTarget: CanvasDetailTarget;
   review: CanvasReviewSummary;
   metrics: CanvasWorkflowMetric[];
+  /** Complete de-duplicated active worker set; the canvas renders at most three workstations plus +N. */
   workers: CanvasWorkflowWorker[];
   issues?: Array<{ id: string; seq?: number | null; severity: string; status: string | null }>;
-  /** Per-feature design truth folded into the single requirement/planning node. */
+  /** Legacy v3 projection compatibility. New six-stage canvases expose design as its own phase. */
   designGates?: CanvasDesignGateSummary[];
-  /** The hidden design predecessor for a visible development node. */
+  /** Legacy v3 projection compatibility. New task branches use explicit predecessor nodes. */
   designReview?: CanvasReviewSummary;
 }
 
@@ -482,6 +491,13 @@ export interface ProjectStats {
 
 export type WorkType = 'analysis' | 'design' | 'dev' | 'review' | 'test' | 'acceptance' | 'split' | 'triage';
 export type WorkReadiness = 'ready' | 'blocked' | 'held';
+export type WorkAssignmentKind =
+  | 'requirement_analysis'
+  | 'requirement_design'
+  | 'requirement_split'
+  | 'task_development'
+  | 'task_verification'
+  | 'task_acceptance';
 
 /** 工作项统一信封（所有工种使用同一队列、占用和交接语义） */
 export interface WorkItem {
@@ -506,18 +522,19 @@ export interface WorkItem {
   /** review/test 附属任务引用 */
   task?: { id: string; seq: number; title: string } | null;
   extra?: {
+    assignmentKind?: WorkAssignmentKind;
     commitsCount?: number;
     changesetId?: string;
     pendingCases?: Array<{ id: string; title: string }>;
     severity?: string;
     reviewRoundId?: string;
     targetType?: string;
-    targetStage?: FeatureReviewStage | null;
+    targetStage?: WorkflowReviewStage | string | null;
     revisionNumber?: number;
     reviewStatus?: string;
     effectiveStatus?: string | null;
     isCurrent?: boolean;
-    invalidReason?: FeatureStageReviewInvalidReason | null;
+    invalidReason?: StageReviewInvalidReason | null;
     designDocs?: Array<{ id: string; title: string; status: string; version: number }>;
     [key: string]: unknown;
   };
@@ -719,6 +736,7 @@ export interface Review {
   projectId: string;
   targetType: string;
   targetId: string;
+  targetStage?: WorkflowReviewStage | string | null;
   targetVersion?: number | null;
   revisionId?: string;
   status: string;

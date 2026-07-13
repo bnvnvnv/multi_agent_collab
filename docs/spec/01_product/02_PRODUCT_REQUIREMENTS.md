@@ -54,16 +54,17 @@ Account -> API Key -> Agent Identity -> Action
 
 ### 2.3 功能点管理
 
-功能点是需求和设计/任务之间的中间层。
+功能点是需求设计阶段产出的版本化结构化能力清单，用于连接验收标准与后续 Task 覆盖。它不是设计前置
+步骤，也不是主画布节点。
 
 功能点必须支持：
 
-- 从需求拆分；
+- 由当前需求设计 Revision 产出；
 - 关联一个或多个需求；
 - 绑定验收标准；
 - 关联设计文档；
 - 关联任务；
-- 状态流转；
+- 在需求设计详情中展示版本与变更；
 - 版本化。
 
 ### 2.4 设计文档管理
@@ -79,6 +80,9 @@ Account -> API Key -> Agent Identity -> Action
 - 生成 Data Contract；
 - 生成 Page Contract；
 - 设计冻结。
+
+需求分析当前批准后才允许开始设计；DesignDoc、Contract 和 Feature 产物齐备后，还必须提交 Requirement
+design 阶段对抗评审。只有该阶段当前批准，才允许进入任务拆分。
 
 ### 2.5 契约管理
 
@@ -110,6 +114,9 @@ Account -> API Key -> Agent Identity -> Action
 - 完成标准；
 - 关联需求、功能点、设计、契约。
 
+多个 Task 必须先在唯一的任务拆分节点中形成版本化拆分方案，声明 Feature 覆盖、依赖和逐 Task 验收标准。
+拆分阶段当前批准后，Task 才首次派生为代码编写分支并可被领取。
+
 ### 2.7 ChangeSet 管理
 
 系统必须支持任务提交 ChangeSet：
@@ -122,7 +129,7 @@ Account -> API Key -> Agent Identity -> Action
 - CI 状态；
 - 关联任务；
 - 基于哪个 Context Snapshot；
-- 代码评审状态。
+- Task development 阶段代码审核状态（可兼容投影到 ChangeSet，ChangeSet 不单独创建 ReviewRound）。
 
 ### 2.8 测试管理
 
@@ -140,8 +147,8 @@ Account -> API Key -> Agent Identity -> Action
 
 评审支持对象：
 
-- 需求；
-- 功能点；
+- Requirement 的 analysis / design / split 阶段；
+- Task 的 development / verification / acceptance 阶段；
 - 设计；
 - 契约；
 - 任务；
@@ -178,8 +185,10 @@ open -> fixing -> resolved -> verified -> closed
 
 主工作界面是无限画布。要求：
 
-- 需求作为中心节点；
-- 功能点、设计、任务、ChangeSet、测试、评审围绕展开；
+- 单需求主流程固定为需求分析 -> 需求设计 -> 任务拆分 -> N *（Task 代码编写 -> 测试 -> 验收）；
+- Feature 只作为需求设计产物，ChangeSet、TestCase、Review、Issue 只在节点详情或专项视图展开；
+- 下游节点首次出现必须等待前序当前有效批准；合法派生后即使上游 stale 也保留并阻塞；
+- 每个 Task 恰好一个测试节点，节点内可包含多个 TestCase/TestRun；
 - 节点可折叠/展开；
 - Markdown 可渲染；
 - 双击可编辑；

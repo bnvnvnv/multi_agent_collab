@@ -8,9 +8,8 @@ import {
   prepareFeatureDesignApproved,
   createTask,
   approveTask,
-  approveFeatureStage,
+  approveWorkflowStage,
   submitChangeset,
-  submitReviewDecision,
   createTestCase,
   type Actor,
 } from '../../test/helpers.js';
@@ -18,12 +17,14 @@ import {
 let app: Express;
 let projectId: string;
 let reviewer: Actor;
+let stageReviewer: Actor;
 let tester: Actor;
 
 beforeAll(async () => {
   app = await createTestApp();
   projectId = (await seedIds()).projectId;
   reviewer = await registerMember(app, projectId, 'agent-reviewer');
+  stageReviewer = await registerMember(app, projectId, 'agent-stage-reviewer');
   tester = await registerMember(app, projectId, 'agent-tester', 'tester');
 });
 afterAll(destroyTestApp);
@@ -228,6 +229,31 @@ describe('GET /agent/tasks/{taskId}/context-package', () => {
 });
 
 describe('GET /agent/tasks/{taskId}/next-actions', () => {
+  it('draft Task 等待 Requirement split，且不再暴露独立契约评审动作或 Gate', async () => {
+    const prepared = await preparedFeature('na-split');
+    const task = await createTask(app, projectId, [prepared.feature.id], {
+      title: 'na-split-任务',
+      requirementIds: [prepared.requirement.id],
+      designDocIds: [prepared.design.id],
+      contractLinks: [{ contractBaselineId: prepared.frozenContract.baseline.id }],
+    });
+
+    const next = await request(app).get(`/api/v1/agent/tasks/${task.id}/next-actions`).set(DEV_AUTH);
+    expect(next.status).toBe(200);
+    expect(next.body).toMatchObject({
+      currentStatus: 'draft',
+      recommendedAction: 'get_requirement_split_status',
+    });
+    expect(next.body.allowedActions).not.toContain('submit_review');
+    expect(next.body.gates).not.toHaveProperty('review');
+
+    const gates = await request(app).get(`/api/v1/tasks/${task.id}/gates`).set(DEV_AUTH);
+    expect(gates.status).toBe(200);
+    expect(gates.body).toHaveProperty('claim');
+    expect(gates.body).toHaveProperty('completion');
+    expect(gates.body).not.toHaveProperty('review');
+  });
+
   it('按状态给动作数组，missingConditions 复用 complete 裁决且不改状态', async () => {
     const prepared = await preparedFeature('na');
     const requirementId = prepared.requirement.id as string;
@@ -258,9 +284,8 @@ describe('GET /agent/tasks/{taskId}/next-actions', () => {
     expect(na2.body.allowedActions).toEqual(expect.arrayContaining(['wait_review', 'get_test_runs']));
     expect(na2.body.missingConditions).toContain('code_review_approved');
 
-    // 独立代码评审和 development 阶段评审通过后，才允许进入测试事实链。
-    await submitReviewDecision(app, reviewer, cs.reviewRound.id, 'approved');
-    await approveFeatureStage(app, reviewer, featureId, 'development');
+    // development 阶段是唯一代码评审，通过后才允许进入测试事实链。
+    await approveWorkflowStage(app, stageReviewer, 'task', task.id, 'development');
 
     // 建 required 用例并跑失败 → test_failed：get_open_issues + submit_changeset
     const tc = await createTestCase(app, tester, task.id, { title: 'na-必测用例' });

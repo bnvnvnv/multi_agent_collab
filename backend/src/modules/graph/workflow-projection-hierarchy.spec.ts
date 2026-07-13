@@ -2,25 +2,29 @@ import { describe, expect, it } from 'vitest';
 import type { GraphProjection, ProjectionEdge, ProjectionNode } from './projection.js';
 import { workflowCanvasProjection } from './workflow-projection.js';
 
-const projectId = 'project-hierarchy';
-const requirementId = 'requirement-hierarchy';
+const projectId = 'project-v5';
+const requirementId = 'requirement-v5';
 
-type ReviewState = 'none' | 'open' | 'approved' | 'stale' | 'changes_requested';
-type WorkflowView = {
-  review: {
-    latestStatus: string | null;
-    effectiveStatus?: string | null;
-    isCurrent?: boolean;
+type ReviewState = 'open' | 'approved' | 'stale' | 'changes_requested';
+
+function review(state: ReviewState, stage: string) {
+  return {
+    rounds: 1,
+    hasApprovedRound: state === 'approved' || state === 'stale',
+    latestReviewRoundId: `round-${stage}-${state}`,
+    latestRound: 1,
+    latestStatus: state === 'stale' ? 'approved' : state,
+    effectiveStatus: state,
+    isCurrent: state === 'approved' || state === 'changes_requested' || state === 'open',
+    invalidReason: state === 'stale'
+      ? { code: 'PREDECESSOR_REVIEW_STALE', message: '前序批准已失效' }
+      : null,
   };
-  issues?: Array<{ id: string }>;
-  designGates?: Array<{
-    featureId: string;
-    status: string;
-    review: { latestStatus: string | null };
-    issues: Array<{ id: string }>;
-  }>;
-  metrics?: Array<{ key: string; value: number; total?: number }>;
-};
+}
+
+function summaries(values: Partial<Record<string, ReviewState>>) {
+  return Object.fromEntries(Object.entries(values).map(([stage, state]) => [stage, review(state!, stage)]));
+}
 
 function node(
   type: string,
@@ -34,7 +38,7 @@ function node(
     type,
     label: `${type}-${id}`,
     status,
-    aggregatedStatus: ['done', 'ready', 'passed', 'frozen'].includes(status) ? 'green' : 'gray',
+    aggregatedStatus: status === 'done' || status === 'approved' || status === 'passed' ? 'green' : 'gray',
     taskId: type === 'task' ? id : null,
     context: {
       projectId,
@@ -54,7 +58,6 @@ function edge(
   targetType: string,
   target: string,
   relationType: string,
-  label?: string,
 ): ProjectionEdge {
   return {
     id: `${sourceType}:${source}|${relationType}|${targetType}:${target}`,
@@ -63,463 +66,398 @@ function edge(
     targetType,
     target,
     relationType,
-    ...(label ? { label } : {}),
   };
 }
 
-function stageReview(state: ReviewState, stage: string): Record<string, unknown> | undefined {
-  if (state === 'none') return undefined;
-  const effectiveStatus = state === 'open' ? null : state;
-  return {
-    rounds: 1,
-    latestReviewRoundId: `round-${stage}-${state}`,
-    latestRound: 1,
-    latestStatus: state === 'stale' ? 'approved' : state,
-    effectiveStatus,
-    isCurrent: state === 'approved' || state === 'changes_requested',
-    invalidReason: state === 'stale'
-      ? { code: 'STAGE_REVIEW_BASIS_STALE', message: '证据已变更' }
-      : null,
-  };
+function requirement(stages: Partial<Record<string, ReviewState>> = {}): ProjectionNode {
+  return node('requirement', requirementId, 'ready', {
+    version: 1,
+    ...(Object.keys(stages).length > 0 ? { workflow_stage_summaries: summaries(stages) } : {}),
+  });
 }
 
-function featureFacts(featureId: string, reviewState: ReviewState = 'none') {
-  const taskId = `task-${featureId}`;
-  const designId = `design-${featureId}`;
-  const contractId = `contract-${featureId}`;
-  const changesetId = `changeset-${featureId}`;
-  const testCaseId = `case-${featureId}`;
-  const summaries = Object.fromEntries(
-    ['feature', 'design', 'development', 'verification', 'acceptance']
-      .map((stage) => [stage, stageReview(reviewState, stage)])
-      .filter((entry) => entry[1] !== undefined),
-  );
-  return {
-    nodes: [
-      node('feature', featureId, 'ready', { stage_review_summaries: summaries }),
-      node('design_doc', designId, 'frozen'),
-      node('contract', contractId, 'frozen'),
-      node('task', taskId, 'done'),
-      node('changeset', changesetId, 'approved', {
-        task_id: taskId,
-        submitted_at: '2026-07-12T10:00:00.000Z',
-      }, { taskId, taskIds: [taskId] }),
-      node('commit', `commit-${featureId}`, 'recorded', { changeset_id: changesetId }),
-      node('test_case', testCaseId, 'active', {
-        task_id: taskId,
-        is_required: true,
-      }, { taskId, taskIds: [taskId] }),
-      node('test_run', `run-${featureId}`, 'passed', {
-        test_case_id: testCaseId,
-        task_id: taskId,
-        changeset_id: changesetId,
-        executed_at: '2026-07-12T11:00:00.000Z',
-      }, { taskId, taskIds: [taskId] }),
-    ],
-    edges: [
-      edge('requirement', requirementId, 'feature', featureId, 'requirement_has_feature'),
-      edge('feature', featureId, 'design_doc', designId, 'feature_has_design'),
-      edge('design_doc', designId, 'contract', contractId, 'design_defines_contract'),
-      edge('feature', featureId, 'task', taskId, 'feature_has_task'),
-    ],
-  };
+function task(
+  id: string,
+  stages: Partial<Record<string, ReviewState>> = {},
+  status = 'ready',
+): ProjectionNode {
+  return node('task', id, status, {
+    version: 1,
+    ...(Object.keys(stages).length > 0 ? { workflow_stage_summaries: summaries(stages) } : {}),
+  });
 }
 
-function canonicalFor(featureIds: string[], reviewState: ReviewState = 'none'): GraphProjection {
-  const facts = featureIds.map((featureId) => featureFacts(featureId, reviewState));
-  return {
-    projectId,
-    nodes: [node('requirement', requirementId, 'ready'), ...facts.flatMap((item) => item.nodes)],
-    edges: facts.flatMap((item) => item.edges),
-  };
+function canonical(input: {
+  requirementStages?: Partial<Record<string, ReviewState>>;
+  tasks?: Array<{ id: string; stages?: Partial<Record<string, ReviewState>>; status?: string; tested?: boolean }>;
+  includeFeature?: boolean;
+} = {}): GraphProjection {
+  const featureId = 'feature-structured-only';
+  const taskFacts = input.tasks ?? [];
+  const includeFeature = input.includeFeature === true || taskFacts.length > 0;
+  const nodes: ProjectionNode[] = [requirement(input.requirementStages)];
+  const edges: ProjectionEdge[] = [];
+  if (includeFeature) {
+    nodes.push(node('feature', featureId, 'ready'));
+    edges.push(edge('requirement', requirementId, 'feature', featureId, 'requirement_has_feature'));
+  }
+  for (const [index, value] of taskFacts.entries()) {
+    nodes.push(task(value.id, value.stages, value.status));
+    edges.push(edge('feature', featureId, 'task', value.id, 'feature_has_task'));
+    if (value.tested) {
+      const testCaseId = `case-${value.id}`;
+      nodes.push(
+        node('test_case', testCaseId, 'active', {
+          task_id: value.id,
+          is_required: true,
+        }, { taskId: value.id, taskIds: [value.id] }),
+        node('test_run', `run-${value.id}`, 'passed', {
+          test_case_id: testCaseId,
+          task_id: value.id,
+          executed_at: `2026-07-13T00:00:0${index}.000Z`,
+        }, { taskId: value.id, taskIds: [value.id] }),
+      );
+    }
+  }
+  return { projectId, nodes, edges };
 }
 
-function workflowOf(projection: GraphProjection, type: string, id: string): WorkflowView {
-  const projected = projection.nodes.find((candidate) => candidate.type === type && candidate.id === id);
-  expect(projected, `${type}:${id}`).toBeTruthy();
-  return projected!.data.workflow as WorkflowView;
+function keys(projection: GraphProjection): string[] {
+  return projection.nodes.map((candidate) => `${candidate.type}:${candidate.id}`).sort();
 }
 
-describe('workflow canvas hierarchy projection', () => {
-  it('projects one root and one exact four-node branch per feature without cross-branch edges', () => {
-    const featureIds = ['feature-a', 'feature-b', 'feature-c'];
-    const workflow = workflowCanvasProjection(canonicalFor(featureIds));
+function projectedNode(projection: GraphProjection, type: string, id: string): ProjectionNode {
+  const result = projection.nodes.find((candidate) => candidate.type === type && candidate.id === id);
+  expect(result, `${type}:${id}`).toBeTruthy();
+  return result!;
+}
 
-    expect(workflow.nodes.map((candidate) => `${candidate.type}:${candidate.id}`).sort()).toEqual([
-      `requirement:${requirementId}`,
-      ...featureIds.flatMap((featureId) => [
-        `feature:${featureId}`,
-        `development_phase:${featureId}`,
-        `verification_phase:${featureId}`,
-        `acceptance_phase:${featureId}`,
-      ]),
-    ].sort());
-    expect(workflow.nodes).toHaveLength(1 + 4 * featureIds.length);
+describe('workflow canvas v5 hierarchy', () => {
+  it('starts with only Requirement analysis when no predecessor has been approved', () => {
+    const projection = workflowCanvasProjection(canonical());
 
-    const workflowTuples = workflow.edges
+    expect(keys(projection)).toEqual([`requirement_analysis_phase:${requirementId}`]);
+    expect(projection.edges).toEqual([]);
+  });
+
+  it('does not derive later stages from premature Feature, Task, or test facts alone', () => {
+    const projection = workflowCanvasProjection(canonical({
+      includeFeature: true,
+      tasks: [{ id: 'premature-task', status: 'draft', tested: true }],
+    }));
+
+    expect(keys(projection)).toEqual([`requirement_analysis_phase:${requirementId}`]);
+    expect(projection.edges).toEqual([]);
+  });
+
+  it('derives design only after analysis approval, then split only after design approval', () => {
+    const afterAnalysis = workflowCanvasProjection(canonical({
+      requirementStages: { analysis: 'approved' },
+    }));
+    expect(keys(afterAnalysis)).toEqual([
+      `requirement_analysis_phase:${requirementId}`,
+      `requirement_design_phase:${requirementId}`,
+    ]);
+
+    const afterDesign = workflowCanvasProjection(canonical({
+      requirementStages: { analysis: 'approved', design: 'approved' },
+    }));
+    expect(keys(afterDesign)).toEqual([
+      `requirement_analysis_phase:${requirementId}`,
+      `requirement_design_phase:${requirementId}`,
+      `task_split_phase:${requirementId}`,
+    ]);
+    expect(afterDesign.edges.map((candidate) => `${candidate.sourceType}->${candidate.targetType}`)).toEqual([
+      'requirement_analysis_phase->requirement_design_phase',
+      'requirement_design_phase->task_split_phase',
+    ]);
+  });
+
+  it('does not trust premature design or split Stage facts when analysis was never approved', () => {
+    const projection = workflowCanvasProjection(canonical({
+      requirementStages: { analysis: 'open', design: 'open', split: 'open' },
+      tasks: [{
+        id: 'dirty-task',
+        status: 'done',
+        tested: true,
+        stages: { development: 'approved', verification: 'approved', acceptance: 'approved' },
+      }],
+    }));
+
+    expect(keys(projection)).toEqual([`requirement_analysis_phase:${requirementId}`]);
+    expect(projection.edges).toEqual([]);
+  });
+
+  it('projects Feature as structured data only and branches once per real development Task', () => {
+    const taskIds = ['task-a', 'task-b'];
+    const projection = workflowCanvasProjection(canonical({
+      requirementStages: { analysis: 'approved', design: 'approved', split: 'approved' },
+      tasks: taskIds.map((id) => ({
+        id,
+        status: 'done',
+        tested: true,
+        stages: { development: 'approved', verification: 'approved', acceptance: 'approved' },
+      })),
+    }));
+
+    expect(keys(projection)).toEqual([
+      `acceptance_phase:${taskIds[0]}`,
+      `acceptance_phase:${taskIds[1]}`,
+      `requirement_analysis_phase:${requirementId}`,
+      `requirement_design_phase:${requirementId}`,
+      `task:${taskIds[0]}`,
+      `task:${taskIds[1]}`,
+      `task_split_phase:${requirementId}`,
+      `verification_phase:${taskIds[0]}`,
+      `verification_phase:${taskIds[1]}`,
+    ]);
+    expect(projection.nodes.some((candidate) => candidate.type === 'feature')).toBe(false);
+
+    const tuples = projection.edges
       .filter((candidate) => candidate.relationType === 'workflow_next')
       .map((candidate) => `${candidate.sourceType}:${candidate.source}->${candidate.targetType}:${candidate.target}`)
       .sort();
-    expect(workflowTuples).toEqual(featureIds.flatMap((featureId) => [
-      `requirement:${requirementId}->feature:${featureId}`,
-      `feature:${featureId}->development_phase:${featureId}`,
-      `development_phase:${featureId}->verification_phase:${featureId}`,
-      `verification_phase:${featureId}->acceptance_phase:${featureId}`,
-    ]).sort());
-    expect(workflowTuples).toHaveLength(4 * featureIds.length);
+    expect(tuples).toEqual([
+      `requirement_analysis_phase:${requirementId}->requirement_design_phase:${requirementId}`,
+      `requirement_design_phase:${requirementId}->task_split_phase:${requirementId}`,
+      ...taskIds.flatMap((id) => [
+        `task:${id}->verification_phase:${id}`,
+        `task_split_phase:${requirementId}->task:${id}`,
+        `verification_phase:${id}->acceptance_phase:${id}`,
+      ]),
+    ].sort());
+    expect(tuples.every((tuple) => {
+      const taskIdsInEdge = taskIds.filter((id) => tuple.includes(id));
+      return taskIdsInEdge.length <= 1;
+    })).toBe(true);
   });
 
-  it.each([
-    { reviewState: 'none', expected: 'ready', expectedColor: 'yellow' },
-    { reviewState: 'open', expected: 'reviewing', expectedColor: 'yellow' },
-    { reviewState: 'approved', expected: 'done', expectedColor: 'green' },
-    { reviewState: 'stale', expected: 'context_stale', expectedColor: 'orange' },
-    { reviewState: 'changes_requested', expected: 'changes_requested', expectedColor: 'red' },
-  ] as const)(
-    'keeps every gate on its original node for $reviewState -> $expected',
-    ({ reviewState, expected, expectedColor }) => {
-      const featureId = `feature-gate-${reviewState}`;
-      const workflow = workflowCanvasProjection(canonicalFor([featureId], reviewState));
+  it('preserves pre-v5 terminal delivery as a completed 3 + 3N historical projection', () => {
+    const facts = canonical({
+      requirementStages: { analysis: 'approved' },
+      tasks: [{ id: 'legacy-done-task', status: 'done', tested: true }],
+    });
+    const legacyRequirement = facts.nodes.find((candidate) => candidate.type === 'requirement')!;
+    legacyRequirement.status = 'done';
+    legacyRequirement.aggregatedStatus = 'green';
+    legacyRequirement.data.status = 'done';
 
-      for (const type of ['feature', 'development_phase', 'verification_phase', 'acceptance_phase']) {
-        const stage = workflow.nodes.find((candidate) => candidate.type === type && candidate.id === featureId);
-        expect(stage?.status, type).toBe(expected);
-        expect(stage?.aggregatedStatus, `${type} color`).toBe(expectedColor);
-      }
-      const requirementWorkflow = workflowOf(workflow, 'requirement', requirementId);
-      expect(requirementWorkflow.designGates).toEqual([
-        expect.objectContaining({ featureId, status: expected }),
+    const projection = workflowCanvasProjection(facts);
+    expect(keys(projection)).toEqual([
+      'acceptance_phase:legacy-done-task',
+      `requirement_analysis_phase:${requirementId}`,
+      `requirement_design_phase:${requirementId}`,
+      'task:legacy-done-task',
+      `task_split_phase:${requirementId}`,
+      'verification_phase:legacy-done-task',
+    ]);
+    expect(projection.edges.filter((candidate) => candidate.relationType === 'workflow_next')).toHaveLength(5);
+    expect(projection.nodes.every((candidate) => candidate.status === 'done')).toBe(true);
+  });
+
+  it('advances each Task independently through code, test, and acceptance', () => {
+    const projection = workflowCanvasProjection(canonical({
+      requirementStages: { analysis: 'approved', design: 'approved', split: 'approved' },
+      tasks: [
+        {
+          id: 'task-a',
+          status: 'done',
+          tested: true,
+          stages: { development: 'approved', verification: 'approved', acceptance: 'approved' },
+        },
+        { id: 'task-b', stages: { development: 'open' } },
+      ],
+    }));
+
+    expect(keys(projection)).toContain('verification_phase:task-a');
+    expect(keys(projection)).toContain('acceptance_phase:task-a');
+    expect(keys(projection)).not.toContain('verification_phase:task-b');
+    expect(keys(projection)).not.toContain('acceptance_phase:task-b');
+    expect(projectedNode(projection, 'task', 'task-b').status).toBe('reviewing');
+  });
+
+  it('retains already-derived descendants and marks them stale when predecessor approvals expire', () => {
+    const projection = workflowCanvasProjection(canonical({
+      requirementStages: { analysis: 'stale', design: 'stale', split: 'stale' },
+      tasks: [{
+        id: 'task-history',
+        status: 'done',
+        tested: true,
+        stages: { development: 'stale', verification: 'stale', acceptance: 'stale' },
+      }],
+    }));
+
+    expect(keys(projection)).toEqual([
+      'acceptance_phase:task-history',
+      `requirement_analysis_phase:${requirementId}`,
+      `requirement_design_phase:${requirementId}`,
+      'task:task-history',
+      `task_split_phase:${requirementId}`,
+      'verification_phase:task-history',
+    ]);
+    for (const [type, id] of [
+      ['requirement_analysis_phase', requirementId],
+      ['requirement_design_phase', requirementId],
+      ['task_split_phase', requirementId],
+      ['task', 'task-history'],
+      ['verification_phase', 'task-history'],
+      ['acceptance_phase', 'task-history'],
+    ]) {
+      expect(projectedNode(projection, type, id).status, `${type}:${id}`).toBe('context_stale');
+    }
+  });
+
+  it.each(['open', 'changes_requested'] as const)(
+    'does not release draft Tasks while the first split review is %s',
+    (splitState) => {
+      const projection = workflowCanvasProjection(canonical({
+        requirementStages: { analysis: 'approved', design: 'approved', split: splitState },
+        tasks: [{ id: 'task-not-released', status: 'draft' }],
+      }));
+
+      expect(keys(projection)).toEqual([
+        `requirement_analysis_phase:${requirementId}`,
+        `requirement_design_phase:${requirementId}`,
+        `task_split_phase:${requirementId}`,
       ]);
-      expect(requirementWorkflow.review.latestStatus).toBeNull();
-      expect(workflow.nodes.find((candidate) => (
-        candidate.type === 'requirement' && candidate.id === requirementId
-      ))?.status).toBe(
-        reviewState === 'stale' || reviewState === 'changes_requested' ? expected : 'ready',
+      expect(projectedNode(projection, 'task_split_phase', requirementId).status).toBe(
+        splitState === 'open' ? 'reviewing' : 'changes_requested',
       );
-      expect(workflow.nodes).toHaveLength(5);
-      expect(workflow.nodes.some((candidate) => candidate.type === 'review' || candidate.type === 'issue')).toBe(false);
-      expect(workflowOf(workflow, 'development_phase', featureId).review).toMatchObject({
-        latestStatus: reviewState === 'none' ? null : reviewState === 'stale' ? 'approved' : reviewState,
-      });
     },
   );
 
-  it('deduplicates one development Issue linked to multiple Agent work items without spreading it', () => {
-    const featureId = 'feature-shared-issue';
-    const taskA = 'task-shared-a';
-    const taskB = 'task-shared-b';
-    const canonical = canonicalFor([featureId]);
-    canonical.nodes = canonical.nodes.filter((candidate) => candidate.type !== 'task');
-    canonical.nodes.push(
-      node('task', taskA, 'in_progress'),
-      node('task', taskB, 'in_progress'),
-      node(
-        'issue',
-        'issue-shared',
-        'open',
-        { seq: 42, severity: 'high', source_type: 'review' },
-        { taskIds: [taskA, taskB], targetType: 'feature', targetId: featureId },
-      ),
-    );
-    canonical.edges = canonical.edges.filter((candidate) => candidate.relationType !== 'feature_has_task');
-    canonical.edges.push(
-      edge('feature', featureId, 'task', taskA, 'feature_has_task'),
-      edge('feature', featureId, 'task', taskB, 'feature_has_task'),
-    );
+  it('does not trust premature Task development history when split was never approved', () => {
+    const projection = workflowCanvasProjection(canonical({
+      requirementStages: { analysis: 'approved', design: 'approved', split: 'changes_requested' },
+      tasks: [{
+        id: 'task-existing',
+        status: 'done',
+        tested: true,
+        stages: { development: 'approved', verification: 'approved', acceptance: 'approved' },
+      }],
+    }));
 
-    const workflow = workflowCanvasProjection(canonical);
-    expect(workflowOf(workflow, 'development_phase', featureId).issues).toEqual([
-      { id: 'issue-shared', seq: 42, severity: 'high', status: 'open' },
-    ]);
-    for (const type of ['feature', 'verification_phase', 'acceptance_phase']) {
-      expect(workflowOf(workflow, type, featureId).issues).toEqual([]);
-    }
+    expect(projectedNode(projection, 'task_split_phase', requirementId).status).toBe('changes_requested');
+    expect(keys(projection)).not.toContain('task:task-existing');
+    expect(keys(projection)).not.toContain('verification_phase:task-existing');
+    expect(keys(projection)).not.toContain('acceptance_phase:task-existing');
   });
 
-  it('routes test and review Issues to verification and development without cross-stage leakage', () => {
-    const featureId = 'feature-source-routed-issues';
-    const taskId = `task-${featureId}`;
-    const canonical = canonicalFor([featureId]);
-    canonical.nodes.push(
-      node(
-        'issue',
-        'issue-test-run',
-        'open',
-        { seq: 43, severity: 'high', source_type: 'test_run' },
-        { taskIds: [taskId] },
-      ),
-      node(
-        'issue',
-        'issue-review',
-        'open',
-        { seq: 44, severity: 'high', source_type: 'review' },
-        { taskIds: [taskId] },
-      ),
-      node(
-        'issue',
-        'issue-ci',
-        'open',
-        { seq: 45, severity: 'high', source_type: 'ci_run' },
-        { taskIds: [taskId] },
-      ),
-    );
+  it('does not trust premature verification or acceptance facts without predecessor approval', () => {
+    const beforeDevelopmentApproval = workflowCanvasProjection(canonical({
+      requirementStages: { analysis: 'approved', design: 'approved', split: 'approved' },
+      tasks: [{
+        id: 'dirty-verification',
+        status: 'done',
+        tested: true,
+        stages: { development: 'changes_requested', verification: 'approved', acceptance: 'approved' },
+      }],
+    }));
+    expect(keys(beforeDevelopmentApproval)).toContain('task:dirty-verification');
+    expect(keys(beforeDevelopmentApproval)).not.toContain('verification_phase:dirty-verification');
+    expect(keys(beforeDevelopmentApproval)).not.toContain('acceptance_phase:dirty-verification');
 
-    const workflow = workflowCanvasProjection(canonical);
-    expect(workflowOf(workflow, 'development_phase', featureId).issues).toEqual([
-      { id: 'issue-review', seq: 44, severity: 'high', status: 'open' },
-      { id: 'issue-ci', seq: 45, severity: 'high', status: 'open' },
-    ]);
-    expect(workflowOf(workflow, 'verification_phase', featureId).issues).toEqual([
-      { id: 'issue-test-run', seq: 43, severity: 'high', status: 'open' },
-    ]);
-    expect(workflowOf(workflow, 'feature', featureId).issues).toEqual([]);
-    expect(workflowOf(workflow, 'acceptance_phase', featureId).issues).toEqual([]);
-    expect(workflowOf(workflow, 'requirement', requirementId).issues).toEqual([]);
+    const beforeVerificationApproval = workflowCanvasProjection(canonical({
+      requirementStages: { analysis: 'approved', design: 'approved', split: 'approved' },
+      tasks: [{
+        id: 'dirty-acceptance',
+        status: 'done',
+        tested: true,
+        stages: { development: 'approved', verification: 'changes_requested', acceptance: 'approved' },
+      }],
+    }));
+    expect(keys(beforeVerificationApproval)).toContain('verification_phase:dirty-acceptance');
+    expect(keys(beforeVerificationApproval)).not.toContain('acceptance_phase:dirty-acceptance');
   });
 
-  it('keeps a Requirement Review Issue on the root instead of broadcasting through aggregate task context', () => {
-    const featureIds = ['feature-requirement-review-a', 'feature-requirement-review-b'];
-    const canonical = canonicalFor(featureIds);
-    const reviewId = 'review-requirement-rejected';
-    const issueId = 'issue-requirement-rejected';
-    canonical.nodes.push(
-      node('review', reviewId, 'changes_requested', {
-        target_type: 'requirement',
-        target_id: requirementId,
-      }),
-      node('issue', issueId, 'open', {
-        seq: 46,
-        severity: 'medium',
-        source_type: 'review',
-        source_id: reviewId,
-      }, {
-        taskIds: featureIds.map((featureId) => `task-${featureId}`),
-      }),
-    );
-    canonical.edges.push(
-      edge('review', reviewId, 'requirement', requirementId, 'review_targets'),
-      edge('issue', issueId, 'requirement', requirementId, 'issue_relates_to'),
-      edge('issue', issueId, 'review', reviewId, 'issue_relates_to'),
-    );
+  it.each(['stale', 'changes_requested'] as const)(
+    'keeps only previously released Tasks when split is %s',
+    (splitState) => {
+      const fixture = canonical({
+        requirementStages: { analysis: 'approved', design: 'approved', split: splitState },
+        tasks: [
+          { id: 'task-old', status: 'ready', stages: { development: 'open' } },
+          { id: 'task-new', status: 'draft' },
+        ],
+      });
 
-    const workflow = workflowCanvasProjection(canonical);
-    expect(workflowOf(workflow, 'requirement', requirementId).issues).toEqual([
-      { id: issueId, seq: 46, severity: 'medium', status: 'open' },
-    ]);
-    for (const featureId of featureIds) {
-      for (const type of ['feature', 'development_phase', 'verification_phase', 'acceptance_phase']) {
-        expect(workflowOf(workflow, type, featureId).issues, `${type}:${featureId}`).toEqual([]);
+      if (splitState === 'changes_requested') {
+        const requirementNode = fixture.nodes.find(
+          (candidate) => candidate.type === 'requirement' && candidate.id === requirementId,
+        )!;
+        const stageSummaries = requirementNode.data.workflow_stage_summaries as Record<string, ReturnType<typeof review>>;
+        stageSummaries.split = { ...stageSummaries.split, hasApprovedRound: true };
       }
-    }
-  });
+      const projection = workflowCanvasProjection(fixture);
 
-  it('routes shared DesignDoc and Contract Review Issues to every real design Gate and deduplicates the root', () => {
-    const featureIds = ['feature-shared-design-a', 'feature-shared-design-b'];
-    const canonical = canonicalFor(featureIds);
-    const sharedDesignId = 'design-shared';
-    const sharedContractId = 'contract-shared';
-    canonical.nodes = canonical.nodes.filter((candidate) => !['design_doc', 'contract'].includes(candidate.type));
-    canonical.nodes.push(
-      node('design_doc', sharedDesignId, 'changes_requested'),
-      node('contract', sharedContractId, 'changes_requested'),
-      node('review', 'review-shared-design', 'changes_requested', {
-        target_type: 'design_doc', target_id: sharedDesignId,
-      }),
-      node('review', 'review-shared-contract', 'rejected', {
-        target_type: 'contract', target_id: sharedContractId,
-      }),
-      node('issue', 'issue-shared-design', 'open', {
-        seq: 47, severity: 'medium', source_type: 'review', source_id: 'review-shared-design',
-      }, { taskIds: featureIds.map((featureId) => `task-${featureId}`) }),
-      node('issue', 'issue-shared-contract', 'open', {
-        seq: 48, severity: 'medium', source_type: 'review', source_id: 'review-shared-contract',
-      }, { taskIds: featureIds.map((featureId) => `task-${featureId}`) }),
-    );
-    canonical.edges = canonical.edges.filter((candidate) => ![
-      'feature_has_design', 'design_defines_contract',
-    ].includes(candidate.relationType));
-    canonical.edges.push(
-      ...featureIds.map((featureId) => edge('feature', featureId, 'design_doc', sharedDesignId, 'feature_has_design')),
-      edge('design_doc', sharedDesignId, 'contract', sharedContractId, 'design_defines_contract'),
-      edge('review', 'review-shared-design', 'design_doc', sharedDesignId, 'review_targets'),
-      edge('review', 'review-shared-contract', 'contract', sharedContractId, 'review_targets'),
-      edge('issue', 'issue-shared-design', 'design_doc', sharedDesignId, 'issue_relates_to'),
-      edge('issue', 'issue-shared-design', 'review', 'review-shared-design', 'issue_relates_to'),
-      edge('issue', 'issue-shared-contract', 'contract', sharedContractId, 'issue_relates_to'),
-      edge('issue', 'issue-shared-contract', 'review', 'review-shared-contract', 'issue_relates_to'),
-    );
-
-    const workflow = workflowCanvasProjection(canonical);
-    const expected = [
-      { id: 'issue-shared-design', seq: 47, severity: 'medium', status: 'open' },
-      { id: 'issue-shared-contract', seq: 48, severity: 'medium', status: 'open' },
-    ];
-    for (const featureId of featureIds) {
-      expect(workflowOf(workflow, 'requirement', requirementId).designGates
-        ?.find((gate) => gate.featureId === featureId)?.issues).toEqual(expected);
-      for (const type of ['feature', 'development_phase', 'verification_phase', 'acceptance_phase']) {
-        expect(workflowOf(workflow, type, featureId).issues, `${type}:${featureId}`).toEqual([]);
-      }
-    }
-    expect(workflowOf(workflow, 'requirement', requirementId).issues).toEqual(expected);
-  });
-
-  it('keeps feature and design rejection Issues visible on their original stages without Tasks', () => {
-    const featureId = 'feature-stage-issues-without-tasks';
-    const canonical = canonicalFor([featureId]);
-    canonical.nodes = canonical.nodes.filter((candidate) => ![
-      'task', 'changeset', 'commit', 'test_case', 'test_run',
-    ].includes(candidate.type));
-    canonical.edges = canonical.edges.filter((candidate) => candidate.relationType !== 'feature_has_task');
-    canonical.nodes.push(
-      node('review', 'review-feature-stage', 'rejected', {
-        target_type: 'feature', target_id: featureId, target_stage: 'feature',
-      }),
-      node('review', 'review-design-stage', 'rejected', {
-        target_type: 'feature', target_id: featureId, target_stage: 'design',
-      }),
-      node('issue', 'issue-feature-stage', 'open', {
-        seq: 51, severity: 'high', source_type: 'review', source_id: 'review-feature-stage',
-      }, { taskIds: [] }),
-      node('issue', 'issue-design-stage', 'open', {
-        seq: 52, severity: 'high', source_type: 'review', source_id: 'review-design-stage',
-      }, { taskIds: [] }),
-    );
-    canonical.edges.push(
-      edge('review', 'review-feature-stage', 'feature', featureId, 'review_targets'),
-      edge('review', 'review-design-stage', 'feature', featureId, 'review_targets'),
-      edge('issue', 'issue-feature-stage', 'feature', featureId, 'issue_relates_to', 'stage:feature'),
-      edge('issue', 'issue-design-stage', 'feature', featureId, 'issue_relates_to', 'stage:design'),
-    );
-
-    const workflow = workflowCanvasProjection(canonical);
-    expect(workflowOf(workflow, 'feature', featureId).issues).toEqual([
-      { id: 'issue-feature-stage', seq: 51, severity: 'high', status: 'open' },
-    ]);
-    for (const type of ['development_phase', 'verification_phase', 'acceptance_phase']) {
-      expect(workflowOf(workflow, type, featureId).issues).toEqual([]);
-    }
-    const requirement = workflowOf(workflow, 'requirement', requirementId);
-    expect(requirement.issues).toEqual([
-      { id: 'issue-design-stage', seq: 52, severity: 'high', status: 'open' },
-    ]);
-    expect(requirement.designGates?.[0]?.issues).toEqual([
-      { id: 'issue-design-stage', seq: 52, severity: 'high', status: 'open' },
-    ]);
-  });
-
-  it('does not spread a stage Issue across sibling stages when Agent work items already exist', () => {
-    const featureId = 'feature-stage-issue-with-task';
-    const taskId = `task-${featureId}`;
-    const canonical = canonicalFor([featureId]);
-    canonical.nodes.push(node(
-      'issue',
-      'issue-development-stage',
-      'open',
-      { seq: 53, severity: 'high' },
-      { taskIds: [taskId], targetType: 'feature', targetId: featureId },
-    ));
-    canonical.edges.push(edge(
-      'issue',
-      'issue-development-stage',
-      'feature',
-      featureId,
-      'issue_relates_to',
-      'stage:development',
-    ));
-
-    const workflow = workflowCanvasProjection(canonical);
-    expect(workflowOf(workflow, 'development_phase', featureId).issues).toEqual([
-      { id: 'issue-development-stage', seq: 53, severity: 'high', status: 'open' },
-    ]);
-    for (const type of ['feature', 'verification_phase', 'acceptance_phase']) {
-      expect(workflowOf(workflow, type, featureId).issues).toEqual([]);
-    }
-    expect(workflowOf(workflow, 'requirement', requirementId).issues).toEqual([]);
-  });
-
-  it('ignores superseded ChangeSets in development readiness and metrics', () => {
-    const featureId = 'feature-superseded';
-    const taskId = `task-${featureId}`;
-    const canonical = canonicalFor([featureId]);
-    canonical.nodes.push(
-      node('changeset', 'changeset-old', 'superseded', {
-        task_id: taskId,
-        submitted_at: '2026-07-11T10:00:00.000Z',
-      }, { taskId, taskIds: [taskId] }),
-      node('commit', 'commit-old', 'recorded', { changeset_id: 'changeset-old' }),
-    );
-
-    const workflow = workflowCanvasProjection(canonical);
-    const development = workflow.nodes.find((candidate) => (
-      candidate.type === 'development_phase' && candidate.id === featureId
-    ));
-    expect(development?.status).toBe('ready');
-    expect((development?.data.workflow as WorkflowView).metrics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ key: 'changesets', value: 1 }),
-      expect.objectContaining({ key: 'commits', value: 1 }),
-    ]));
-  });
-
-  it('ignores inactive and optional TestCases when projecting verification truth', () => {
-    const featureId = 'feature-non-required-cases';
-    const taskId = `task-${featureId}`;
-    const changesetId = `changeset-${featureId}`;
-    const canonical = canonicalFor([featureId]);
-    for (const [caseId, isRequired, status] of [
-      ['case-optional', false, 'active'],
-      ['case-inactive', true, 'inactive'],
-    ] as const) {
-      canonical.nodes.push(
-        node('test_case', caseId, status, { task_id: taskId, is_required: isRequired }, { taskId, taskIds: [taskId] }),
-        node('test_run', `run-${caseId}`, 'failed', {
-          test_case_id: caseId,
-          task_id: taskId,
-          changeset_id: changesetId,
-          executed_at: '2026-07-12T12:00:00.000Z',
-        }, { taskId, taskIds: [taskId] }),
+      expect(keys(projection)).toContain('task:task-old');
+      expect(keys(projection)).not.toContain('task:task-new');
+      expect(projectedNode(projection, 'task', 'task-old').status).toBe(
+        splitState === 'stale' ? 'context_stale' : 'blocked',
       );
-    }
+    },
+  );
 
-    const workflow = workflowCanvasProjection(canonical);
-    const verification = workflow.nodes.find((candidate) => (
-      candidate.type === 'verification_phase' && candidate.id === featureId
+  it('does not reveal a shared Task until every related Requirement split is approved', () => {
+    const secondRequirementId = 'requirement-v4-second';
+    const fixture = canonical({
+      requirementStages: { analysis: 'approved', design: 'approved', split: 'approved' },
+      tasks: [{ id: 'task-shared' }],
+    });
+    fixture.nodes.push(node('requirement', secondRequirementId, 'ready', {
+      workflow_stage_summaries: summaries({
+        analysis: 'approved', design: 'approved', split: 'changes_requested',
+      }),
+    }));
+    fixture.edges.push(edge(
+      'requirement',
+      secondRequirementId,
+      'feature',
+      'feature-structured-only',
+      'requirement_has_feature',
     ));
-    expect(verification?.status).toBe('ready');
-    expect((verification?.data.workflow as WorkflowView).metrics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ key: 'testCases', value: 1 }),
-      expect.objectContaining({ key: 'passed', value: 1, total: 1 }),
-      expect.objectContaining({ key: 'testRuns', value: 1 }),
-    ]));
+
+    const projection = workflowCanvasProjection(fixture);
+
+    expect(keys(projection)).not.toContain('task:task-shared');
+    for (const parentId of [requirementId, secondRequirementId]) {
+      expect(projection.edges).not.toContainEqual(expect.objectContaining({
+        sourceType: 'task_split_phase', source: parentId, targetType: 'task', target: 'task-shared',
+      }));
+    }
   });
 
-  it('does not let a Run from a superseded ChangeSet recolor the current verification stage', () => {
-    const featureId = 'feature-old-run';
-    const taskId = `task-${featureId}`;
-    const canonical = canonicalFor([featureId]);
-    canonical.nodes = canonical.nodes.filter((candidate) => candidate.id !== `run-${featureId}`);
-    canonical.nodes.push(
-      node('changeset', 'changeset-old-run', 'superseded', {
-        task_id: taskId,
-        submitted_at: '2026-07-11T10:00:00.000Z',
-      }, { taskId, taskIds: [taskId] }),
-      node('test_run', 'run-old-failed', 'failed', {
-        test_case_id: `case-${featureId}`,
-        task_id: taskId,
-        changeset_id: 'changeset-old-run',
-        executed_at: '2026-07-11T11:00:00.000Z',
-      }, { taskId, taskIds: [taskId] }),
-    );
-
-    const workflow = workflowCanvasProjection(canonical);
-    const verification = workflow.nodes.find((candidate) => (
-      candidate.type === 'verification_phase' && candidate.id === featureId
+  it('retains a previously released shared Task when one split approval later becomes stale', () => {
+    const secondRequirementId = 'requirement-v4-second-history';
+    const fixture = canonical({
+      requirementStages: { analysis: 'approved', design: 'approved', split: 'approved' },
+      tasks: [{ id: 'task-shared-history', status: 'ready' }],
+    });
+    fixture.nodes.push(node('requirement', secondRequirementId, 'ready', {
+      workflow_stage_summaries: summaries({
+        analysis: 'approved', design: 'approved', split: 'stale',
+      }),
+    }));
+    fixture.edges.push(edge(
+      'requirement', secondRequirementId, 'feature', 'feature-structured-only', 'requirement_has_feature',
     ));
-    expect(verification?.status).toBe('draft');
-    expect(verification?.aggregatedStatus).toBe('gray');
-    expect((verification?.data.workflow as WorkflowView).metrics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ key: 'passed', value: 0, total: 1 }),
-      expect.objectContaining({ key: 'testRuns', value: 0 }),
-    ]));
+
+    const projection = workflowCanvasProjection(fixture);
+
+    expect(projectedNode(projection, 'task', 'task-shared-history').status).toBe('context_stale');
+  });
+
+  it('prefers workflow Stage Summary over contradictory legacy Feature approval', () => {
+    const fixture = canonical({
+      requirementStages: { analysis: 'approved', design: 'changes_requested' },
+      includeFeature: true,
+    });
+    const feature = fixture.nodes.find((candidate) => candidate.type === 'feature')!;
+    feature.data.stage_review_summaries = { design: review('approved', 'legacy-design') };
+
+    const projection = workflowCanvasProjection(fixture);
+
+    expect(projectedNode(projection, 'requirement_design_phase', requirementId).status).toBe('changes_requested');
+    expect(keys(projection)).not.toContain(`task_split_phase:${requirementId}`);
   });
 });

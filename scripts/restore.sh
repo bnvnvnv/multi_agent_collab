@@ -101,6 +101,7 @@ manifest_value() {
 
 encryption="$(manifest_value encryption)"
 expected_migration_head="$(manifest_value migration_head)"
+manifest_version="$(manifest_value manifest_version)"
 
 DATABASE_URL="${DATABASE_URL:-}"
 POSTGRES_CONTAINER="${POSTGRES_CONTAINER:-}"
@@ -274,6 +275,11 @@ required_tables=(
   changesets test_runs reviews issues timeline_events audit_logs event_outbox
   canvas_views canvas_nodes canvas_edges schema_migrations
 )
+if [[ "$manifest_version" == '3' ]]; then
+  required_tables+=(
+    review_rounds work_assignments workflow_stage_revisions workflow_stage_revision_bases
+  )
+fi
 for table in "${required_tables[@]}"; do
   exists="$(psql_scalar "$target_db" "SELECT CASE WHEN to_regclass('public.${table}') IS NULL THEN 0 ELSE 1 END")"
   [[ "$exists" == '1' ]] || die "恢复目标缺少关键表: $table"

@@ -8,7 +8,6 @@ import {
   prepareFeatureDesignApproved,
   createTask,
   approveTask,
-  submitReviewDecision,
   taskPayload,
   type Actor,
 } from '../../test/helpers.js';
@@ -16,12 +15,19 @@ import { assertTransition, RESTORE_PREVIOUS } from '../../common/state-machine.j
 
 let app: Express;
 let projectId: string;
+let ownerAccountId: string;
+let ownerApiKeyId: string;
+let repositoryId: string;
 let reviewer: Actor;
 let collaborator: Actor;
 
 beforeAll(async () => {
   app = await createTestApp();
-  projectId = (await seedIds()).projectId;
+  const seed = await seedIds();
+  projectId = seed.projectId;
+  ownerAccountId = seed.accountId;
+  ownerApiKeyId = seed.apiKeyId;
+  repositoryId = seed.repositoryId;
   reviewer = await registerMember(app, projectId, 'task-reviewer');
   collaborator = await registerMember(app, projectId, 'task-collaborator', 'developer');
 });
@@ -144,7 +150,31 @@ describe('任务：全链路 happy path', () => {
     ]);
   });
 
-  it('需求→功能点→设计→契约 freeze→任务→submit→approve→claim→start，上游状态随之推导', async () => {
+  it('创建任务拒绝绑定其他需求设计链的 Contract Baseline', async () => {
+    const first = await preparedFeature('创建关系校验-A');
+    const second = await preparedFeature('创建关系校验-B');
+
+    const response = await request(app)
+      .post('/api/v1/tasks')
+      .set(DEV_AUTH)
+      .send(taskPayload(projectId, [first.feature.id], {
+        title: '跨设计链任务',
+        requirementIds: [first.requirement.id],
+        designDocIds: [first.design.id],
+        contractLinks: [{ contractBaselineId: second.contractBaselineId, relationType: 'implements' }],
+      }));
+
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: '任务的 Contract Baseline 与 Feature/DesignDoc 关联不一致',
+    });
+    expect(
+      (await getPool().query(`SELECT count(*)::int AS count FROM tasks WHERE title = '跨设计链任务'`)).rows[0].count,
+    ).toBe(0);
+  });
+
+  it('需求→设计→任务→split approve 原子释放→claim→start，上游状态随之推导', async () => {
     const { requirement, feature, design, contractBaselineId } = await preparedFeature('主链路');
 
     const task = await createTask(app, projectId, [feature.id], {
@@ -182,6 +212,275 @@ describe('任务：全链路 happy path', () => {
   });
 });
 
+describe('任务：草稿关系修复与删除', () => {
+  it('可从零关系 draft 原子补齐关系，后续替换软删旧链并生成不可变版本', async () => {
+    const first = await preparedFeature('关系修复-A');
+    const second = await preparedFeature('关系修复-B');
+    const task = await createTask(app, projectId, [first.feature.id], {
+      title: '待修复任务',
+      requirementIds: [first.requirement.id],
+      designDocIds: [first.design.id],
+      contractLinks: [{ contractBaselineId: first.contractBaselineId, relationType: 'implements' }],
+    });
+
+    // 模拟拆分阶段遗留的残缺 draft：旧实现会先按当前空关系检查 design gate，导致永久无法修复。
+    for (const table of ['feature_tasks', 'task_requirements', 'task_design_docs', 'task_contract_links']) {
+      await getPool().query(`UPDATE ${table} SET deleted_at = now() WHERE task_id = $1`, [task.id]);
+    }
+
+    const repaired = await request(app)
+      .patch(`/api/v1/tasks/${task.id}`)
+      .set(DEV_AUTH)
+      .send({
+        expectedVersion: 1,
+        featureIds: [second.feature.id],
+        requirementIds: [second.requirement.id],
+        designDocIds: [second.design.id],
+        contractLinks: [{ contractBaselineId: second.contractBaselineId, relationType: 'implements' }],
+        changeSummary: '补齐拆分关系',
+      });
+    expect(repaired.status, JSON.stringify(repaired.body)).toBe(200);
+    expect(repaired.body).toMatchObject({
+      version: 2,
+      featureIds: [second.feature.id],
+      requirementIds: [second.requirement.id],
+      designDocIds: [second.design.id],
+    });
+    expect(repaired.body.contractLinks).toEqual([
+      expect.objectContaining({ contractBaselineId: second.contractBaselineId, relationType: 'implements' }),
+    ]);
+
+    const replaced = await request(app)
+      .patch(`/api/v1/tasks/${task.id}`)
+      .set(DEV_AUTH)
+      .send({
+        expectedVersion: 2,
+        featureIds: [first.feature.id],
+        requirementIds: [first.requirement.id],
+        designDocIds: [first.design.id],
+        contractLinks: [{ contractBaselineId: first.contractBaselineId, relationType: 'implements' }],
+        changeSummary: '切回第一条设计链',
+      });
+    expect(replaced.status, JSON.stringify(replaced.body)).toBe(200);
+    expect(replaced.body).toMatchObject({
+      version: 3,
+      featureIds: [first.feature.id],
+      requirementIds: [first.requirement.id],
+      designDocIds: [first.design.id],
+    });
+
+    const relationRows = (
+      await getPool().query(
+        `SELECT
+           (SELECT deleted_at IS NULL FROM feature_tasks WHERE task_id = $1 AND feature_id = $2) AS first_feature_active,
+           (SELECT deleted_at IS NOT NULL FROM feature_tasks WHERE task_id = $1 AND feature_id = $3) AS second_feature_deleted,
+           (SELECT deleted_at IS NULL FROM task_requirements WHERE task_id = $1 AND requirement_id = $4)
+             AS first_requirement_active,
+           (SELECT deleted_at IS NOT NULL FROM task_requirements WHERE task_id = $1 AND requirement_id = $5)
+             AS second_requirement_deleted,
+           (SELECT deleted_at IS NULL FROM task_design_docs WHERE task_id = $1 AND design_doc_id = $6)
+             AS first_design_active,
+           (SELECT deleted_at IS NOT NULL FROM task_design_docs WHERE task_id = $1 AND design_doc_id = $7)
+             AS second_design_deleted,
+           (SELECT deleted_at IS NULL FROM task_contract_links WHERE task_id = $1 AND baseline_id = $8)
+             AS first_contract_active,
+           (SELECT deleted_at IS NOT NULL FROM task_contract_links WHERE task_id = $1 AND baseline_id = $9)
+             AS second_contract_deleted`,
+        [
+          task.id,
+          first.feature.id,
+          second.feature.id,
+          first.requirement.id,
+          second.requirement.id,
+          first.design.id,
+          second.design.id,
+          first.contractBaselineId,
+          second.contractBaselineId,
+        ],
+      )
+    ).rows[0];
+    expect(relationRows).toEqual({
+      first_feature_active: true,
+      second_feature_deleted: true,
+      first_requirement_active: true,
+      second_requirement_deleted: true,
+      first_design_active: true,
+      second_design_deleted: true,
+      first_contract_active: true,
+      second_contract_deleted: true,
+    });
+
+    const versions = await getPool().query(
+      `SELECT version, structured_json_snapshot FROM task_versions WHERE task_id = $1 ORDER BY version`,
+      [task.id],
+    );
+    expect(versions.rows.map((row) => row.version)).toEqual([1, 2, 3]);
+    expect(versions.rows[1].structured_json_snapshot).toMatchObject({
+      featureIds: [second.feature.id],
+      requirementIds: [second.requirement.id],
+      designDocIds: [second.design.id],
+      contractBaselineIds: [second.contractBaselineId],
+    });
+    expect(versions.rows[2].structured_json_snapshot).toMatchObject({
+      featureIds: [first.feature.id],
+      requirementIds: [first.requirement.id],
+      designDocIds: [first.design.id],
+      contractBaselineIds: [first.contractBaselineId],
+    });
+
+    const inconsistent = await request(app)
+      .patch(`/api/v1/tasks/${task.id}`)
+      .set(DEV_AUTH)
+      .send({
+        expectedVersion: 3,
+        featureIds: [first.feature.id],
+        requirementIds: [second.requirement.id],
+        designDocIds: [first.design.id],
+        contractLinks: [{ contractBaselineId: first.contractBaselineId }],
+      });
+    expect(inconsistent.status).toBe(400);
+    expect(inconsistent.body.code).toBe('VALIDATION_ERROR');
+    const afterRejected = await request(app).get(`/api/v1/tasks/${task.id}`).set(DEV_AUTH);
+    expect(afterRejected.body).toMatchObject({ version: 3, featureIds: [first.feature.id] });
+    expect(
+      (await getPool().query(`SELECT count(*)::int AS count FROM task_versions WHERE task_id = $1`, [task.id])).rows[0]
+        .count,
+    ).toBe(3);
+  });
+
+  it('DELETE 受乐观锁保护、支持幂等重放，并允许 draft 软删除', async () => {
+    const prepared = await preparedFeature('删除');
+    const draft = await createTask(app, projectId, [prepared.feature.id], {
+      title: '待删除 draft',
+      requirementIds: [prepared.requirement.id],
+      designDocIds: [prepared.design.id],
+      contractLinks: [{ contractBaselineId: prepared.contractBaselineId }],
+    });
+    const stale = await request(app)
+      .delete(`/api/v1/tasks/${draft.id}`)
+      .set(DEV_AUTH)
+      .send({ expectedVersion: 2 });
+    expect(stale.status).toBe(409);
+    expect(stale.body.code).toBe('VERSION_CONFLICT');
+
+    const idempotencyKey = `delete-task-${draft.id}`;
+    const removed = await request(app)
+      .delete(`/api/v1/tasks/${draft.id}`)
+      .set(DEV_AUTH)
+      .set('Idempotency-Key', idempotencyKey)
+      .send({ expectedVersion: 1 });
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect(removed.body).toEqual({ id: draft.id, deleted: true, version: 1 });
+    const replay = await request(app)
+      .delete(`/api/v1/tasks/${draft.id}`)
+      .set(DEV_AUTH)
+      .set('Idempotency-Key', idempotencyKey)
+      .send({ expectedVersion: 1 });
+    expect(replay.status).toBe(200);
+    expect(replay.body).toEqual(removed.body);
+    expect((await request(app).get(`/api/v1/tasks/${draft.id}`).set(DEV_AUTH)).status).toBe(404);
+
+    const deletedState = (
+      await getPool().query(
+        `SELECT
+           (SELECT deleted_at IS NOT NULL FROM tasks WHERE id = $1) AS task_deleted,
+           (SELECT bool_and(deleted_at IS NOT NULL) FROM feature_tasks WHERE task_id = $1) AS features_deleted,
+           (SELECT bool_and(deleted_at IS NOT NULL) FROM task_requirements WHERE task_id = $1) AS requirements_deleted,
+           (SELECT bool_and(deleted_at IS NOT NULL) FROM task_design_docs WHERE task_id = $1) AS designs_deleted,
+           (SELECT bool_and(deleted_at IS NOT NULL) FROM task_contract_links WHERE task_id = $1) AS contracts_deleted,
+           (SELECT count(*)::int FROM timeline_events
+             WHERE target_type = 'task' AND target_id = $1 AND payload @> '{"deleted":true}'::jsonb) AS delete_events`,
+        [draft.id],
+      )
+    ).rows[0];
+    expect(deletedState).toEqual({
+      task_deleted: true,
+      features_deleted: true,
+      requirements_deleted: true,
+      designs_deleted: true,
+      contracts_deleted: true,
+      delete_events: 1,
+    });
+  });
+
+  it('DELETE 拒绝带 ChangeSet、TestRun 或活跃 lease 的任务', async () => {
+    const { feature } = await preparedFeature('删除阻断');
+    const task = await createTask(app, projectId, [feature.id], { title: '带执行事实的 draft' });
+    const lease = (
+      await getPool().query(
+        `INSERT INTO task_leases (task_id, account_id, api_key_id, expires_at)
+         VALUES ($1,$2,$3,now() + interval '30 minutes') RETURNING id`,
+        [task.id, ownerAccountId, ownerApiKeyId],
+      )
+    ).rows[0];
+    const leased = await request(app)
+      .delete(`/api/v1/tasks/${task.id}`)
+      .set(DEV_AUTH)
+      .send({ expectedVersion: 1 });
+    expect(leased.status).toBe(409);
+    expect(leased.body).toMatchObject({
+      code: 'TASK_DELETE_BLOCKED',
+      details: { activeLeaseId: lease.id },
+    });
+    await getPool().query(`UPDATE task_leases SET status = 'released' WHERE id = $1`, [lease.id]);
+
+    const gitVerification = (
+      await getPool().query(
+        `INSERT INTO git_verifications (
+           repository_id, ref_name, target_ref_name, requested_base_commit_sha, requested_head_commit_sha,
+           base_commit_sha, target_ref_commit_sha, head_commit_sha, tree_sha, diff_hash,
+           status, baseline_policy, verifier_version, completed_at
+         ) VALUES ($1,'refs/heads/delete-blocker','refs/heads/main',$2,$3,$2,$2,$3,$4,$5,
+                   'verified','target_ref_merge_base','task-spec',now()) RETURNING id`,
+        [repositoryId, 'a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40), `sha256:${'d'.repeat(64)}`],
+      )
+    ).rows[0];
+    const changeset = (
+      await getPool().query(
+        `INSERT INTO changesets (
+           project_id, task_id, repository_id, git_verification_id, branch, changed_files
+         ) VALUES ($1,$2,$3,$4,'delete-blocker','[]'::jsonb) RETURNING id`,
+        [projectId, task.id, repositoryId, gitVerification.id],
+      )
+    ).rows[0];
+    const withChangeset = await request(app)
+      .delete(`/api/v1/tasks/${task.id}`)
+      .set(DEV_AUTH)
+      .send({ expectedVersion: 1 });
+    expect(withChangeset.status).toBe(409);
+    expect(withChangeset.body.details.hasChangeset).toBe(true);
+    await getPool().query(`DELETE FROM changesets WHERE id = $1`, [changeset.id]);
+
+    const testCase = (
+      await getPool().query(
+        `INSERT INTO test_cases (project_id, task_id, title) VALUES ($1,$2,'删除阻断用例') RETURNING id`,
+        [projectId, task.id],
+      )
+    ).rows[0];
+    const testRun = (
+      await getPool().query(
+        `INSERT INTO test_runs (project_id, test_case_id, task_id, status)
+         VALUES ($1,$2,$3,'failed') RETURNING id`,
+        [projectId, testCase.id, task.id],
+      )
+    ).rows[0];
+    const withTestRun = await request(app)
+      .delete(`/api/v1/tasks/${task.id}`)
+      .set(DEV_AUTH)
+      .send({ expectedVersion: 1 });
+    expect(withTestRun.status).toBe(409);
+    expect(withTestRun.body.details.hasTestRun).toBe(true);
+    await getPool().query(`DELETE FROM test_runs WHERE id = $1`, [testRun.id]);
+    await getPool().query(`DELETE FROM test_cases WHERE id = $1`, [testCase.id]);
+
+    const removed = await request(app)
+      .delete(`/api/v1/tasks/${task.id}`)
+      .set(DEV_AUTH)
+      .send({ expectedVersion: 1 });
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+  });
+});
+
 describe('任务：状态机与租约约束', () => {
   it('draft 直接 claim → 409 INVALID_STATE；乐观锁冲突 → 409 VERSION_CONFLICT', async () => {
     const { feature } = await preparedFeature('约束');
@@ -204,11 +503,6 @@ describe('任务：状态机与租约约束', () => {
         impactAreas: [{ areaType: 'api', areaKey: 'POST:/api/task/api-only', changeType: 'create' }],
       });
     expect(apiOnly.status).toBe(201);
-    const gatedReview = await request(app)
-      .post(`/api/v1/tasks/${apiOnly.body.id}/submit-review`)
-      .set(DEV_AUTH);
-    expect(gatedReview.status).toBe(400);
-    expect(gatedReview.body.details.missing).toContain('writable_path_scope_present');
     const supplemented = await request(app)
       .patch(`/api/v1/tasks/${apiOnly.body.id}`)
       .set(DEV_AUTH)
@@ -221,17 +515,12 @@ describe('任务：状态机与租约约束', () => {
       });
     expect(supplemented.status).toBe(200);
     expect(supplemented.body.version).toBe(2);
-    const submittedReview = await request(app)
-      .post(`/api/v1/tasks/${apiOnly.body.id}/submit-review`)
-      .set(DEV_AUTH);
-    expect(submittedReview.status).toBe(200);
 
     const task = await createTask(app, projectId, [feature.id]);
 
     const claim = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(DEV_AUTH);
     expect(claim.status).toBe(409);
     expect(claim.body.code).toBe('INVALID_STATE');
-    expect(claim.body.details.allowedCommands).toContain('submit_review');
 
     const ok = await request(app)
       .patch(`/api/v1/tasks/${task.id}`)
@@ -247,22 +536,6 @@ describe('任务：状态机与租约约束', () => {
     expect(stale.body.code).toBe('VERSION_CONFLICT');
   });
 
-  it('任务 ReviewRound 自评审 → 403；他人评审通过 → ready', async () => {
-    const { feature } = await preparedFeature('自评审');
-    const task = await createTask(app, projectId, [feature.id]);
-    const submitted = await request(app).post(`/api/v1/tasks/${task.id}/submit-review`).set(DEV_AUTH);
-    const self = await request(app)
-      .post('/api/v1/reviews')
-      .set(DEV_AUTH)
-      .send({ reviewRoundId: submitted.body.reviewRound.id, status: 'approved' });
-    expect(self.status).toBe(403);
-    expect(self.body.code).toBe('SELF_REVIEW_FORBIDDEN');
-    const other = await submitReviewDecision(app, reviewer, submitted.body.reviewRound.id);
-    expect(other.reviewRound.status).toBe('approved');
-    const ready = await request(app).get(`/api/v1/tasks/${task.id}`).set(DEV_AUTH);
-    expect(ready.body.status).toBe('ready');
-  });
-
   it('二次 claim → 409 TASK_ALREADY_CLAIMED；release 后可重新 claim', async () => {
     const { feature } = await preparedFeature('并发领取');
     const task = await createTask(app, projectId, [feature.id]);
@@ -273,6 +546,24 @@ describe('任务：状态机与租约约束', () => {
     const second = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(reviewer.auth);
     expect(second.status).toBe(409);
     expect(second.body.code).toBe('TASK_ALREADY_CLAIMED');
+
+    const alternateKey = await request(app)
+      .post('/api/v1/api-keys')
+      .set(DEV_AUTH)
+      .send({
+        name: `task-lease-alternate-${task.id}`,
+        scopes: ['task:update'],
+        projectIds: [projectId],
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      });
+    expect(alternateKey.status, JSON.stringify(alternateKey.body)).toBe(201);
+    const sameAccountOtherKey = { Authorization: `Bearer ${alternateKey.body.rawKey}` };
+    for (const endpoint of ['start', 'release', 'lease/heartbeat']) {
+      const stolen = await request(app).post(`/api/v1/tasks/${task.id}/${endpoint}`).set(sameAccountOtherKey).send({});
+      expect(stolen.status, `${endpoint}: ${JSON.stringify(stolen.body)}`).toBe(403);
+      expect(stolen.body.code).toBe('FORBIDDEN');
+    }
+    expect((await request(app).get(`/api/v1/tasks/${task.id}`).set(DEV_AUTH)).body.status).toBe('claimed');
 
     // 非持有者不能 start / release
     const stolenStart = await request(app).post(`/api/v1/tasks/${task.id}/start`).set(reviewer.auth);
@@ -382,7 +673,7 @@ describe('任务：状态机与租约约束', () => {
     expect(claim.status).toBe(200);
   });
 
-  it('契约不完整的任务不能 submit-review（400 VALIDATION_ERROR）', async () => {
+  it('缺少必填契约字段的任务不能创建（400 VALIDATION_ERROR）', async () => {
     const { feature } = await preparedFeature('不完整');
     const bad = await request(app)
       .post('/api/v1/tasks')

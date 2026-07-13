@@ -9,10 +9,7 @@ import { h, listResponse, parseBody, parsePagination, pathParam } from '../../co
 import { withIdempotency, writeAudit, writeTimeline } from '../../common/infra.js';
 import { allowedCommands, assertTransition } from '../../common/state-machine.js';
 import { insertIssue } from '../issue/issue.controller.js';
-import {
-  assertFeaturesStageEntryAllowed,
-  evaluateFeatureStageEntryGate,
-} from '../review/feature-stage-review.js';
+import { latestApprovedWorkflowStage } from '../review/workflow-stage-review.js';
 import { recomputeDeliveryStatus } from '../changeset/delivery-status.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { canonicalJson, sha256Digest } from './runner-jobs.js';
@@ -20,17 +17,16 @@ import { decryptEnvironmentCredentials, requireTestEnvironmentProvider } from '.
 
 export const runnerRouter = Router();
 
-async function runnerJobFeatureIds(
+async function assertTaskDevelopmentApproved(
   client: pg.Pool | pg.PoolClient,
-  job: Record<string, unknown>,
-): Promise<string[]> {
-  return (
-    await client.query(
-      `SELECT feature_id FROM feature_tasks
-        WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
-      [job.task_id],
-    )
-  ).rows.map((row) => row.feature_id as string);
+  taskId: string,
+): Promise<void> {
+  if (!(await latestApprovedWorkflowStage(client, 'task', taskId, 'development'))) {
+    throw Errors.conflict('WORKFLOW_STAGE_GATE_BLOCKED', '代码编写阶段尚未通过当前有效评审', {
+      taskId,
+      stage: 'development',
+    });
+  }
 }
 
 async function runnerAcceptanceStageReady(
@@ -42,12 +38,7 @@ async function runnerAcceptanceStageReady(
     await client.query(`SELECT status FROM tasks WHERE id = $1 AND deleted_at IS NULL`, [job.task_id])
   ).rows[0];
   if (!task || task.status === 'done') return false;
-  const featureIds = await runnerJobFeatureIds(client, job);
-  if (featureIds.length === 0) return false;
-  const gates = await Promise.all(
-    featureIds.map((featureId) => evaluateFeatureStageEntryGate(client, featureId, 'verification')),
-  );
-  return gates.every((gate) => gate.allowed);
+  return Boolean(await latestApprovedWorkflowStage(client, 'task', String(job.task_id), 'development'));
 }
 
 async function assertRunnerJobTargetMutable(
@@ -73,7 +64,7 @@ async function assertRunnerAcceptanceStageReady(
 ): Promise<void> {
   if (job.job_type !== 'acceptance') return;
   await assertRunnerJobTargetMutable(client, job);
-  await assertFeaturesStageEntryAllowed(client, await runnerJobFeatureIds(client, job), 'verification');
+  await assertTaskDevelopmentApproved(client, String(job.task_id));
 }
 
 const RUNNER_SCOPES = [
@@ -1090,14 +1081,7 @@ async function projectAcceptanceAttestation(
     await client.query(`SELECT * FROM test_cases WHERE id = $1 AND task_id = $2`, [job.test_case_id, job.task_id])
   ).rows[0];
   if (!changeset || !task || !testCase) throw Errors.notFound('Acceptance 投影目标');
-  const featureIds = (
-    await client.query(
-      `SELECT feature_id FROM feature_tasks
-        WHERE task_id = $1 AND deleted_at IS NULL ORDER BY feature_id`,
-      [task.id],
-    )
-  ).rows.map((row) => row.feature_id as string);
-  await assertFeaturesStageEntryAllowed(client, featureIds, 'verification');
+  await assertTaskDevelopmentApproved(client, task.id as string);
   const environment = payload.environment
     ? `${payload.environment.id}@${payload.environment.generation ?? 'unknown'}`
     : 'trusted-runner';

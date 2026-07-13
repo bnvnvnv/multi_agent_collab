@@ -10,7 +10,7 @@ import { assertTransition } from '../../common/state-machine.js';
 import { markTasksContextStale } from '../../common/context-stale.js';
 import { recomputeUpstreamStatus } from '../../common/upstream-status.js';
 import { openReviewRound, toReviewRound } from '../review/review-rounds.js';
-import { assertFeaturesStageEntryAllowed } from '../review/feature-stage-review.js';
+import { latestApprovedWorkflowStage } from '../review/workflow-stage-review.js';
 
 export const designRouter = Router();
 
@@ -25,7 +25,7 @@ async function loadDesignDoc(db: pg.Pool | pg.PoolClient, id: string, forUpdate 
   return row;
 }
 
-async function designFeatureIds(db: pg.Pool | pg.PoolClient, designDocId: string): Promise<string[]> {
+export async function designFeatureIds(db: pg.Pool | pg.PoolClient, designDocId: string): Promise<string[]> {
   return (
     await db.query(
       `SELECT feature_id FROM feature_design_docs
@@ -33,6 +33,41 @@ async function designFeatureIds(db: pg.Pool | pg.PoolClient, designDocId: string
       [designDocId],
     )
   ).rows.map((row) => row.feature_id as string);
+}
+
+export async function assertFeatureRequirementsAnalysisApproved(
+  db: pg.Pool | pg.PoolClient,
+  featureIds: string[],
+): Promise<void> {
+  const requirementIds = (
+    await db.query(
+      `SELECT DISTINCT requirement_id FROM requirement_features
+        WHERE feature_id = ANY($1::uuid[]) AND deleted_at IS NULL ORDER BY requirement_id`,
+      [featureIds],
+    )
+  ).rows.map((row) => row.requirement_id as string);
+  const approvals: Array<{ requirementId: string; approval: unknown }> = [];
+  for (const requirementId of requirementIds) {
+    approvals.push({
+      requirementId,
+      approval: await latestApprovedWorkflowStage(db, 'requirement', requirementId, 'analysis'),
+    });
+  }
+  const blockedRequirementIds = approvals.filter(({ approval }) => !approval).map(({ requirementId }) => requirementId);
+  if (requirementIds.length === 0 || blockedRequirementIds.length > 0) {
+    throw Errors.conflict('WORKFLOW_STAGE_GATE_BLOCKED', '需求分析阶段尚未通过当前有效评审', {
+      featureIds,
+      requirementIds,
+      blockedRequirementIds,
+    });
+  }
+}
+
+export async function assertDesignRequirementsAnalysisApproved(
+  db: pg.Pool | pg.PoolClient,
+  designDocId: string,
+): Promise<void> {
+  await assertFeatureRequirementsAnalysisApproved(db, await designFeatureIds(db, designDocId));
 }
 
 async function writeVersionSnapshot(
@@ -97,7 +132,7 @@ designRouter.post(
         if (features.rows.length !== new Set(body.featureIds).size) {
           throw Errors.notFound('功能点（部分 featureIds 不属于该项目）');
         }
-        await assertFeaturesStageEntryAllowed(client, body.featureIds, 'design');
+        await assertFeatureRequirementsAnalysisApproved(client, body.featureIds);
         const row = (
           await client.query(
             `INSERT INTO design_docs (project_id, title, summary, markdown, structured_json,
@@ -202,7 +237,7 @@ designRouter.patch(
       const row = await loadDesignDoc(client, pathParam(req, 'designDocId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       await assertProjectCapability(client, req.auth, row.project_id, 'design:update');
-      await assertFeaturesStageEntryAllowed(client, await designFeatureIds(client, row.id), 'design');
+      await assertFeatureRequirementsAnalysisApproved(client, await designFeatureIds(client, row.id));
       if (!EDITABLE_STATUSES.includes(row.status)) {
         throw Errors.invalidState(
           `设计文档当前状态为 ${row.status}，不允许直接编辑（frozen 需走 Change Request）`,
@@ -270,7 +305,7 @@ designRouter.post(
       const row = await loadDesignDoc(client, pathParam(req, 'designDocId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       await assertProjectCapability(client, req.auth, row.project_id, 'design:submit');
-      await assertFeaturesStageEntryAllowed(client, await designFeatureIds(client, row.id), 'design');
+      await assertFeatureRequirementsAnalysisApproved(client, await designFeatureIds(client, row.id));
       const target = assertTransition('design_doc', row.status, 'submit_review');
       const reviewRound = await openReviewRound(client, req.auth, {
         projectId: row.project_id,
@@ -316,7 +351,7 @@ designRouter.post(
       const row = await loadDesignDoc(client, pathParam(req, 'designDocId'), true);
       await assertProjectRole(client, req.auth, row.project_id, 'write');
       await assertProjectCapability(client, req.auth, row.project_id, 'design:freeze');
-      await assertFeaturesStageEntryAllowed(client, await designFeatureIds(client, row.id), 'design');
+      await assertFeatureRequirementsAnalysisApproved(client, await designFeatureIds(client, row.id));
       const target = assertTransition('design_doc', row.status, 'freeze');
       const updated = (
         await client.query(

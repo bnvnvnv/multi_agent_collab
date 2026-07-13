@@ -7,12 +7,11 @@ import {
   approveTask,
   createTask,
   createTestCase,
-  approveFeatureStage,
+  approveTaskWorkflowStage,
   prepareFeatureDesignApproved,
   prepareInProgressTask,
   registerMember,
   submitChangeset,
-  submitReviewDecision,
   type Actor,
 } from '../../test/helpers.js';
 
@@ -109,17 +108,16 @@ describe('集中 Task Gate', () => {
       expect.arrayContaining(['code_review_approved', 'required_tests_passed']),
     );
 
-    await submitReviewDecision(app, reviewer, changeset.reviewRound.id, 'approved', '交付评审通过');
-    await approveFeatureStage(app, reviewer, prepared.feature.id, 'development');
+    await approveTaskWorkflowStage(app, reviewer, prepared.task.id, 'development');
     const testCase = await createTestCase(app, tester, prepared.task.id);
     const testRun = await request(app)
       .post(`/api/v1/tasks/${prepared.task.id}/test-runs`)
       .set(tester.auth)
       .send({ testCaseId: testCase.id, changesetId: changeset.id, status: 'passed', actualResult: '通过' });
     expect(testRun.status).toBe(201);
-    await approveFeatureStage(app, reviewer, prepared.feature.id, 'verification');
+    await approveTaskWorkflowStage(app, reviewer, prepared.task.id, 'verification');
     await resolveTaskConflicts(prepared.task.id);
-    await approveFeatureStage(app, reviewer, prepared.feature.id, 'acceptance');
+    await approveTaskWorkflowStage(app, reviewer, prepared.task.id, 'acceptance');
 
     const after = await request(app)
       .get(`/api/v1/agent/tasks/${prepared.task.id}/next-actions`)

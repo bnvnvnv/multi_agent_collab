@@ -1,7 +1,7 @@
 # 部署指南
 
-版本：v0.3
-更新日期：2026-07-11
+版本：v0.4
+更新日期：2026-07-13
 
 ## 1. 发布拓扑
 
@@ -81,15 +81,21 @@ docker compose build
 docker compose up -d postgres --wait
 ```
 
-生产发布建议先运行一次显式迁移任务：
+先构建候选镜像并完成备份、校验和隔离恢复演练。若迁移会退役旧写路径或收紧约束，必须进入维护窗口：
+先从入口摘除旧副本并停止全部旧 Backend 写入，再用候选 Backend 镜像执行显式迁移，最后启动新副本。
+单节点 Compose 的安全顺序为：
 
 ```bash
+docker compose build backend frontend
+docker compose stop backend
 docker compose run --rm --no-deps backend node dist/database/migrate.js
 docker compose up -d backend frontend --wait
 ```
 
 Backend 正常启动也会执行同一迁移器。迁移通过 PostgreSQL advisory lock 串行化，每个文件在独立事务内执行；
 已应用文件缺失、checksum 变化或迁移失败都会 fail closed。不得编辑已发布的 SQL Migration，应新增文件。
+只有确认新 Backend 的 `readyz` 为 200 且 migration head/checksum 完整后才能恢复入口流量。旧应用与新数据库不
+兼容时，禁止在迁移后重新启动旧镜像；回滚必须停止写入并恢复已验证备份。
 
 空卷发布 smoke 会创建隔离 Compose project，完成后删除容器、镜像和 volume：
 
@@ -185,7 +191,7 @@ DATABASE_URL=postgresql://... ./scripts/restore-drill.sh \
   --manifest backups/example.dump.manifest backups/example.dump
 ```
 
-完整流程、Manifest v2、19 表一致性检查、加密与破坏性恢复门禁见
+完整流程、Manifest v3、23 表一致性检查、v2 恢复兼容、加密与破坏性恢复门禁见
 [`03_BACKUP_AND_RECOVERY.md`](03_BACKUP_AND_RECOVERY.md)。
 
 应用回滚顺序：

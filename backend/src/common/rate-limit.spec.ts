@@ -70,7 +70,8 @@ afterAll(async () => {
 
 describe('PostgresRateLimiter', () => {
   it('allows exactly 20 of 100 concurrent charges shared by two independent pools', async () => {
-    const policy: RateLimitPolicy = { name: 'concurrent-test', limit: 20, windowSeconds: 60 };
+    // Keep the burst in one fixed window even when the test starts near a minute boundary.
+    const policy: RateLimitPolicy = { name: 'concurrent-test', limit: 20, windowSeconds: 604_800 };
     const decisions = await Promise.all(
       Array.from({ length: 100 }, (_unused, index) => (
         index % 2 === 0 ? firstLimiter : secondLimiter

@@ -57,6 +57,7 @@ critical_tables=(
   accounts api_keys projects requirements features design_docs contracts tasks
   changesets test_runs reviews issues timeline_events audit_logs event_outbox
   canvas_views canvas_nodes canvas_edges schema_migrations
+  review_rounds work_assignments workflow_stage_revisions workflow_stage_revision_bases
 )
 
 [[ "$BACKUP_COMMAND_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || \
@@ -339,7 +340,7 @@ if [[ "$encryption" == 'age' ]]; then
 fi
 manifest_temp="$(mktemp "${BACKUP_DIR}/.${base}.manifest.XXXXXX")"
 {
-  printf 'manifest_version=2\n'
+  printf 'manifest_version=3\n'
   printf 'artifact_filename=%s\n' "$artifact_name"
   printf 'sha256=%s\n' "$artifact_sha256"
   printf 'size_bytes=%s\n' "$artifact_size"

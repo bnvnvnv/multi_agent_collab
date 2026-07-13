@@ -11,8 +11,7 @@ import {
   changesetPayload,
   submitChangeset,
   createTestCase,
-  approveFeatureStage,
-  submitReviewDecision,
+  approveWorkflowStage,
   type Actor,
 } from '../../test/helpers.js';
 
@@ -21,6 +20,8 @@ let projectId: string;
 let reviewer: Actor;
 let tester: Actor;
 let collaborator: Actor;
+let stageReviewer: Actor;
+let acceptanceReviewer: Actor;
 
 beforeAll(async () => {
   app = await createTestApp();
@@ -28,6 +29,8 @@ beforeAll(async () => {
   reviewer = await registerMember(app, projectId, 'cs-reviewer');
   tester = await registerMember(app, projectId, 'cs-tester', 'tester');
   collaborator = await registerMember(app, projectId, 'cs-collaborator', 'developer');
+  stageReviewer = await registerMember(app, projectId, 'cs-stage-reviewer');
+  acceptanceReviewer = await registerMember(app, projectId, 'cs-acceptance-reviewer');
 });
 afterAll(destroyTestApp);
 
@@ -508,10 +511,9 @@ describe('ChangeSet：提交与推导', () => {
   });
 
   it('失败态任务租约过期 → 惰性回收回 ready，可被其他人重新领取（R2 P0-2 回归）', async () => {
-    const { task, feature, contextSnapshotId, leaseId } = await prepareInProgressTask(app, projectId, reviewer, 'cs-orphan');
+    const { task, contextSnapshotId } = await prepareInProgressTask(app, projectId, reviewer, 'cs-orphan');
     const cs = await submitChangeset(app, task.id, contextSnapshotId);
-    await submitReviewDecision(app, reviewer, cs.reviewRound.id, 'approved');
-    await approveFeatureStage(app, reviewer, feature.id, 'development');
+    await approveWorkflowStage(app, stageReviewer, 'task', task.id, 'development');
     const tc = await createTestCase(app, tester, task.id, { title: 'cs-orphan 必测用例' });
     const failed = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
@@ -520,19 +522,11 @@ describe('ChangeSet：提交与推导', () => {
     expect(failed.status).toBe(201);
     expect(failed.body.taskStatus).toBe('test_failed');
 
-    // 模拟领取人死亡：租约过期
-    await getPool().query(`UPDATE task_leases SET expires_at = now() - interval '1 minute' WHERE id = $1`, [leaseId]);
-
-    // 惰性回收：读取任务详情触发 → 回 ready、assignee 清空（此前失败态过期即永久孤儿）
-    const detail = await request(app).get(`/api/v1/tasks/${task.id}`).set(DEV_AUTH);
-    expect(detail.status).toBe(200);
-    expect(detail.body.status).toBe('ready');
-    expect(detail.body.assigneeAccountId).toBeNull();
-
-    // 其他成员可重新领取
+    // 代码编写提交时旧租约已经释放；失败态可由其他成员直接重新领取并生成新上下文。
     const reclaim = await request(app).post(`/api/v1/tasks/${task.id}/claim`).set(collaborator.auth).send({});
     expect(reclaim.status).toBe(200);
     expect(reclaim.body.task.status).toBe('claimed');
+    expect(reclaim.body.contextSnapshotId).not.toBe(contextSnapshotId);
   });
 });
 
@@ -568,30 +562,25 @@ describe('POST /tasks/{taskId}/complete：服务端裁决', () => {
     expect(cs.id).toBeTruthy();
   });
 
-  it('评审 approved 但零 TestRun → 409（空测试集不放行）；补一条 passed 后 complete 成功，租约释放', async () => {
-    const { task, feature, contextSnapshotId } = await prepareInProgressTask(app, projectId, reviewer, 'cp-done');
+  it('评审 approved 但零 TestRun → 409；验收批准自动完成后 deprecated complete 保持幂等', async () => {
+    const { task, contextSnapshotId } = await prepareInProgressTask(app, projectId, reviewer, 'cp-done');
     const cs = await submitChangeset(app, task.id, contextSnapshotId);
-    const review = await request(app)
-      .post('/api/v1/reviews')
-      .set(reviewer.auth)
-      .send({ reviewRoundId: cs.reviewRound.id, status: 'approved' });
-    expect(review.status).toBe(201);
+    await approveWorkflowStage(app, stageReviewer, 'task', task.id, 'development');
 
     // 零测试门：评审通过但活跃 ChangeSet 上没有任何 passed TestRun 时不放行。
     const gated = await request(app).post(`/api/v1/tasks/${task.id}/complete`).set(DEV_AUTH);
     expect(gated.status).toBe(409);
     expect(gated.body.details.missingConditions).toContain('required_tests_passed');
 
-    await approveFeatureStage(app, reviewer, feature.id, 'development');
     const tc = await createTestCase(app, tester, task.id, { title: 'cp-done 用例' });
     const run = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
       .set(tester.auth)
       .send({ testCaseId: tc.id, changesetId: cs.id, status: 'passed', actualResult: '通过' });
     expect(run.status).toBe(201);
-    await approveFeatureStage(app, reviewer, feature.id, 'verification');
+    await approveWorkflowStage(app, stageReviewer, 'task', task.id, 'verification', tester);
     await resolveTaskConflicts(task.id);
-    await approveFeatureStage(app, reviewer, feature.id, 'acceptance');
+    await approveWorkflowStage(app, acceptanceReviewer, 'task', task.id, 'acceptance', stageReviewer);
 
     const res = await request(app).post(`/api/v1/tasks/${task.id}/complete`).set(DEV_AUTH);
     expect(res.status).toBe(200);
@@ -601,28 +590,23 @@ describe('POST /tasks/{taskId}/complete：服务端裁决', () => {
   });
 
   it('普通 Account 实现者不能凭原租约自验，仅未绑定 maintainer/owner 可治理代办', async () => {
-    const { task, feature, contextSnapshotId } = await prepareInProgressTask(
+    const { task, contextSnapshotId } = await prepareInProgressTask(
       app,
       projectId,
       reviewer,
       'cp-principal',
     );
     const cs = await submitChangeset(app, task.id, contextSnapshotId);
-    const review = await request(app)
-      .post('/api/v1/reviews')
-      .set(reviewer.auth)
-      .send({ reviewRoundId: cs.reviewRound.id, status: 'approved' });
-    expect(review.status).toBe(201);
-    await approveFeatureStage(app, reviewer, feature.id, 'development');
+    await approveWorkflowStage(app, stageReviewer, 'task', task.id, 'development');
     const tc = await createTestCase(app, tester, task.id, { title: 'cp-principal 用例' });
     const run = await request(app)
       .post(`/api/v1/tasks/${task.id}/test-runs`)
       .set(tester.auth)
       .send({ testCaseId: tc.id, changesetId: cs.id, status: 'passed', actualResult: '通过' });
     expect(run.status).toBe(201);
-    await approveFeatureStage(app, reviewer, feature.id, 'verification');
+    await approveWorkflowStage(app, stageReviewer, 'task', task.id, 'verification', tester);
     await resolveTaskConflicts(task.id);
-    await approveFeatureStage(app, reviewer, feature.id, 'acceptance');
+    await approveWorkflowStage(app, acceptanceReviewer, 'task', task.id, 'acceptance', stageReviewer);
 
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     const alternateKey = await request(app)

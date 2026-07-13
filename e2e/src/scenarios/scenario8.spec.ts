@@ -12,8 +12,8 @@ describe('场景 8：多 Agent 并发领取与租约回收', () => {
 
     // 1. 创建 ready 任务
     const requirement = await createRequirement(ctx, '并发领取需求');
-    const feature = await createFeature(ctx, [requirement.id], '并发领取功能点');
     await approveRequirement(ctx, requirement.id);
+    const feature = await createFeature(ctx, [requirement.id], '并发领取功能点');
     const design = await prepareMinimalFeatureDesign(ctx, feature.id, '并发领取场景');
     const task = await createTask(ctx, [feature.id], {
       requirementIds: [requirement.id],
