@@ -21,6 +21,7 @@ import {
 } from '../../test/helpers.js';
 import {
   buildFeatureStageSnapshot,
+  evaluateFeatureStageEvidenceGate,
   latestApprovedFeatureStage,
   type FeatureReviewStage,
 } from './feature-stage-review.js';
@@ -29,6 +30,20 @@ let app: Express;
 let projectId: string;
 let reviewer: Actor;
 let tester: Actor;
+
+function cookiePair(value: string): string {
+  return value.split(';', 1)[0];
+}
+
+async function ownerBrowserSession(): Promise<{ cookie: string; csrfToken: string }> {
+  const response = await request(app).post('/api/v1/sessions').send({ apiKey: 'dev-key' });
+  expect(response.status).toBe(201);
+  const setCookies = response.headers['set-cookie'] as unknown as string[];
+  return {
+    cookie: setCookies.map(cookiePair).join('; '),
+    csrfToken: response.body.csrfToken,
+  };
+}
 
 beforeAll(async () => {
   app = await createTestApp();
@@ -298,6 +313,121 @@ describe('Feature stage review truth', () => {
     });
     const completedFeature = await request(app).get(`/api/v1/features/${feature.id}`).set(DEV_AUTH);
     expect(completedFeature.body.status).toBe('done');
+
+    const acceptanceWithoutReview = async () => {
+      const canonical = await buildGraphProjection(getPool(), projectId);
+      const canonicalFeature = canonical.nodes.find((node) => node.type === 'feature' && node.id === feature.id)!;
+      const summaries = {
+        ...canonicalFeature.data.stage_review_summaries as Record<string, unknown>,
+      };
+      delete summaries.acceptance;
+      canonicalFeature.data.stage_review_summaries = summaries;
+      const acceptanceNode = workflowCanvasProjection(canonical).nodes.find(
+        (node) => node.type === 'acceptance_phase' && node.id === feature.id,
+      );
+      return { canonicalFeature, acceptanceNode };
+    };
+    expect((await acceptanceWithoutReview()).canonicalFeature.data.acceptance_evidence_ready).toBe(true);
+    expect((await acceptanceWithoutReview()).acceptanceNode?.status).toBe('ready');
+
+    const lateIssue = await request(app).post('/api/v1/issues').set(DEV_AUTH).send({
+      projectId,
+      title: '任务完成后发现高危问题',
+      severity: 'high',
+      sourceType: 'manual',
+      links: [{ targetType: 'task', targetId: task.id, relationType: 'relates_to' }],
+    });
+    expect(lateIssue.status, JSON.stringify(lateIssue.body)).toBe(201);
+    const issueGate = await evaluateFeatureStageEvidenceGate(getPool(), feature.id, 'acceptance');
+    expect(issueGate.allowed).toBe(false);
+    expect(issueGate.blockers.map((blocker) => blocker.code)).toEqual(expect.arrayContaining([
+      'completion_evidence_passed',
+      'high_critical_issues_settled',
+    ]));
+    const blockedSummary = await request(app)
+      .get(`/api/v1/features/${feature.id}/stages/acceptance/review-summary`)
+      .set(DEV_AUTH);
+    expect(blockedSummary.status, JSON.stringify(blockedSummary.body)).toBe(200);
+    expect(blockedSummary.body.evidenceGate).toMatchObject({
+      featureId: feature.id,
+      stage: 'acceptance',
+      allowed: false,
+    });
+    expect(blockedSummary.body.evidenceGate.blockers.map((blocker: { code: string }) => blocker.code)).toEqual(
+      expect.arrayContaining(['completion_evidence_passed', 'high_critical_issues_settled']),
+    );
+    const completionBlocker = blockedSummary.body.evidenceGate.blockers.find(
+      (blocker: { code: string }) => blocker.code === 'completion_evidence_passed',
+    );
+    expect(completionBlocker.details.tasks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ taskId: task.id, taskSeq: task.seq }),
+    ]));
+    const issueBlocked = await acceptanceWithoutReview();
+    expect(issueBlocked.canonicalFeature.data.acceptance_evidence_ready).toBe(false);
+    expect(issueBlocked.canonicalFeature.data.acceptance_evidence_passed_tasks).toBe(0);
+    expect(issueBlocked.acceptanceNode?.status).toBe('problem');
+    await getPool().query(`UPDATE issue_links SET deleted_at = now() WHERE issue_id = $1`, [lateIssue.body.id]);
+
+    const lateConflict = (
+      await getPool().query(
+        `INSERT INTO conflicts
+           (project_id, conflict_type, area_type, area_identifier, task_ids, severity, status, detail)
+         VALUES ($1, 'same_api_modify', 'api', 'POST:/late-acceptance', ARRAY[$2::uuid], 'medium', 'open', '{}')
+         RETURNING id`,
+        [projectId, task.id],
+      )
+    ).rows[0];
+    const conflictGate = await evaluateFeatureStageEvidenceGate(getPool(), feature.id, 'acceptance');
+    expect(conflictGate.allowed).toBe(false);
+    expect(conflictGate.blockers.map((blocker) => blocker.code)).toContain('conflicts_resolved');
+    expect(conflictGate.blockers.map((blocker) => blocker.code)).not.toContain('completion_evidence_passed');
+    const conflictBlocked = await acceptanceWithoutReview();
+    expect(conflictBlocked.canonicalFeature.data.acceptance_evidence_ready).toBe(false);
+    expect(conflictBlocked.canonicalFeature.data.acceptance_evidence_passed_tasks).toBe(1);
+    expect(conflictBlocked.acceptanceNode?.status).toBe('problem');
+    await getPool().query(`UPDATE conflicts SET status = 'resolved', resolved_at = now() WHERE id = $1`, [lateConflict.id]);
+
+    const historicalCritical = await request(app).post('/api/v1/issues').set(DEV_AUTH).send({
+      projectId,
+      title: '功能点历史最高严重度不可绕过',
+      severity: 'critical',
+      sourceType: 'manual',
+      links: [{ targetType: 'feature', targetId: feature.id, relationType: 'relates_to' }],
+    });
+    expect(historicalCritical.status, JSON.stringify(historicalCritical.body)).toBe(201);
+    const session = await ownerBrowserSession();
+    const downgraded = await request(app)
+      .post(`/api/v1/issues/${historicalCritical.body.id}/assign`)
+      .set('Cookie', session.cookie)
+      .set('X-CSRF-Token', session.csrfToken)
+      .send({ severity: 'medium', note: '仅调整当前展示级别，不取消历史最高级门禁' });
+    expect(downgraded.status, JSON.stringify(downgraded.body)).toBe(200);
+    expect(downgraded.body).toMatchObject({ severity: 'medium', maxSeverity: 'critical' });
+
+    const featureIssueGate = await evaluateFeatureStageEvidenceGate(getPool(), feature.id, 'acceptance');
+    expect(featureIssueGate.allowed).toBe(false);
+    expect(featureIssueGate.blockers.find((blocker) => blocker.code === 'high_critical_issues_settled')).toMatchObject({
+      details: {
+        issues: [{
+          issueId: historicalCritical.body.id,
+          status: 'open',
+          severity: 'medium',
+          maxSeverity: 'critical',
+        }],
+      },
+    });
+    const featureIssueSnapshot = await buildFeatureStageSnapshot(getPool(), feature.id, 'acceptance');
+    expect(featureIssueSnapshot.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        issueId: historicalCritical.body.id,
+        severity: 'medium',
+        maxSeverity: 'critical',
+      }),
+    ]));
+    const featureIssueBlocked = await acceptanceWithoutReview();
+    expect(featureIssueBlocked.canonicalFeature.data.acceptance_evidence_ready).toBe(false);
+    expect(featureIssueBlocked.canonicalFeature.data.acceptance_evidence_passed_tasks).toBe(1);
+    expect(featureIssueBlocked.acceptanceNode?.status).toBe('problem');
   });
 
   it('rejects empty stage evidence before opening a review round', async () => {

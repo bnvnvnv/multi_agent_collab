@@ -44,7 +44,7 @@ export interface ProjectEntities {
   featureDesigns: Array<{ featureId: string; designDocId: string }>;
   featureTasks: Array<{ featureId: string; taskId: string }>;
   taskRequirements: Array<{ taskId: string; requirementId: string }>;
-  issueLinks: Array<{ issueId: string; targetType: string; targetId: string }>;
+  issueLinks: Array<{ issueId: string; targetType: string; targetId: string; relationType: string }>;
   taskDependencies: Array<{
     id: string; sourceTaskId: string; targetTaskId: string; relationType: string; description: string | null;
   }>;
@@ -160,12 +160,17 @@ export async function loadProjectEntities(db: Queryable, projectId: string): Pro
   ).rows.map((r: Record<string, string>) => ({ taskId: r.task_id, requirementId: r.requirement_id }));
   const issueLinks = (
     await db.query(
-      `SELECT il.issue_id, il.target_type, il.target_id FROM issue_links il
+      `SELECT il.issue_id, il.target_type, il.target_id, il.relation_type FROM issue_links il
        JOIN issues i ON i.id = il.issue_id AND i.project_id = $1
        WHERE il.deleted_at IS NULL`,
       [projectId],
     )
-  ).rows.map((r: Record<string, string>) => ({ issueId: r.issue_id, targetType: r.target_type, targetId: r.target_id }));
+  ).rows.map((r: Record<string, string>) => ({
+    issueId: r.issue_id,
+    targetType: r.target_type,
+    targetId: r.target_id,
+    relationType: r.relation_type,
+  }));
   const taskDependencies = (
     await db.query(
       `SELECT id, source_task_id, target_task_id, relation_type, description

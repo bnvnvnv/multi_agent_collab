@@ -44,6 +44,34 @@ async function getStatus(kind: 'requirements' | 'features' | 'tasks', id: string
 }
 
 describe('任务：全链路 happy path', () => {
+  it('功能点工作项分页在相同创建时间下保持稳定且不重复', async () => {
+    const { feature } = await preparedFeature('稳定分页');
+    const tasks = await Promise.all([
+      createTask(app, projectId, [feature.id], { title: '分页工作项 A' }),
+      createTask(app, projectId, [feature.id], { title: '分页工作项 B' }),
+      createTask(app, projectId, [feature.id], { title: '分页工作项 C' }),
+    ]);
+    await getPool().query(
+      `UPDATE tasks SET created_at = '2026-07-13T00:00:00.000Z' WHERE id = ANY($1::uuid[])`,
+      [tasks.map((task) => task.id)],
+    );
+
+    const first = await request(app)
+      .get('/api/v1/tasks')
+      .query({ projectId, featureId: feature.id, page: 1, pageSize: 2 })
+      .set(DEV_AUTH);
+    const second = await request(app)
+      .get('/api/v1/tasks')
+      .query({ projectId, featureId: feature.id, page: 2, pageSize: 2 })
+      .set(DEV_AUTH);
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(second.status, JSON.stringify(second.body)).toBe(200);
+    expect(first.body.total).toBe(3);
+    expect([...first.body.items, ...second.body.items].map((task: { id: string }) => task.id)).toEqual(
+      tasks.map((task) => task.id).sort((left, right) => right.localeCompare(left)),
+    );
+  });
+
   it('详情返回完整任务契约关系与不可变 Contract Baseline 元数据', async () => {
     const { requirement, feature, design, contract, contractBaseline } = await preparedFeature('详情');
     const upstream = await createTask(app, projectId, [feature.id], { title: '详情-上游任务' });

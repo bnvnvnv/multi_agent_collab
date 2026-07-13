@@ -1,6 +1,6 @@
 # 前端 UX 设计规范
 
-版本：v0.4
+版本：v0.6
 日期：2026-07-12
 
 ## 1. 前端目标
@@ -16,7 +16,7 @@
 |---|---|---|
 | 需求 | 用户提出并最终验收的目标，对应 Requirement | 不是 Agent 可领取工作项 |
 | 功能点 | 需求拆出的产品/工程能力，对应 Feature | 主面板不得再称“任务” |
-| 阶段 | 功能点的方案设计、编码实现、测试用例、完整验收 | 阶段节点是投影，不是新的事实实体 |
+| 阶段 | 主画布中的功能点、编码实现、测试用例和完整验收；方案设计 Gate 折叠在需求根节点 | 阶段节点是投影，不是新的事实实体 |
 | Agent 工作项 | Agent 可领取并执行的设计、开发、测试、评审、验收、分诊或拆分工作 | 不等同于功能点 |
 | TaskContract | 结构化执行契约和事实对象，可承载开发等 Agent 工作 | 主画布不为每个 TaskContract 单独建节点 |
 | 证据 | DesignDoc、Contract、ChangeSet、Commit、TestCase、TestRun、Review、Issue 等事实 | 主画布聚合展示，专项视图仍可逐项审计 |
@@ -50,17 +50,23 @@ App
 主画布只表达以下产品流程，顺序和文案固定：
 
 ```text
-需求提出 -> 功能点 -> 方案设计 -> 编码实现 -> 测试用例 -> 完整验收
+需求与方案设计 -> 功能点 -> 编码实现 -> 测试用例 -> 完整验收
 ```
 
-- 需求提出只出现一次；
+- “需求与方案设计”根节点每个需求只出现一次；
 - 每个功能点占一条横向阶段泳道；
-- 每个功能点恰好有一个方案设计、一个编码实现、一个测试用例和一个完整验收阶段节点；
+- 每个功能点恰好对应一个功能点节点、一个编码实现节点、一个测试用例节点和一个完整验收节点；
+- 方案设计仍是 Feature 的版本化事实和强制 Gate，但不生成 `design_phase` 可见节点；根节点聚合展示各
+  功能点方案 Gate，编码节点展示自己的方案前置 Gate；
+- 对含 N 个功能点的需求，主画布节点数固定为 `1 + 4N`，`workflow_next` 边数固定为 `4N`；
 - 一个“测试用例”阶段节点内部可以包含很多 TestCase 和 TestRun，禁止一个用例铺一个主节点；
 - TaskContract、ChangeSet、Commit、TestCase、TestRun、Review、Issue 不在主画布逐项铺开；
 - Repository、Contract、Decision 和 ChangeRequest 通过详情、徽章或专项视图访问；
 - 主流程节点使用后端聚合状态，前端不得从局部已加载事实自行推导阶段是否完成。
-- 画布上方固定显示六阶段导航轨道；它是视口控制而非事实节点，桌面和 390px 都必须一次看全，点击只定位现有阶段节点。
+- 功能点、编码、测试和验收节点只有 `review.effectiveStatus=approved && review.isCurrent=true` 才显示
+  `done`、绿色与 celebrate；证据齐全但未评审显示 `ready`，open 显示 `reviewing`，stale 或打回在原
+  节点显示失效/失败。前端不得用下游状态把当前节点回染为完成；
+- 画布上方固定显示五阶段导航轨道；它是视口控制而非事实节点，桌面和 390px 都必须一次看全，点击只定位现有阶段节点。
 
 ### 4.2 阶段内聚合
 
@@ -73,6 +79,9 @@ App
 - 对抗评审摘要：当前轮次、最新结论、未解决意见数；
 - 最近更新时间。
 
+“需求与方案设计”节点必须区分 Requirement Review 与各 Feature 的 design Review，不得把多个目标的
+`latestRound` 合成为一轮伪评审；节点可显示需求评审摘要和“方案通过 x/y”，完整 Gate 明细进入详情抽屉。
+
 单击节点后，详情抽屉按以下固定页签展示聚合内容：
 
 ```text
@@ -81,6 +90,14 @@ App
 
 投影阶段节点本身不是可编辑事实。节点点击和命令必须作用于服务端返回的 `detailTarget`，不能使用
 合成阶段 ID 猜测底层对象。
+
+- Requirement Drawer 展示每个 Feature 的 design Gate、设计/契约计数、Review 当前有效性和失效原因；
+  每行必须提供真实 `featureId + stage=design` 的评审入口；
+- 功能点、编码、测试、验收 Drawer 均以所属 Feature 为聚合目标，分页列出全部 Agent 工作项及各自证据链；
+- 工作项列表必须显示“已加载 X / 共 Y”、加载/错误/重试状态和“加载更多”；翻页去重并保持已加载项，
+  `hasMore=true` 时不得把当前页误表述为 Feature 全量证据，也不得从当前页本地推导阶段 Gate；
+- 禁止自动打开第一个 Task 或把它的 ChangeSet/TestRun/Review 冒充整个阶段证据。只有用户明确选择某条
+  Agent 工作项后才打开 Task 详情，并保留返回 Feature 聚合视图的路径。
 
 ### 4.3 评审与打回
 
@@ -97,7 +114,11 @@ App
 
 ### 4.4 完成规则的界面表达
 
-- 某阶段只有在必需产出、Agent 工作项和当前版本评审均通过后才显示完成；
+- 某阶段只有在必需产出、Agent 工作项齐全且当前 Review 同时满足
+  `effectiveStatus=approved && isCurrent=true` 后才显示完成；
+- 证据 Gate 通过但尚无当前有效批准时显示 `ready`；open 轮次显示 `reviewing`；stale、changes_requested
+  或 rejected 均 fail closed，并在原节点显示原因；
+- 每个节点只呈现自己的阶段真值，下游 Task done、测试 passed 或验收 approved 不得把上游节点改绿；
 - “完整验收”必须展示该功能点所有必要工作项和证据的验收结果；
 - 所有功能点完成完整验收后，需求才可显示完成；
 - 完成、打回和重新打开都来自 workflow command 的服务端结果，前端不得本地模拟状态。
@@ -133,16 +154,21 @@ App
 
 - 收起态展示阶段、标题、状态、一个主工位、评审和问题计数；
 - 展开态展示最多三个工位、关键计数及最新评审摘要；
-- 节点拖动只保存视图坐标，不改变业务关系；
+- 节点拖动只保存视图坐标，不改变业务关系；坐标 PATCH 后该节点进入用户锁定状态；
 - 业务关系只能通过相应业务命令创建；
-- 自动布局不得覆盖用户固定坐标，除非用户明确执行“重新布局”。
+- 未拖拽节点在新增 Feature 或投影刷新时随完整泳道自动重排，未锁定需求根节点持续垂直居中；项目总览
+  的多个 Requirement 根节点必须按稳定顺序保持至少一个泳道节距，理想中点相同时也不得重叠；
+- “保存布局”会锁定本次提交坐标的节点，后续投影刷新不得覆盖这些坐标。
 
 ## 7. 详情与专项视图
 
 ### 7.1 需求/功能点详情
 
-展示 Markdown、结构化验收标准、版本、功能点、阶段门禁、聚合证据、评审轮次、问题和时间线。
-界面中的功能点列表和主画布泳道可以相互定位。
+Requirement 详情展示 Markdown、结构化验收标准、版本，以及逐 Feature design Gate 明细和真实 design
+Review 入口。Feature 详情聚合全部 Agent 工作项、阶段门禁、证据、评审轮次、问题和时间线；阶段面板
+必须分别展示 `entryGate` 与 `evidenceGate`，验收节点因 Task Completion、high/critical Issue 或 open
+Conflict 变红时必须直接列出服务端 blocker，不能只在提交后显示 409。界面中的
+功能点列表和主画布泳道可以相互定位，Task 只作为明确下钻后的独立详情。
 
 ### 7.2 Agent 工作项详情
 
@@ -178,7 +204,7 @@ Account、Agent Identity 和 API Key label，前端永不展示裸 API Key。
 | 视觉档位 | 典型语义 | 必须同时显示 |
 |---|---|---|
 | 草稿灰 | draft | “草稿”文本 |
-| 进行黄 | developing / in_progress / testing / reviewing | 当前动作和 busy 工位 |
+| 进行黄 | ready / developing / in_progress / testing / reviewing | 当前动作、待评审原因和 busy/idle 工位 |
 | 完成绿 | done / approved / frozen / passed | “已通过”及证据计数 |
 | 问题红 | test_failed / review_failed / changes_requested / 高危 Issue | 原因入口和 error 工位 |
 | 阻塞橙 | blocked / conflict / context_stale | 阻塞类型、责任主体和恢复动作 |
@@ -205,8 +231,10 @@ Account、Agent Identity 和 API Key label，前端永不展示裸 API Key。
 - 关键治理操作二次确认，失败可重试，版本冲突明确可恢复；
 - 红色/橙色节点必须能直接看到原因、证据和下一动作；
 - 1280x800 和 390x844 下不得出现文字逐字换行、核心控件重叠或页面级横向溢出；
-- 键盘可完成搜索、聚焦节点、打开/关闭抽屉和执行允许的命令；
-- 主画布截图必须清楚辨认六阶段顺序、每功能点泳道、人物坐姿、电脑、桌椅和四态差异；
+- 键盘可完成搜索、聚焦节点、打开/关闭抽屉和执行允许的命令；节点 Enter/Space 必须复用鼠标单击的
+  激活逻辑，同时设置相同选中节点、阶段轨道、`detailTarget` 和 Drawer 状态，Feature 节点不得退化为
+  只高亮相邻边或丢失“Requirement 根 + Feature 四节点”的完整分支；
+- 主画布截图必须清楚辨认五阶段顺序、每功能点一对一泳道、人物坐姿、电脑、桌椅和四态差异；
 - 同一功能点存在多 TestCase、多轮 Review 或多 Issue 时，主画布节点数不得因此增长；
 - 评审打回后原节点状态和轮次必须更新，不得出现新的打回节点；
 - 列表页、Agent 工作池、主画布、详情和专项审计视图之间可双向定位。

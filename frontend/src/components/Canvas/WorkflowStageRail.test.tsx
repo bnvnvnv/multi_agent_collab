@@ -18,7 +18,7 @@ function workflowNode(
     type: 'entityCard',
     position: { x: 0, y: 0 },
     data: {
-      entityType: phase === 'design' ? 'design_phase' : phase,
+      entityType: phase,
       entityId: suffix,
       label: `${phase}-${suffix}`,
       phase,
@@ -30,7 +30,7 @@ function workflowNode(
 }
 
 describe('WorkflowStageRail', () => {
-  it('always exposes exactly six navigation controls without creating graph nodes', () => {
+  it('always exposes exactly five navigation controls without creating graph nodes', () => {
     const summaries = summarizeWorkflowStages([
       workflowNode('requirement', 'done', 'green'),
       workflowNode('feature', 'developing', 'yellow'),
@@ -39,9 +39,11 @@ describe('WorkflowStageRail', () => {
       <WorkflowStageRail summaries={summaries} activePhase="feature" onSelect={() => undefined} />,
     );
 
-    expect((markup.match(/data-testid="workflow-stage-(?:requirement|feature|design|development|verification|acceptance)"/g) ?? []))
-      .toHaveLength(6);
-    expect(markup).toContain('aria-label="研发六阶段导航"');
+    expect((markup.match(/data-testid="workflow-stage-(?:requirement|feature|development|verification|acceptance)"/g) ?? []))
+      .toHaveLength(5);
+    expect(markup).toContain('aria-label="研发五阶段导航"');
+    expect(markup).toContain('需求与方案');
+    expect(markup).not.toContain('workflow-stage-design');
     expect(markup).toContain('data-testid="workflow-stage-acceptance"');
     expect(markup).toContain('disabled=""');
     expect(markup).not.toContain('react-flow__node');
@@ -51,7 +53,6 @@ describe('WorkflowStageRail', () => {
     const summaries = summarizeWorkflowStages([
       workflowNode('requirement', 'done', 'green'),
       workflowNode('feature', 'done', 'green'),
-      workflowNode('design', 'done', 'green'),
       workflowNode('development', 'done', 'green', 'a'),
       workflowNode('development', 'ci_failed', 'red', 'b'),
       workflowNode('verification', 'draft', 'gray'),
@@ -64,7 +65,7 @@ describe('WorkflowStageRail', () => {
 
   it('selects acceptance when the complete chain is green', () => {
     const summaries = summarizeWorkflowStages(([
-      'requirement', 'feature', 'design', 'development', 'verification', 'acceptance',
+      'requirement', 'feature', 'development', 'verification', 'acceptance',
     ] as CanvasWorkflowPhase[]).map((phase) => workflowNode(phase, 'done', 'green')));
 
     expect(suggestedWorkflowPhase(summaries)).toBe('acceptance');

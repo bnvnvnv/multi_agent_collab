@@ -1,6 +1,6 @@
 # API 设计说明
 
-> 版本：v0.3
+> 版本：v0.5
 
 ## 1. API 原则
 
@@ -143,8 +143,15 @@ POST/GET /change-requests、GET /change-requests/{id}
 Feature 主流程阶段评审使用 `feature_stage_revisions`，stage 固定为
 `feature/design/development/verification/acceptance`。Revision 保存服务端观察到的结构化事实快照、
 `evidence_hash`、提交人 principal 三元组，以及前序有效批准轮次。ReviewRound 使用真实
-`target_type=feature + target_id=Feature.id + target_stage`；不得以 `design_phase:*` 等 Canvas synthetic id
-作为目标。评审打回生成关联到原 Feature 和 Review 的 Issue，但不修改 Feature 状态，也不创建主画布节点。
+`target_type=feature + target_id=Feature.id + target_stage`；不得以 `development_phase:*` 等 Canvas
+synthetic id 作为目标。`design` Stage 仍是强制 Gate，但主画布只把它聚合到 Requirement 根节点，不物化
+`design_phase`。评审打回生成关联到原 Feature 和 Review 的 Issue，但不修改 Feature 状态，也不创建主画布节点。
+Feature 阶段 Issue 使用 `issue_links.relation_type=stage:{stage}` 保存原阶段；Graph/Canvas 投影不得先折算为
+Task 集合再广播。`stage:design` 进入对应 `designGates[].issues` 和 Requirement 根节点问题摘要，其他
+`stage:*` 只进入同 Feature 的对应阶段。非阶段 Issue 按可信 `source_type` 分流，禁止跨阶段重复展示。
+其中普通 `source_type=review` Issue 必须解析其 ReviewRound 的不可变目标：Requirement 目标只进入真实
+Requirement 根节点，DesignDoc/Contract 目标只进入其关联 Feature 的 design Gate；这三类目标禁止经
+`context.taskIds` 扩散到 Requirement 下其他 Feature。显式 `stage:*` 链接拥有更高优先级。
 `latestApprovedFeatureStage` 只有在最新轮次 approved、证据 hash 未过期且前序批准链仍一致时才通过，供后续
 设计领取、验证、验收和完成命令作为服务端门禁复用。
 
@@ -157,13 +164,34 @@ Feature 主流程阶段评审使用 `feature_stage_revisions`，stage 固定为
    代码评审后，才提交阶段评审；批准有效后才能创建 TestRun；
 4. `verification`：每个工作项至少有 required TestCase，且当前 ChangeSet 上每个 required TestCase 的
    最新 TestRun 均通过后提交；批准有效后才开放完整验收；
-5. `acceptance`：全部工作项完成证据门、high/critical Issue 与冲突检查通过后，由验收 Agent 提交，
-   再由独立评审人批准；只有当前 acceptance 批准有效时，任务和上层需求才允许完成。
+5. `acceptance`：服务端以项目级批量查询逐 Task 重算完整 Task Completion Gate，至少检查当前有效
+   ChangeSet、可信 Git Verification、当前 ChangeSet 批准 Review、required TestCase 最新执行、项目 CI/
+   机器验收策略、Context Snapshot、硬依赖、high/critical Issue、冲突和活动 Contract Baseline；再检查
+   Feature/Task high/critical Issue、`stage:acceptance` Issue 与 Feature 下任一 open Conflict。不得以
+   `task.status=done`、历史完成回执或局部分页结果替代。全部通过后由验收 Agent 提交，再由独立评审人
+   批准；只有当前 acceptance 批准有效时，任务和上层需求才允许完成。
 
 `GET .../gate` 只回答“前序阶段批准是否允许进入该阶段”，不能证明本阶段证据已完整。
-`submit-review` 会在事务中重新计算本阶段 Evidence Gate 并固化快照。`review-summary.review.latestStatus`
+`GET .../review-summary` 必须同时返回 `entryGate` 与实时重算的 `evidenceGate`；UI 用后者解释节点为何
+`problem`，至少展示未满足的 Task Completion、high/critical Issue 和 open Conflict，不能只在提交时返回
+409。`submit-review` 会在事务中再次计算本阶段 Evidence Gate 并固化快照。`review-summary.review.latestStatus`
 仅是数据库中最新轮次的历史结论；自动化必须读取 `isCurrent`、`effectiveStatus` 和 `invalidReason`，
 不得把已因证据变化或前序批准变化而变成 `stale` 的 approved 当成放行凭证。
+
+Canvas 对 `feature/development/verification/acceptance` 使用同一 fail-closed 映射：仅
+`effectiveStatus=approved && isCurrent=true` 返回 `done`；Evidence Gate 已齐全但未形成当前有效批准时返回
+`ready`；最新轮次 open 时返回 `reviewing`；stale 返回 `context_stale`；changes_requested/rejected 保持
+原结论。投影不得用下游 Task done、TestRun passed 或后续阶段 approved 覆盖当前阶段 Review 真值，
+`aggregatedStatus` 也必须从该阶段结果派生。
+
+Canvas 物化缓存键为 `(project_graph_revision, projection_version)`；当前语义版本固定为
+`CANVAS_PROJECTION_VERSION=3`。任一缓存版本不是 v3 时，读取路径必须在项目锁内重物化，不能继续返回
+旧阶段、旧 Issue 归属、旧 acceptance readiness 或旧根节点布局。
+
+主画布 Requirement 节点的 workflow 数据返回逐 Feature `designGates` 摘要，调用方通过真实
+`featureId + stage=design` 进入 review-summary、gate 和提交/决策流程。Feature、编码、测试、验收节点的
+`detailTarget` 一律是所属真实 Feature；Drawer 通过 `GET /tasks?projectId=&featureId=` 加载全部 Agent
+工作项及其证据入口。服务端和客户端都禁止选取任意首个 Task 作为阶段详情的隐式代表。
 
 独立评审人先调用 `GET /review-rounds/{reviewRoundId}/feature-stage-context` 读取 Review Round 绑定的
 不可变 snapshot、hash 与 contributors，再通过 `POST /reviews` 给出结论。阶段 Issue 的修复者调用
@@ -280,6 +308,15 @@ PATCH /canvas/views/{id}/layout
 PATCH /canvas/nodes/{id}      （保存节点位置）
 /canvas/edges
 ```
+
+`canvas_nodes.position_locked` 是服务端视图状态，不由客户端任意写入：
+
+- 新物化节点为 `false`；常规投影刷新和新增 Feature 会重算所有未锁定节点，使完整分支保持同一行并让
+  未锁定 Requirement 根节点垂直居中；
+- `PATCH /canvas/nodes/{id}` 只要提交 `x` 或 `y`，就原子保存坐标并把该节点锁定；只更新尺寸、折叠或
+  z-index 不改变锁；
+- `PATCH /canvas/views/{id}/layout` 中提交坐标的每个节点均锁定；
+- 后续常规投影刷新保留锁定坐标，不能因状态、证据或新增 Feature 覆盖用户布局。
 
 ### 4.6 Timeline API
 

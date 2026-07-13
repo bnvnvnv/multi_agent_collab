@@ -4,7 +4,6 @@ import {
   Code2,
   FilePenLine,
   FlaskConical,
-  PenTool,
   type LucideIcon,
 } from 'lucide-react';
 import type { CanvasWorkflowPhase } from '../../api/types';
@@ -26,7 +25,7 @@ const RAIL_STYLE: CSSProperties = {
 };
 const LIST_STYLE: CSSProperties = {
   display: 'grid',
-  gridTemplateColumns: 'repeat(6, minmax(0, 1fr))',
+  gridTemplateColumns: 'repeat(5, minmax(0, 1fr))',
   margin: 0,
   padding: 0,
   listStyle: 'none',
@@ -61,9 +60,8 @@ interface StageDefinition {
 }
 
 export const WORKFLOW_STAGES: readonly StageDefinition[] = [
-  { phase: 'requirement', label: '需求提出', icon: FilePenLine },
+  { phase: 'requirement', label: '需求与方案', icon: FilePenLine },
   { phase: 'feature', label: '功能点', icon: Blocks },
-  { phase: 'design', label: '方案设计', icon: PenTool },
   { phase: 'development', label: '编码实现', icon: Code2 },
   { phase: 'verification', label: '测试用例', icon: FlaskConical },
   { phase: 'acceptance', label: '完整验收', icon: BadgeCheck },
@@ -124,7 +122,7 @@ export default function WorkflowStageRail({ summaries, activePhase, onSelect }: 
     <nav
       className="workflow-rail"
       style={RAIL_STYLE}
-      aria-label="研发六阶段导航"
+      aria-label="研发五阶段导航"
       data-testid="workflow-stage-rail"
     >
       <ol className="workflow-rail__list" style={LIST_STYLE}>

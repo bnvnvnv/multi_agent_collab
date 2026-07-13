@@ -51,7 +51,6 @@ const CANVAS_ENTITY_TYPES = new Set([
   'decision',
   'repository',
   'impact_area',
-  'design_phase',
   'development_phase',
   'verification_phase',
   'acceptance_phase',
@@ -477,7 +476,7 @@ canvasRouter.patch(
              SELECT * FROM jsonb_to_recordset($3::jsonb) AS item(node_id uuid, x numeric, y numeric)
            ), moved AS (
              UPDATE canvas_nodes node
-             SET x = input.x, y = input.y, updated_at = now()
+             SET x = input.x, y = input.y, position_locked = true, updated_at = now()
              FROM input
              WHERE node.id = input.node_id
                AND node.canvas_view_id = $1 AND node.project_id = $2
@@ -558,7 +557,9 @@ canvasRouter.patch(
       const updated = (
         await client.query(
           `UPDATE canvas_nodes
-           SET x = $2, y = $3, width = $4, height = $5, collapsed = $6, z_index = $7, updated_at = now()
+           SET x = $2, y = $3, width = $4, height = $5, collapsed = $6, z_index = $7,
+               position_locked = CASE WHEN $9::boolean THEN true ELSE position_locked END,
+               updated_at = now()
            WHERE id = $1 AND canvas_view_id = $8 RETURNING *`,
           [
             node.id,
@@ -569,6 +570,7 @@ canvasRouter.patch(
             body.collapsed ?? node.collapsed,
             body.zIndex ?? node.z_index,
             node.canvas_view_id,
+            body.x !== undefined || body.y !== undefined,
           ],
         )
       ).rows[0];

@@ -1,6 +1,6 @@
 # 实时协作与冲突处理设计
 
-版本：v0.2
+版本：v0.3
 
 > 鉴权与身份规范以 `06_SECURITY_AND_PERMISSION_MODEL.md` 为准：API Key 只通过 `Authorization: Bearer` 头传输，请求体不携带任何 key；业务字段只存 agent_identity 等 ID 引用，响应返回展示身份。事件命名以 `05_EVENT_AND_TIMELINE_MODEL.md` 为唯一真源。
 
@@ -589,9 +589,17 @@ async function claimTask(taskId: string, agentIdentityId: string): Promise<boole
 多人同时拖拽同一节点采用 **last-write-wins** 策略：
 
 - 节点位置属于展示层数据，不走乐观锁版本冲突流程；
-- 服务端按事件到达顺序持久化，最后写入者生效；
+- 服务端按事件到达顺序持久化，最后写入者生效，并在最终坐标写入事务中把
+  `canvas_nodes.position_locked` 置为 `true`；
 - 所有订阅者收到最新位置事件后直接覆盖本地位置；
 - 拖拽过程中的中间位置以节流方式（如 100ms）广播，仅落库最终位置。
+
+自动布局与用户布局遵循以下边界：
+
+- 未拖拽节点保持 `position_locked=false`，新增 Feature 或投影刷新可自动调整其位置并重新居中未锁定根节点；
+- 显式保存整张布局时，提交坐标的节点全部锁定；
+- 常规投影刷新不得覆盖锁定坐标；实时状态、证据或人员变化只能刷新节点内容；
+- 自动重排导致的权威坐标随 Canvas 投影重新拉取或 resync 收敛，不能伪造业务状态事件。
 
 ### 10.4 在线用户与软锁的画布呈现
 

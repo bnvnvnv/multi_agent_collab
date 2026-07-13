@@ -1,6 +1,6 @@
 # API 测试用例
 
-版本：v0.3
+版本：v0.4
 
 ## 1. Auth
 
@@ -163,8 +163,25 @@ Agent A 领取任务后停止 heartbeat，等待租约过期，Agent B 再 claim
 
 - 返回 nodes；
 - 返回 edges；
-- 包含 requirement、feature、task；
-- visualStatus 正确。
+- N 个 Feature 时节点数为 `1 + 4N`、`workflow_next` 为 `4N`；
+- 包含 requirement、feature、development_phase、verification_phase、acceptance_phase，不包含
+  design_phase 或 task 主节点；
+- 四个 Feature Stage 仅 current approved 为 done；Evidence 齐全未评审为 ready，open/stale/打回及
+  下游不回染均正确；
+- Requirement workflow 含逐 Feature Design Gate；各分支节点 detailTarget 指向真实 Feature。
+- `stage:*` Issue 只进入原 Feature 阶段，`stage:design` 只进入对应 design Gate；TestRun/Review/CI Issue
+  按来源精确分流，已有多个 Task 时也不重复或串阶段；
+- 当前非 superseded ChangeSet、active required TestCase 和当前 ChangeSet 最新 TestRun 与 Evidence Gate
+  使用同一口径，历史/optional/inactive 事实不得改变当前阶段状态或计数。
+
+### API-CANVAS-002 自动布局与位置锁
+
+期望：
+
+- 新增 Feature 后未锁定分支自动对齐，未锁定 Requirement 根节点垂直居中；
+- 节点 PATCH 含 x/y 后，后续投影刷新保留坐标；
+- 批量保存布局后，所有提交节点在投影刷新后保留坐标；
+- 仅更新 collapsed/size/zIndex 不错误改变位置锁。
 
 ## 9. Idempotency
 

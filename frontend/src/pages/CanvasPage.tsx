@@ -37,6 +37,7 @@ export default function CanvasPage() {
   const tParam = route.query.get('t');
   const fParam = route.query.get('f');
   const sParam = route.query.get('s');
+  const pParam = route.query.get('p');
   useEffect(() => {
     if (!eParam) return;
     const sep = eParam.indexOf(':');
@@ -46,16 +47,20 @@ export default function CanvasPage() {
     const reviewStage = isFeatureReviewStage(sParam) ? sParam : undefined;
     if (state.selected?.entityId === target.entityId
       && state.selected?.featureId === (fParam ?? undefined)
-      && state.selected?.reviewStage === reviewStage) return;
+      && state.selected?.reviewStage === reviewStage
+      && state.selected?.taskTab === (
+        pParam === 'evidence' || pParam === 'history' || pParam === 'overview' ? pParam : undefined
+      )) return;
     state.openDrawer({
       entityType: target.entityType,
       entityId: target.entityId,
       taskId: tParam ?? undefined,
       featureId: fParam ?? undefined,
       reviewStage,
+      taskTab: pParam === 'evidence' || pParam === 'history' || pParam === 'overview' ? pParam : undefined,
     }, 'view');
     state.requestFocus(target.entityType, target.entityId);
-  }, [eParam, tParam, fParam, sParam]);
+  }, [eParam, tParam, fParam, sParam, pParam]);
 
   // 选中实体 → 同步到 hash query（replaceState：Esc/关闭不产生历史条目，返回键行为不变）
   useEffect(() => {
@@ -75,11 +80,14 @@ export default function CanvasPage() {
         query.delete('f');
         query.delete('s');
       }
+      if (selected.taskTab) query.set('p', selected.taskTab);
+      else query.delete('p');
     } else {
       query.delete('e');
       query.delete('t');
       query.delete('f');
       query.delete('s');
+      query.delete('p');
     }
     const qs = query.toString();
     window.history.replaceState(null, '', `#${path}${qs ? `?${qs}` : ''}`);
@@ -175,6 +183,8 @@ export default function CanvasPage() {
           taskId={selected.taskId}
           featureId={selected.featureId}
           reviewStage={selected.reviewStage}
+          designGates={selected.designGates}
+          initialTaskTab={selected.taskTab}
           onClose={closeDrawer}
         />
       )}

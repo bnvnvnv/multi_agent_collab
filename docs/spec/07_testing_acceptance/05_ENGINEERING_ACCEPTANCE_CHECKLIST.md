@@ -1,6 +1,6 @@
 # 工程化验收清单
 
-版本：v0.3
+版本：v0.4
 
 > 声明：本清单所有条目均为交付必测项。条目中的 P0/P1 仅表示执行顺序（P1=执行顺序靠后，仍为交付必测），不表示可选或可后置。
 
@@ -60,12 +60,26 @@
 
 ## 7. 画布
 
-- [ ] 单需求画布展示节点和边。
-- [ ] 节点颜色和状态一致。
+- [ ] N 个 Feature 的单需求画布严格为 `1 + 4N` 节点、`4N` 主边且无 `design_phase`/Task 事实节点。
+- [ ] Feature/development/verification/acceptance 仅 current approved 完成；ready/open/stale/打回和下游
+      不回染均通过测试。
+- [ ] Acceptance ready 逐 Task 重算完整 Completion Gate，并同时检查 Feature/Task Issue、
+      `stage:acceptance` Issue 与 open Conflict；Task done/历史回执/局部分页不能绕过。
 - [ ] 红色节点可查看失败原因。
 - [ ] 节点可展开/收起。
+- [ ] Requirement Drawer 逐 Feature 展示 Design Gate 和真实评审入口。
+- [ ] 侧栏详情与 reload 深链均从同一 Canvas 投影恢复 Design Gate。
+- [ ] 阶段 Drawer 分页聚合 Feature 全部 Agent 工作项/证据，准确显示 X/Y、加载更多/错误/重试、跨页去重，
+      禁止首个 Task 或当前页代理全量。
+- [ ] Stage/TestRun/Review/CI Issue 只进入原阶段；Requirement Review Issue 只进根节点，DesignDoc/Contract
+      Review Issue 只进关联 Feature Design Gate，且不得经 Task 上下文广播。
+- [ ] 分支选中态和非全部筛选态 axe serious/critical 均为 0，不使用低 ancestor opacity。
+- [ ] 鼠标、Enter、Space 复用节点激活语义，Feature 的 Drawer/阶段轨道/完整分支高亮一致。
 - [ ] 节点详情可查看 Markdown。
 - [ ] 节点详情可查看时间线。
+- [ ] 未锁定节点随新增 Feature 自动重排且根居中；多 Requirement 理想根中点相同时保持一个泳道节距并
+      稳定重物化；PATCH/保存布局锁定并在投影刷新后保留。
+- [ ] `CANVAS_PROJECTION_VERSION=3`，旧 Canvas 首次读取后重物化且不再返回旧语义。
 
 ## 8. 并行协作
 
@@ -83,7 +97,7 @@
 
 ## 10. 全功能交付新增项（AC-105 ~ AC-108）
 
-- [ ] Q 版小人四态动画：in_progress 显示 busy、test_failed/review_failed 显示 error、done 瞬间 celebrate 后回 idle、视口外暂停（AC-105）。
+- [ ] Q 版小人四态动画：阶段工作显示 busy、原节点失败显示 error、current approved 首次跃迁 celebrate、ready/open/stale 不庆祝、视口外暂停（AC-105）。
 - [ ] 人类多人实时协作：在线用户列表互见、编辑软锁头像呈现、文档保存后另一端收到更新、节点拖拽 2 秒内 last-write-wins 同步、SSE stream token 鉴权（AC-106）。
 - [ ] 测试环境子系统：环境可领取（响应不含明文凭证）、凭证一次性获取、快照可应用、租约过期自动回收回 available（AC-107）。
 - [ ] 任务拆分建议：对已批准设计文档请求拆分建议，返回含 goal/boundary/completionCriteria 的任务草案列表（AC-108）。

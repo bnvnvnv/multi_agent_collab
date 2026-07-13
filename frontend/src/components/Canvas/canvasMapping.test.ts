@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CanvasNodeDto, CanvasWorkflowData } from '../../api/types';
-import { detailTargetFor, entityLabel, nodeSize, toFlowNodes } from './canvasMapping';
+import { detailTargetFor, drawerTargetFor, entityLabel, nodeSize, toFlowNodes } from './canvasMapping';
 
 const workflow: CanvasWorkflowData = {
   phase: 'verification',
@@ -35,7 +35,7 @@ function syntheticNode(overrides: Partial<CanvasNodeDto> = {}): CanvasNodeDto {
 }
 
 describe('workflow canvas mapping', () => {
-  it('keeps the synthetic visual identity while resolving its real detail target', () => {
+  it('keeps the synthetic visual identity while resolving its feature aggregate detail target', () => {
     const [node] = toFlowNodes([syntheticNode()]);
 
     expect(node.data.entityType).toBe('verification_phase');
@@ -47,9 +47,79 @@ describe('workflow canvas mapping', () => {
     expect(node.data.metrics).toEqual(workflow.metrics);
     expect(node.data.workers).toEqual(workflow.workers);
     expect(detailTargetFor(node.data)).toEqual({
-      entityType: 'task',
-      entityId: 'task-a',
-      taskId: 'task-a',
+      entityType: 'feature',
+      entityId: 'feature-a',
+    });
+    expect(drawerTargetFor(node.data)).toMatchObject({
+      entityType: 'feature',
+      entityId: 'feature-a',
+      featureId: 'feature-a',
+      reviewStage: 'verification',
+    });
+    expect(drawerTargetFor(node.data).taskId).toBeUndefined();
+  });
+
+  it.each([
+    ['development', 'development_phase'],
+    ['verification', 'verification_phase'],
+    ['acceptance', 'acceptance_phase'],
+  ] as const)('uses one Feature + %s target for both pointer and keyboard paths', (phase, entityType) => {
+    const [node] = toFlowNodes([syntheticNode({
+      entityType,
+      workflow: {
+        ...workflow,
+        phase,
+        phaseLabel: phase,
+        detailTarget: { entityType: 'task', entityId: `first-${phase}-task`, taskId: `first-${phase}-task` },
+      },
+    })]);
+
+    expect(drawerTargetFor(node.data)).toEqual({
+      entityType: 'feature',
+      entityId: 'feature-a',
+      featureId: 'feature-a',
+      reviewStage: phase,
+      label: '优惠券支付功能点',
+      status: 'testing',
+    });
+  });
+
+  it('carries every folded design gate from the requirement node into its Drawer target', () => {
+    const designGates = [{
+      featureId: 'feature-a',
+      featureSeq: 7,
+      featureTitle: '优惠券支付功能点',
+      status: 'design_approved',
+      review: {
+        rounds: 1,
+        latestRound: 1,
+        latestStatus: 'approved',
+        effectiveStatus: 'approved',
+        isCurrent: true,
+      },
+      designs: 2,
+      contracts: 3,
+    }];
+    const [node] = toFlowNodes([syntheticNode({
+      id: 'requirement-a',
+      entityType: 'requirement',
+      entityId: 'requirement-a',
+      label: '优惠券需求',
+      workflow: {
+        ...workflow,
+        phase: 'requirement',
+        phaseLabel: '需求与方案设计',
+        detailTarget: { entityType: 'requirement', entityId: 'requirement-a' },
+        designGates,
+      },
+    })]);
+
+    expect(drawerTargetFor(node.data)).toEqual({
+      entityType: 'requirement',
+      entityId: 'requirement-a',
+      label: '优惠券需求',
+      status: 'testing',
+      designGates,
     });
   });
 
@@ -64,7 +134,7 @@ describe('workflow canvas mapping', () => {
       workers: workflow.workers,
     })]);
 
-    expect(detailTargetFor(node.data).entityType).toBe('task');
+    expect(detailTargetFor(node.data)).toEqual({ entityType: 'feature', entityId: 'feature-a' });
     expect(node.data.phase).toBe('verification');
   });
 
@@ -75,7 +145,7 @@ describe('workflow canvas mapping', () => {
       workflow: undefined,
     })]);
     expect(detailTargetFor(node.data)).toEqual({ entityType: 'feature', entityId: 'feature-a' });
-    expect(nodeSize('design_phase')).toEqual({ width: 240, height: 272 });
+    expect(nodeSize('feature')).toEqual({ width: 240, height: 272 });
     expect(nodeSize('development_phase')).toEqual({ width: 304, height: 272 });
     expect(nodeSize('verification_phase')).toEqual({ width: 304, height: 272 });
     expect(nodeSize('requirement')).toEqual({ width: 240, height: 272 });

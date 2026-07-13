@@ -10,24 +10,34 @@
  * 键盘（P1）：Esc 关闭；打开时焦点落在关闭按钮。
  */
 import { useEffect, useRef, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import Markdown from 'react-markdown';
 import { CircleCheck, CircleSlash, X } from 'lucide-react';
 import * as api from '../../api/client';
 import type {
+  CanvasData,
+  CanvasDesignGateSummary,
   FeatureReviewStage,
   FeatureStageReviewSummaryResponse,
   Issue,
   IssueEvidenceRef,
+  ListResponse,
   Review,
   ReviewRound,
+  Task,
   TestRun,
 } from '../../api/types';
 import { useFocusContainment } from '../../hooks/useFocusContainment';
-import { useCanvasStore, type DrawerMode } from '../../state/canvas';
+import {
+  useCanvasStore,
+  type DrawerMode,
+  type DrawerTarget,
+  type DrawerTaskTab,
+} from '../../state/canvas';
 import { useRealtimeStore, type DocumentEditorPresence } from '../../state/realtime';
 import { toast, toastApiError } from '../../state/ui';
-import { statusLabel } from '../../utils/status';
+import { statusLabel, statusTone } from '../../utils/status';
+import { entityRef } from '../../utils/refs';
 import {
   featureReviewStageLabel,
   stageReviewActionMode,
@@ -35,6 +45,7 @@ import {
 } from '../../utils/stageReview';
 import { formatRelative } from '../../utils/time';
 import { entityLabel } from '../Canvas/canvasMapping';
+import { DEFAULT_CANVAS_NODE_LIMIT } from '../Canvas/canvasWindow';
 import EntityIcon from '../EntityIcon';
 import { PrioBadge, RefBadge } from '../RefBadge';
 import StatusBadge from '../StatusBadge/StatusBadge';
@@ -58,6 +69,10 @@ export interface DetailDrawerProps {
   /** synthetic 阶段节点对应的真实 Feature 子资源。 */
   featureId?: string;
   reviewStage?: FeatureReviewStage;
+  /** 需求根节点内折叠的逐功能点方案 Gate。 */
+  designGates?: CanvasDesignGateSummary[];
+  /** 从功能点工作项列表进入时默认打开完整证据链。 */
+  initialTaskTab?: DrawerTaskTab;
   onClose: () => void;
 }
 
@@ -116,6 +131,36 @@ function ReviewDetail({ review }: { review: Review }) {
       )}
     </section>
   );
+}
+
+export function evidenceBlockerDetails(blocker: { details?: Record<string, unknown> }): string[] {
+  const details = blocker.details;
+  if (!details) return [];
+  const tasks = Array.isArray(details.tasks) ? details.tasks : [];
+  const issues = Array.isArray(details.issues) ? details.issues : [];
+  const conflicts = Array.isArray(details.conflicts) ? details.conflicts : [];
+  return [
+    ...tasks.map((value) => {
+      const item = value as Record<string, unknown>;
+      const ref = entityRef('task', typeof item.taskSeq === 'number' ? item.taskSeq : null)
+        ?? String(item.taskId ?? '').slice(0, 8);
+      const missing = Array.isArray(item.missingConditions) ? item.missingConditions.join(', ') : '';
+      return `${ref}${missing ? `：${missing}` : ''}`;
+    }),
+    ...issues.map((value) => {
+      const item = value as Record<string, unknown>;
+      const ref = entityRef('issue', typeof item.issueSeq === 'number' ? item.issueSeq : null)
+        ?? String(item.issueId ?? '').slice(0, 8);
+      const severity = String(item.severity ?? 'unknown');
+      const maxSeverity = String(item.maxSeverity ?? severity);
+      return `${ref}：${String(item.status ?? 'unknown')}，严重度 ${severity}，历史最高 ${maxSeverity}`;
+    }),
+    ...conflicts.map((value) => {
+      const item = value as Record<string, unknown>;
+      const area = [item.areaType, item.areaIdentifier].filter(Boolean).join(':');
+      return `冲突 ${String(item.conflictId ?? '').slice(0, 8)}${area ? `：${area}` : ''}`;
+    }),
+  ];
 }
 
 export function FeatureStageReviewPanel({
@@ -204,6 +249,21 @@ export function FeatureStageReviewPanel({
               </ul>
             )}
           </div>
+          <div className="drawer__summary" data-testid="feature-stage-evidence-gate">
+            <strong>{data.evidenceGate.allowed ? '当前事实证据已满足' : '当前事实证据未满足'}</strong>
+            {!data.evidenceGate.allowed && data.evidenceGate.blockers.length > 0 && (
+              <ul className="drawer__list">
+                {data.evidenceGate.blockers.map((blocker, index) => (
+                  <li key={`${blocker.code}:${index}`}>
+                    {blocker.message} <code>{blocker.code}</code>
+                    {evidenceBlockerDetails(blocker).map((detail) => (
+                      <div key={detail} className="drawer__meta-item">{detail}</div>
+                    ))}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
           {actionMode === 'submit' && onSubmitReview && (
             <div className="drawer__actions-form">
               <div className="drawer__actions-row">
@@ -212,8 +272,14 @@ export function FeatureStageReviewPanel({
                   className="btn btn--sm btn--primary"
                   data-testid="feature-stage-review-submit"
                   aria-label="提交阶段评审"
-                  disabled={actionPending || !data.entryGate.allowed}
-                  title={data.entryGate.allowed ? undefined : '前序门禁未满足'}
+                  disabled={actionPending || !data.entryGate.allowed || !data.evidenceGate.allowed}
+                  title={
+                    !data.entryGate.allowed
+                      ? '前序门禁未满足'
+                      : !data.evidenceGate.allowed
+                        ? '当前事实证据未满足'
+                        : undefined
+                  }
                   onClick={onSubmitReview}
                 >
                   {review.rounds > 0 ? '提交下一轮评审' : '提交阶段评审'}
@@ -463,10 +529,185 @@ function BoundaryView({ boundary }: { boundary: Record<string, unknown> }) {
   );
 }
 
+/* ---------------------- 需求方案 Gate / 功能点工作项 ---------------------- */
+
+export function designGateDrawerTarget(gate: CanvasDesignGateSummary): DrawerTarget {
+  return {
+    entityType: 'feature',
+    entityId: gate.featureId,
+    featureId: gate.featureId,
+    reviewStage: 'design',
+    label: gate.featureTitle,
+    status: gate.status,
+  };
+}
+
+export function taskEvidenceDrawerTarget(task: Task): DrawerTarget {
+  return {
+    entityType: 'task',
+    entityId: task.id,
+    taskId: task.id,
+    taskTab: 'evidence',
+    label: task.title,
+    status: task.status,
+  };
+}
+
+export const FEATURE_WORK_ITEM_PAGE_SIZE = 100;
+
+export function nextFeatureWorkItemPage(
+  lastPage: ListResponse<Task>,
+  pages: Array<ListResponse<Task>>,
+): number | undefined {
+  const returned = mergeFeatureWorkItemPages(pages).length;
+  const snapshotTotal = pages[0]?.total ?? lastPage.total;
+  if (returned >= snapshotTotal || lastPage.items.length === 0) return undefined;
+  return lastPage.page + 1;
+}
+
+export function mergeFeatureWorkItemPages(pages: Array<ListResponse<Task>>): Task[] {
+  const tasks = new Map<string, Task>();
+  for (const page of pages) {
+    for (const task of page.items) tasks.set(task.id, task);
+  }
+  return [...tasks.values()];
+}
+
+export function featureWorkItemSnapshotTotal(pages: Array<ListResponse<Task>>, loaded: number): number {
+  return Math.max(loaded, pages[0]?.total ?? 0);
+}
+
+export function requirementDesignGatesFromCanvas(
+  canvas: CanvasData | undefined,
+  requirementId: string,
+): CanvasDesignGateSummary[] | undefined {
+  return canvas?.nodes.find((node) => (
+    api.normalizeEntityType(node.entityType) === 'requirement'
+    && node.entityId === requirementId
+  ))?.workflow?.designGates;
+}
+
+export function RequirementDesignGateList({
+  gates,
+  onOpenFeature,
+}: {
+  gates: CanvasDesignGateSummary[];
+  onOpenFeature: (gate: CanvasDesignGateSummary) => void;
+}) {
+  if (gates.length === 0) return null;
+  return (
+    <section className="drawer__section" data-testid="requirement-design-gates">
+      <h4>功能点方案 Gate（{gates.length}）</h4>
+      <ul className="drawer__related-list">
+        {gates.map((gate) => {
+          const presentation = stageReviewPresentation(gate.review);
+          const reviewStatus = presentation.status ?? gate.status ?? 'draft';
+          const round = gate.review.latestRound ?? gate.review.rounds;
+          const issues = gate.issues ?? [];
+          const firstIssueRef = issues[0]
+            ? entityRef('issue', issues[0].seq) ?? issues[0].id.slice(0, 8)
+            : null;
+          const issueRefs = issues.map((issue) => entityRef('issue', issue.seq) ?? issue.id).join('、');
+          return (
+            <li key={gate.featureId}>
+              <button
+                type="button"
+                className={`drawer__related-item${statusTone(reviewStatus) === 'red' ? ' is-red' : ''}`}
+                aria-label={`打开${gate.featureTitle}的方案设计评审`}
+                title={`${presentation.title}${issueRefs ? `；关联问题：${issueRefs}` : ''}`}
+                onClick={() => onOpenFeature(gate)}
+              >
+                <RefBadge entityType="feature" seq={gate.featureSeq} />
+                <StatusBadge status={reviewStatus} size="small" />
+                <span className="drawer__related-title">{gate.featureTitle}</span>
+                <span className="drawer__related-time">
+                  {round > 0 ? `第 ${round} 轮` : '未发起'} · 文档 {gate.designs} / 契约 {gate.contracts}
+                  {firstIssueRef ? ` · 问题 ${issues.length}（${firstIssueRef}${issues.length > 1 ? ' 等' : ''}）` : ''}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+export function FeatureWorkItemList({
+  tasks,
+  total,
+  loading,
+  error,
+  onRetry,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+  onOpenTask,
+}: {
+  tasks: Task[];
+  total: number;
+  loading?: boolean;
+  error?: Error | null;
+  onRetry?: () => void;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  onOpenTask: (task: Task) => void;
+}) {
+  const remaining = Math.max(0, total - tasks.length);
+  return (
+    <section className="drawer__section" data-testid="feature-work-items">
+      <h4>Agent 工作项（已加载 {tasks.length} / 共 {total}）</h4>
+      {loading && <div className="drawer__hint">工作项加载中…</div>}
+      {error && (
+        <div className="drawer__hint">
+          工作项加载失败：{error.message}
+          {onRetry && <button type="button" className="btn btn--sm" onClick={onRetry}>重试</button>}
+        </div>
+      )}
+      {!loading && !error && tasks.length === 0 && (
+        <div className="drawer__hint">该功能点尚无 Agent 工作项</div>
+      )}
+      {tasks.length > 0 && (
+        <ul className="drawer__related-list">
+          {tasks.map((task) => (
+            <li key={task.id}>
+              <button
+                type="button"
+                className={`drawer__related-item${statusTone(task.status) === 'red' ? ' is-red' : ''}`}
+                aria-label={`打开${task.title}的完整证据链`}
+                onClick={() => onOpenTask(task)}
+              >
+                <RefBadge entityType="task" seq={task.seq} />
+                <StatusBadge status={task.status} size="small" />
+                <span className="drawer__related-title">{task.title}</span>
+                <span className="drawer__related-time">完整证据链</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {hasMore && onLoadMore && (
+        <div className="drawer__hint" aria-live="polite">
+          <button
+            type="button"
+            className="btn btn--sm"
+            data-testid="feature-work-items-load-more"
+            disabled={loadingMore}
+            onClick={onLoadMore}
+          >
+            {loadingMore ? '加载中…' : `加载更多（剩余 ${remaining}）`}
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
 /* -------------------------------- 主组件 -------------------------------- */
 
 /** 任务抽屉三页签（§5.4）：概览（契约）/ 证据（D2 交付链）/ 历史（时间线） */
-type DrawerTab = 'overview' | 'evidence' | 'history';
+type DrawerTab = DrawerTaskTab;
 
 /** 打开即需要看证据的状态：红/阻塞类默认落在证据页签（验收：红色对象 ≤2 次点击到失败原因） */
 const EVIDENCE_FIRST_STATUSES = new Set(['test_failed', 'review_failed', 'blocked', 'context_stale']);
@@ -479,11 +720,14 @@ export default function DetailDrawer({
   taskId,
   featureId,
   reviewStage,
+  designGates,
+  initialTaskTab,
   onClose,
 }: DetailDrawerProps) {
   const queryClient = useQueryClient();
   const mode = useCanvasStore((s) => s.drawerMode);
   const setMode = useCanvasStore((s) => s.setDrawerMode);
+  const setDrawerTaskTab = useCanvasStore((s) => s.setDrawerTaskTab);
   const openDrawer = useCanvasStore((s) => s.openDrawer);
   const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -497,8 +741,10 @@ export default function DetailDrawer({
   const otherEditors = editors.filter((editor) => !editor.isMe);
 
   // 任务三页签（组件按 entityId 作 key 重挂，状态天然按对象隔离）
-  const [tab, setTab] = useState<DrawerTab>('overview');
-  const tabDefaulted = useRef(false);
+  const [tab, setTab] = useState<DrawerTab>(initialTaskTab ?? 'overview');
+  const tabDefaulted = useRef(Boolean(initialTaskTab));
+
+  useEffect(() => setTab(initialTaskTab ?? 'overview'), [initialTaskTab]);
 
   useFocusContainment({
     active: true,
@@ -513,6 +759,41 @@ export default function DetailDrawer({
     queryFn: () => api.getEntityDetail(entityType, entityId),
     enabled: editable,
   });
+
+  const featureTasksQuery = useInfiniteQuery({
+    queryKey: ['tasks', detail?.projectId ?? '', 'feature', entityId],
+    queryFn: ({ pageParam }) => api.listTasks(detail!.projectId, {
+      featureId: entityId,
+      page: pageParam,
+      pageSize: FEATURE_WORK_ITEM_PAGE_SIZE,
+    }),
+    initialPageParam: 1,
+    getNextPageParam: nextFeatureWorkItemPage,
+    enabled: type === 'feature' && !!detail?.projectId,
+  });
+  const featureTaskPages = featureTasksQuery.data?.pages ?? [];
+  const featureTasks = mergeFeatureWorkItemPages(featureTaskPages);
+  const featureTaskTotal = featureWorkItemSnapshotTotal(featureTaskPages, featureTasks.length);
+
+  // 侧栏“详情”和刷新/分享深链没有画布节点 data；仅此时从同一 canvas 投影补齐 Gate。
+  // key 与 CanvasWorkspace 的单需求默认窗口一致，命中已有缓存时不会产生第二份状态真源。
+  const requirementCanvasQuery = useQuery({
+    queryKey: [
+      'canvas',
+      detail?.projectId ?? '',
+      entityId,
+      DEFAULT_CANVAS_NODE_LIMIT,
+      null,
+      null,
+    ],
+    queryFn: ({ signal }) => api.getCanvas(detail!.projectId, entityId, {
+      nodeLimit: DEFAULT_CANVAS_NODE_LIMIT,
+      signal,
+    }),
+    enabled: type === 'requirement' && designGates === undefined && !!detail?.projectId,
+  });
+  const resolvedDesignGates = designGates
+    ?? requirementDesignGatesFromCanvas(requirementCanvasQuery.data, entityId);
 
   // issue：独立详情接口（含 links）
   const issueQuery = useQuery({
@@ -675,7 +956,10 @@ export default function DetailDrawer({
             <button
               key={key}
               className={`drawer__tab${tab === key ? ' is-active' : ''}`}
-              onClick={() => setTab(key)}
+              onClick={() => {
+                setTab(key);
+                setDrawerTaskTab(key);
+              }}
             >
               {label}
             </button>
@@ -684,6 +968,24 @@ export default function DetailDrawer({
       )}
 
       <div className="drawer__body">
+        {type === 'requirement' && resolvedDesignGates && (
+          <RequirementDesignGateList
+            gates={resolvedDesignGates}
+            onOpenFeature={(gate) => openDrawer(designGateDrawerTarget(gate))}
+          />
+        )}
+        {type === 'requirement' && designGates === undefined && detail && requirementCanvasQuery.isLoading && (
+          <div className="drawer__hint">功能点方案 Gate 加载中…</div>
+        )}
+        {type === 'requirement' && designGates === undefined && requirementCanvasQuery.isError && (
+          <div className="drawer__hint">
+            功能点方案 Gate 加载失败：
+            {requirementCanvasQuery.error instanceof Error ? requirementCanvasQuery.error.message : '未知错误'}
+            <button type="button" className="btn btn--sm" onClick={() => void requirementCanvasQuery.refetch()}>
+              重试
+            </button>
+          </div>
+        )}
         {featureId && reviewStage && (
           <FeatureStageReviewPanel
             stage={reviewStage}
@@ -702,6 +1004,19 @@ export default function DetailDrawer({
               kind: 'request_changes',
               comments,
             })}
+          />
+        )}
+        {type === 'feature' && mode === 'view' && detail && (
+          <FeatureWorkItemList
+            tasks={featureTasks}
+            total={featureTaskTotal}
+            loading={featureTasksQuery.isPending}
+            error={featureTasksQuery.error instanceof Error ? featureTasksQuery.error : null}
+            onRetry={() => void featureTasksQuery.refetch()}
+            hasMore={featureTasksQuery.hasNextPage}
+            loadingMore={featureTasksQuery.isFetchingNextPage}
+            onLoadMore={() => void featureTasksQuery.fetchNextPage()}
+            onOpenTask={(task) => openDrawer(taskEvidenceDrawerTarget(task))}
           />
         )}
         {editable ? (

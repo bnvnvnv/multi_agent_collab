@@ -28,7 +28,6 @@ const ENTITY_ICONS: Record<string, LucideIcon> = {
   design_doc: PenTool,
   design: PenTool,
   designdoc: PenTool,
-  design_phase: PenTool,
   contract: FileCheck,
   task: SquareCheck,
   development_phase: GitCommitHorizontal,

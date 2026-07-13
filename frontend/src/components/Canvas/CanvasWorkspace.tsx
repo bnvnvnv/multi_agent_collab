@@ -34,9 +34,13 @@ import { useCanvasStore, type CanvasFilter } from '../../state/canvas';
 import { useThemeStore } from '../../state/theme';
 import { toast, toastApiError } from '../../state/ui';
 import { resolveToneColor, statusTone } from '../../utils/status';
-import { featureReviewStageForPhase } from '../../utils/stageReview';
 import AgentAvatar from '../AgentAvatar/AgentAvatar';
 import NodeCard from './NodeCard';
+import {
+  CanvasNodeActivationContext,
+  resolveCanvasNodeActivation,
+  type CanvasNodeActivationHandler,
+} from './canvasActivation';
 import {
   DEFAULT_CANVAS_NODE_LIMIT,
   canvasEntryViewport,
@@ -52,7 +56,6 @@ import WorkflowStageRail, {
   summarizeWorkflowStages,
 } from './WorkflowStageRail';
 import {
-  detailTargetFor,
   nodeSize,
   toFlowEdges,
   toFlowNodes,
@@ -196,7 +199,7 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
   const [highlightId, setHighlightId] = useState<string | null>(null);
   /** 选中节点（聚焦模式：无关节点降透明度） */
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  /** 六阶段轨道只控制定位，不进入画布事实节点或业务选中态。 */
+  /** 五阶段轨道只控制定位，不进入画布事实节点或业务选中态。 */
   const [railPhase, setRailPhase] = useState<EntityNodeData['phase'] | null>(null);
   /** 重新布局的 300ms 位移过渡开关 */
   const [animating, setAnimating] = useState(false);
@@ -221,11 +224,40 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
     if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
   }, []);
 
-  /** 与选中节点直接相连的节点/边集合（聚焦模式）。
+  /** 与选中节点同属一个功能点泳道的节点/边集合（聚焦模式）。
       注意基于服务端 data.edges 计算而非 edges state——后者由下方 effect 重建，
       依赖它会形成 setEdges → related 变化 → effect → setEdges 的无限循环 */
   const related = useMemo(() => {
     if (!selectedNodeId || !data) return null;
+    const selected = data.nodes.find((node) => node.id === selectedNodeId);
+    // 根节点代表整个需求规划，选中时保留全部功能点分支。
+    if (selected?.phase === 'requirement') return null;
+    if (selected?.phase && selected.entityId) {
+      const nodeById = new Map(data.nodes.map((node) => [node.id, node]));
+      const nodeIds = new Set(
+        data.nodes
+          .filter((node) => node.phase !== 'requirement' && node.entityId === selected.entityId)
+          .map((node) => node.id),
+      );
+      const edgeIds = new Set<string>();
+      for (const edge of data.edges) {
+        if (nodeIds.has(edge.sourceNodeId) && nodeIds.has(edge.targetNodeId)) {
+          edgeIds.add(edge.id);
+          continue;
+        }
+        const source = nodeById.get(edge.sourceNodeId);
+        const target = nodeById.get(edge.targetNodeId);
+        if (
+          source?.phase === 'requirement'
+          && target?.phase === 'feature'
+          && target.entityId === selected.entityId
+        ) {
+          nodeIds.add(source.id);
+          edgeIds.add(edge.id);
+        }
+      }
+      return { nodeIds, edgeIds };
+    }
     const nodeIds = new Set<string>([selectedNodeId]);
     const edgeIds = new Set<string>();
     for (const e of data.edges) {
@@ -268,11 +300,14 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
           ...n,
           position: pendingPosition ?? n.position,
           selected: n.id === selectedNodeId,
-          data: { ...n.data, pulse: pulseIds.has(n.id) },
+          data: {
+            ...n.data,
+            pulse: pulseIds.has(n.id),
+            branchRelated: Boolean(related?.nodeIds.has(n.id) && n.id !== selectedNodeId),
+          },
           className: [
             matchesFilter(n.data, statusFilter) ? '' : 'is-filtered-out',
             n.id === highlightId ? 'is-search-hit' : '',
-            related && !related.nodeIds.has(n.id) ? 'is-dimmed' : '',
           ].join(' ').trim() || undefined,
         };
       }),
@@ -312,7 +347,7 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
     };
   }, [data, nodes.length, flowInstance, focusRequest, focusTarget]);
 
-  /** 执行 elk 布局并应用 + 落库（首载转排与"重新布局"按钮共用） */
+  /** 手动执行 ELK 布局并应用；通过工具栏触发时同步落库。 */
   const applyLayout = useCallback(
     async (persist: boolean) => {
       const current = flowRef.current;
@@ -432,42 +467,22 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
     [savePosition],
   );
 
+  const activateNode: CanvasNodeActivationHandler = useCallback((node, mode) => {
+    const activation = resolveCanvasNodeActivation(node, mode);
+    setSelectedNodeId(activation.selectedNodeId);
+    if (activation.railPhase) setRailPhase(activation.railPhase);
+    openDrawer(activation.drawerTarget, activation.drawerMode);
+  }, [openDrawer]);
+
   const onNodeClick: NodeMouseHandler<EntityFlowNode> = useCallback(
-    (_e, node) => {
-      setSelectedNodeId(node.id);
-      if (node.data.phase) setRailPhase(node.data.phase);
-      const target = detailTargetFor(node.data);
-      const reviewStage = featureReviewStageForPhase(node.data.phase);
-      openDrawer(
-        {
-          ...target,
-          label: node.data.label,
-          status: node.data.status,
-          ...(reviewStage ? { featureId: node.data.entityId, reviewStage } : {}),
-        },
-        'view',
-      );
-    },
-    [openDrawer],
+    (_e, node) => activateNode(node, 'view'),
+    [activateNode],
   );
 
   // 双击 = 打开抽屉并直接进入编辑态
   const onNodeDoubleClick: NodeMouseHandler<EntityFlowNode> = useCallback(
-    (_e, node) => {
-      if (node.data.phase) setRailPhase(node.data.phase);
-      const target = detailTargetFor(node.data);
-      const reviewStage = featureReviewStageForPhase(node.data.phase);
-      openDrawer(
-        {
-          ...target,
-          label: node.data.label,
-          status: node.data.status,
-          ...(reviewStage ? { featureId: node.data.entityId, reviewStage } : {}),
-        },
-        'edit',
-      );
-    },
-    [openDrawer],
+    (_e, node) => activateNode(node, 'edit'),
+    [activateNode],
   );
 
   const focusWorkflowPhase = useCallback((phase: NonNullable<EntityNodeData['phase']>) => {
@@ -519,47 +534,49 @@ export default function CanvasWorkspace({ projectId, requirementId }: CanvasWork
         <style>{'.react-flow__node { transition: transform 300ms ease-out; }'}</style>
       )}
       <OfficeBackdrop />
-      <ReactFlow<EntityFlowNode, Edge>
-        nodes={nodes}
-        edges={edges}
-        onNodesChange={onNodesChange}
-        onEdgesChange={onEdgesChange}
-        nodeTypes={nodeTypes}
-        edgeTypes={edgeTypes}
-        onInit={(instance) => {
-          flowRef.current = instance;
-          setFlowInstance(instance);
-        }}
-        onNodeDragStop={onNodeDragStop}
-        onNodeClick={onNodeClick}
-        onNodeDoubleClick={onNodeDoubleClick}
-        onPaneClick={() => setSelectedNodeId(null)}
-        minZoom={0.15}
-        maxZoom={2}
-        onlyRenderVisibleElements
-        nodesConnectable={false}
-        deleteKeyCode={null}
-        proOptions={{ hideAttribution: false }}
-      >
-        <Background
-          id="office-floor-grid"
-          variant={BackgroundVariant.Lines}
-          gap={32}
-          size={0.45}
-          color="var(--canvas-dot)"
-        />
-        <Controls showInteractive={false} position="bottom-left" />
-        {/* MiniMap 左下与右下图例错位（key 随主题重建以刷新实色） */}
-        <MiniMap
-          key={theme}
-          pannable
-          zoomable
-          position="bottom-left"
-          style={{ marginLeft: 44 }}
-          nodeColor={(n) => resolveToneColor(statusTone((n.data as EntityNodeData | undefined)?.status))}
-          nodeStrokeWidth={2}
-        />
-      </ReactFlow>
+      <CanvasNodeActivationContext.Provider value={activateNode}>
+        <ReactFlow<EntityFlowNode, Edge>
+          nodes={nodes}
+          edges={edges}
+          onNodesChange={onNodesChange}
+          onEdgesChange={onEdgesChange}
+          nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
+          onInit={(instance) => {
+            flowRef.current = instance;
+            setFlowInstance(instance);
+          }}
+          onNodeDragStop={onNodeDragStop}
+          onNodeClick={onNodeClick}
+          onNodeDoubleClick={onNodeDoubleClick}
+          onPaneClick={() => setSelectedNodeId(null)}
+          minZoom={0.15}
+          maxZoom={2}
+          onlyRenderVisibleElements
+          nodesConnectable={false}
+          deleteKeyCode={null}
+          proOptions={{ hideAttribution: false }}
+        >
+          <Background
+            id="office-floor-grid"
+            variant={BackgroundVariant.Lines}
+            gap={32}
+            size={0.45}
+            color="var(--canvas-dot)"
+          />
+          <Controls showInteractive={false} position="bottom-left" />
+          {/* MiniMap 左下与右下图例错位（key 随主题重建以刷新实色） */}
+          <MiniMap
+            key={theme}
+            pannable
+            zoomable
+            position="bottom-left"
+            style={{ marginLeft: 44 }}
+            nodeColor={(n) => resolveToneColor(statusTone((n.data as EntityNodeData | undefined)?.status))}
+            nodeStrokeWidth={2}
+          />
+        </ReactFlow>
+      </CanvasNodeActivationContext.Provider>
 
       {/* 左上工具栏：状态过滤、布局和有界窗口控制 */}
       <div className="graph-toolbar">

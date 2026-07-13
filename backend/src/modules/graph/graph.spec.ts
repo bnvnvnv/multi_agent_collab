@@ -253,13 +253,49 @@ describe('GraphProjection 项目全集', () => {
     expect(projection.edges.some((edge) => edge.source === decisionId || edge.target === decisionId)).toBe(false);
   });
 
+  it('保留 Issue relation_type，并把 Feature 阶段 Issue 只投影到原阶段', async () => {
+    const created = await request(app)
+      .post('/api/v1/issues')
+      .set(DEV_AUTH)
+      .set('Idempotency-Key', 'graph-stage-issue-relation')
+      .send({
+        projectId,
+        title: 'graph-开发阶段打回',
+        severity: 'high',
+        links: [{ targetType: 'feature', targetId: featureId, relationType: 'stage:development' }],
+      });
+    expect(created.status).toBe(201);
+
+    const canonical = await buildGraphProjection(getPool(), projectId);
+    expect(canonical.edges).toContainEqual(expect.objectContaining({
+      sourceType: 'issue',
+      source: created.body.id,
+      targetType: 'feature',
+      target: featureId,
+      relationType: 'issue_relates_to',
+      label: 'stage:development',
+    }));
+
+    const workflow = workflowCanvasProjection(canonical);
+    const issuesFor = (type: string) => (
+      workflow.nodes.find((node) => node.type === type && node.id === featureId)?.data.workflow as {
+        issues: Array<{ id: string }>;
+      }
+    ).issues.map((issue) => issue.id);
+    expect(issuesFor('development_phase')).toContain(created.body.id);
+    for (const type of ['feature', 'verification_phase', 'acceptance_phase']) {
+      expect(issuesFor(type)).not.toContain(created.body.id);
+    }
+  });
+
   it('主画布聚合证据但不把测试执行数伪装成评审轮次，也不为证据逐条建节点', async () => {
     const canonical = await buildGraphProjection(getPool(), projectId);
     const workflow = workflowCanvasProjection(canonical);
     const types = new Set(workflow.nodes.map((node) => node.type));
-    for (const type of ['requirement', 'feature', 'design_phase', 'development_phase', 'verification_phase', 'acceptance_phase']) {
+    for (const type of ['requirement', 'feature', 'development_phase', 'verification_phase', 'acceptance_phase']) {
       expect(types.has(type), type).toBe(true);
     }
+    expect(types.has('design_phase')).toBe(false);
     for (const hidden of ['task', 'changeset', 'commit', 'test_case', 'test_run', 'review', 'issue']) {
       expect(types.has(hidden), hidden).toBe(false);
     }
@@ -278,7 +314,7 @@ describe('GraphProjection 项目全集', () => {
     expect(summary.review.latestStatus).toBeNull();
     expect(summary.issues.length).toBeGreaterThan(0);
 
-    const chain = ['feature', 'design_phase', 'development_phase', 'verification_phase', 'acceptance_phase'];
+    const chain = ['feature', 'development_phase', 'verification_phase', 'acceptance_phase'];
     for (let index = 0; index < chain.length - 1; index += 1) {
       expect(workflow.edges.some((edge) => (
         edge.sourceType === chain[index]

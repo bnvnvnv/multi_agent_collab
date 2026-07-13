@@ -80,7 +80,7 @@ export interface CanvasEntryViewport {
 
 /**
  * Keep the first workflow stage readable and leave the next stage visibly entering from the
- * right. The full six-stage overview remains available through the controls, but is not forced
+ * right. The full five-stage overview remains available through the controls, but is not forced
  * into a tiny initial fit.
  */
 export function canvasEntryViewport(

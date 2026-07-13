@@ -4,7 +4,9 @@
  * 业务数据一律走 React Query，此处只放轻量交互态。
  */
 import { create } from 'zustand';
-import type { FeatureReviewStage } from '../api/types';
+import type { CanvasDesignGateSummary, FeatureReviewStage } from '../api/types';
+
+export type DrawerTaskTab = 'overview' | 'evidence' | 'history';
 
 /** 抽屉目标：来自画布节点或列表页点击 */
 export interface DrawerTarget {
@@ -17,6 +19,10 @@ export interface DrawerTarget {
   /** synthetic 阶段节点的真实 Feature 子资源，用于读取服务端阶段评审有效性。 */
   featureId?: string;
   reviewStage?: FeatureReviewStage;
+  /** 需求根节点折叠的逐功能点方案 Gate，用于详情抽屉展开。 */
+  designGates?: CanvasDesignGateSummary[];
+  /** 从功能点工作项列表进入时可直达完整证据链。 */
+  taskTab?: DrawerTaskTab;
 }
 
 export type DrawerMode = 'view' | 'edit';
@@ -45,6 +51,7 @@ interface CanvasUIState {
   openDrawer: (target: DrawerTarget, mode?: DrawerMode) => void;
   closeDrawer: () => void;
   setDrawerMode: (mode: DrawerMode) => void;
+  setDrawerTaskTab: (tab: DrawerTaskTab) => void;
   setEditorDirty: (dirty: boolean) => void;
   setStatusFilter: (filter: CanvasFilter) => void;
   requestFocus: (entityType: string, entityId: string) => void;
@@ -70,7 +77,9 @@ export const useCanvasStore = create<CanvasUIState>()((set) => ({
       const sameTarget = s.selected?.entityType === target.entityType
         && s.selected?.entityId === target.entityId
         && s.selected?.featureId === target.featureId
-        && s.selected?.reviewStage === target.reviewStage;
+        && s.selected?.reviewStage === target.reviewStage
+        && s.selected?.designGates === target.designGates
+        && s.selected?.taskTab === target.taskTab;
       if (sameTarget && mode === s.drawerMode) return s;
       if (!confirmDiscard(s.editorDirty)) return s;
       return { selected: target, drawerMode: mode, editorDirty: false };
@@ -83,6 +92,9 @@ export const useCanvasStore = create<CanvasUIState>()((set) => ({
       if (drawerMode === 'view' && !confirmDiscard(s.editorDirty)) return s;
       return { drawerMode, editorDirty: drawerMode === 'edit' ? s.editorDirty : false };
     }),
+  setDrawerTaskTab: (taskTab) => set((s) => (
+    s.selected ? { selected: { ...s.selected, taskTab } } : s
+  )),
   setEditorDirty: (editorDirty) => set({ editorDirty }),
   setStatusFilter: (statusFilter) => set({ statusFilter }),
   requestFocus: (entityType, entityId) =>

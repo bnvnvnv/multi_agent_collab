@@ -1,6 +1,6 @@
 # 数据库设计说明
 
-> 版本：v0.3
+> 版本：v0.4
 
 ## 1. 数据库选择
 
@@ -149,6 +149,19 @@ published_at
 - canvas_views。
 
 业务关系不依赖 canvas_edges。
+
+`canvas_nodes.position_locked BOOLEAN NOT NULL DEFAULT false` 区分自动布局坐标和用户确认坐标：
+
+- 新节点和从未被用户移动的节点保持 `false`；投影物化在新增 Feature 或拓扑变化时更新其 x/y，使每个
+  Feature 分支同一行，并重新计算未锁定 Requirement 根节点的垂直中心；
+- `041_canvas_position_lock.sql` 以 `updated_at > created_at` 保守识别升级前被用户 PATCH 或保存布局触碰过
+  的视图并回填为 `true`；旧物化刷新不修改 `updated_at`，因此纯自动物化节点保持未锁定。该回填宁可
+  保留少量只改过折叠/尺寸节点的当前坐标，也不能静默破坏可能存在的历史人工布局；
+- 节点 PATCH 包含 x/y 时，在同一事务把 `position_locked` 置为 `true`；批量保存布局时，每个提交坐标的
+  节点同样置为 `true`；
+- 常规投影刷新只覆盖 `position_locked=false` 的 x/y；锁定节点的坐标必须保留，状态、样式和投影摘要仍
+  正常刷新；
+- `position_locked` 只表达 CanvasView 内的位置所有权，不能进入 canonical graph、完成 Gate 或冲突判断。
 
 ## 12. 数据保留
 

@@ -240,7 +240,7 @@ async function designEvidence(db: Queryable, featureId: string) {
 
 async function developmentEvidence(db: Queryable, featureId: string) {
   const tasks = await db.query(
-    `SELECT task.id, task.version,
+    `SELECT task.id, task.seq, task.version,
             revision.id AS revision_id, revision.content_hash
        FROM feature_tasks link
        JOIN tasks task ON task.id = link.task_id AND task.deleted_at IS NULL
@@ -388,7 +388,7 @@ async function verificationEvidence(db: Queryable, featureId: string) {
 
 async function acceptanceEvidence(db: Queryable, featureId: string) {
   const tasks = await db.query(
-    `SELECT task.id, task.version,
+    `SELECT task.id, task.seq, task.version,
             revision.id AS revision_id, revision.content_hash
        FROM feature_tasks link
        JOIN tasks task ON task.id = link.task_id AND task.deleted_at IS NULL
@@ -398,10 +398,14 @@ async function acceptanceEvidence(db: Queryable, featureId: string) {
     [featureId],
   );
   const completionGates = await Promise.all(
-    tasks.rows.map(async (row) => ({ taskId: row.id, gate: await evaluateTaskCompletionGate(db, row.id as string) })),
+    tasks.rows.map(async (row) => ({
+      taskId: row.id,
+      taskSeq: row.seq,
+      gate: await evaluateTaskCompletionGate(db, row.id as string),
+    })),
   );
   const issues = await db.query(
-    `SELECT DISTINCT issue.id, issue.status, issue.severity,
+    `SELECT DISTINCT issue.id, issue.seq, issue.status, issue.severity, issue.max_severity,
             issue.current_resolution_id, issue.updated_at
        FROM issues issue
        JOIN issue_links link ON link.issue_id = issue.id AND link.deleted_at IS NULL
@@ -438,8 +442,10 @@ async function acceptanceEvidence(db: Queryable, featureId: string) {
     completionGates,
     issues: issues.rows.map((row) => ({
       issueId: row.id,
+      issueSeq: row.seq,
       status: row.status,
       severity: row.severity,
+      maxSeverity: row.max_severity,
       currentResolutionId: row.current_resolution_id ?? null,
       updatedAt: row.updated_at,
     })),
@@ -451,6 +457,283 @@ async function acceptanceEvidence(db: Queryable, featureId: string) {
       areaIdentifier: row.area_identifier,
     })),
   };
+}
+
+export interface FeatureAcceptanceEvidenceReadiness {
+  allowed: boolean;
+  passedTasks: number;
+  totalTasks: number;
+}
+
+/**
+ * Recompute acceptance evidence for every Feature in one project without per-Feature/per-Task queries.
+ * The Task predicates intentionally mirror evaluateTaskCompletionGate; Feature predicates mirror the
+ * acceptance branch in evaluateFeatureStageEvidenceGate.
+ */
+export async function loadProjectFeatureAcceptanceEvidenceReadiness(
+  db: Queryable,
+  projectId: string,
+): Promise<Map<string, FeatureAcceptanceEvidenceReadiness>> {
+  const rows = (
+    await db.query(
+      `WITH project_tasks AS (
+         SELECT task.id AS task_id, task.project_id,
+                project.ci_required, project.machine_acceptance_required
+           FROM tasks task
+           JOIN projects project ON project.id = task.project_id
+          WHERE task.project_id = $1 AND task.deleted_at IS NULL
+       ),
+       active_changesets AS (
+         SELECT DISTINCT ON (changeset.task_id)
+                changeset.id, changeset.task_id, changeset.git_verification_id,
+                changeset.review_status, changeset.context_snapshot_id
+           FROM changesets changeset
+           JOIN project_tasks task ON task.task_id = changeset.task_id
+          WHERE changeset.status <> 'superseded'
+          ORDER BY changeset.task_id, changeset.submitted_at DESC
+       ),
+       latest_code_reviews AS (
+         SELECT changeset.id AS changeset_id, latest.status, latest.revision_id
+           FROM active_changesets changeset
+           LEFT JOIN LATERAL (
+             SELECT round.status, round.revision_id
+               FROM review_rounds round
+              WHERE round.target_type = 'changeset' AND round.target_id = changeset.id
+              ORDER BY round.round_number DESC
+              LIMIT 1
+           ) latest ON true
+       ),
+       required_case_state AS (
+         SELECT changeset.task_id,
+                COALESCE(
+                  bool_and((latest.status = 'passed') IS TRUE) FILTER (WHERE test_case.id IS NOT NULL),
+                  true
+                ) AS all_required_passed,
+                COALESCE(
+                  bool_and(
+                    CASE WHEN test_case.execution_spec IS NOT NULL
+                      THEN latest.machine_verified IS TRUE
+                      ELSE true
+                    END
+                  ) FILTER (WHERE test_case.id IS NOT NULL),
+                  true
+                ) AS machine_required_passed
+           FROM active_changesets changeset
+           LEFT JOIN test_cases test_case
+             ON test_case.task_id = changeset.task_id
+            AND test_case.is_required AND test_case.status = 'active'
+           LEFT JOIN LATERAL (
+             SELECT run.status,
+                    (run.status = 'passed'
+                     AND run.trust_status = 'verified'
+                     AND run.executed_commit_sha IS NOT NULL
+                     AND attestation.status = 'verified'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM runner_attestation_trust_revocations revocation
+                        WHERE revocation.attestation_id = attestation.id
+                     )) AS machine_verified
+               FROM test_runs run
+               LEFT JOIN runner_attestations attestation ON attestation.id = run.attestation_id
+              WHERE run.test_case_id = test_case.id AND run.changeset_id = changeset.id
+              ORDER BY run.executed_at DESC, run.id DESC
+              LIMIT 1
+           ) latest ON true
+          GROUP BY changeset.task_id
+       ),
+       passed_run_counts AS (
+         SELECT changeset.task_id, count(run.id)::int AS passed_runs
+           FROM active_changesets changeset
+           LEFT JOIN test_runs run
+             ON run.changeset_id = changeset.id AND run.status = 'passed'
+          GROUP BY changeset.task_id
+       ),
+       task_gates AS (
+         SELECT task.task_id,
+                (
+                  changeset.id IS NOT NULL
+                  AND verification.status = 'verified'
+                  AND verification.head_commit_sha IS NOT NULL
+                  AND verification.tree_sha IS NOT NULL
+                  AND verification.diff_hash IS NOT NULL
+                  AND changeset.review_status = 'approved'
+                  AND code_review.status = 'approved'
+                  AND code_review.revision_id = changeset.id
+                  AND COALESCE(run_count.passed_runs, 0) > 0
+                  AND COALESCE(case_state.all_required_passed, true)
+                  AND (
+                    NOT task.machine_acceptance_required
+                    OR COALESCE(case_state.machine_required_passed, true)
+                  )
+                  AND (
+                    NOT task.ci_required
+                    OR latest_ci.status = 'passed'
+                  )
+                  AND snapshot.id IS NOT NULL
+                  AND snapshot.is_stale IS NOT TRUE
+                  AND NOT EXISTS (
+                    SELECT 1
+                      FROM task_dependencies dependency
+                      JOIN tasks target
+                        ON target.id = dependency.target_task_id AND target.deleted_at IS NULL
+                     WHERE dependency.source_task_id = task.task_id
+                       AND dependency.relation_type = ANY(ARRAY['blocks','depends_on'])
+                       AND target.status <> 'done'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                      FROM issues issue
+                      JOIN issue_links link
+                        ON link.issue_id = issue.id AND link.deleted_at IS NULL
+                     WHERE link.target_type = 'task' AND link.target_id = task.task_id
+                       AND issue.project_id = task.project_id
+                       AND issue.max_severity = ANY(ARRAY['critical','high'])
+                       AND NOT (
+                         (issue.status = 'closed'
+                          AND issue.current_resolution_id IS NOT NULL
+                          AND EXISTS (
+                            SELECT 1 FROM issue_verifications issue_verification
+                             WHERE issue_verification.issue_id = issue.id
+                               AND issue_verification.resolution_id = issue.current_resolution_id
+                               AND issue_verification.verdict = 'passed'
+                               AND issue_verification.trust_status = 'trusted'
+                               AND NOT EXISTS (
+                                 SELECT 1
+                                   FROM issue_verification_evidences evidence
+                                   LEFT JOIN ci_runs evidence_ci
+                                     ON evidence.evidence_type = 'ci_run' AND evidence_ci.id = evidence.evidence_id
+                                   LEFT JOIN test_runs evidence_test
+                                     ON evidence.evidence_type = 'test_run' AND evidence_test.id = evidence.evidence_id
+                                   JOIN runner_attestation_trust_revocations revocation
+                                     ON revocation.attestation_id = CASE evidence.evidence_type
+                                       WHEN 'runner_attestation' THEN evidence.evidence_id
+                                       WHEN 'ci_run' THEN evidence_ci.attestation_id
+                                       WHEN 'test_run' THEN evidence_test.attestation_id
+                                       ELSE NULL::uuid
+                                     END
+                                  WHERE evidence.verification_id = issue_verification.id
+                               )
+                          ))
+                         OR
+                         (issue.status IN ('wont_fix', 'duplicate', 'invalid')
+                          AND EXISTS (
+                            SELECT 1 FROM issue_risk_acceptances acceptance
+                             WHERE acceptance.issue_id = issue.id
+                               AND acceptance.verdict = issue.status
+                          ))
+                       )
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM conflicts conflict
+                     WHERE conflict.status = 'open' AND conflict.severity = 'critical'
+                       AND conflict.task_ids @> ARRAY[task.task_id]
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                      FROM task_contract_links link
+                      LEFT JOIN contract_baselines baseline ON baseline.id = link.baseline_id
+                      LEFT JOIN contracts contract
+                        ON contract.id = link.contract_id AND contract.deleted_at IS NULL
+                     WHERE link.task_id = task.task_id AND link.deleted_at IS NULL
+                       AND (baseline.id IS NULL OR baseline.status <> 'active'
+                            OR contract.status <> 'frozen'
+                            OR contract.active_baseline_id IS DISTINCT FROM baseline.id)
+                  )
+                ) AS passed
+           FROM project_tasks task
+           LEFT JOIN active_changesets changeset ON changeset.task_id = task.task_id
+           LEFT JOIN git_verifications verification ON verification.id = changeset.git_verification_id
+           LEFT JOIN latest_code_reviews code_review ON code_review.changeset_id = changeset.id
+           LEFT JOIN required_case_state case_state ON case_state.task_id = task.task_id
+           LEFT JOIN passed_run_counts run_count ON run_count.task_id = task.task_id
+           LEFT JOIN context_snapshots snapshot
+             ON snapshot.id = changeset.context_snapshot_id AND snapshot.task_id = task.task_id
+           LEFT JOIN LATERAL (
+             SELECT run.status
+               FROM ci_runs run
+               JOIN runner_attestations attestation
+                 ON attestation.id = run.attestation_id AND attestation.status = 'verified'
+              WHERE run.changeset_id = changeset.id AND run.trust_status = 'verified'
+                AND NOT EXISTS (
+                  SELECT 1 FROM runner_attestation_trust_revocations revocation
+                   WHERE revocation.attestation_id = attestation.id
+                )
+              ORDER BY run.created_at DESC
+              LIMIT 1
+           ) latest_ci ON true
+       ),
+       feature_task_gates AS (
+         SELECT feature.id AS feature_id,
+                count(revision.id)::int AS total_tasks,
+                count(revision.id) FILTER (WHERE task_gate.passed)::int AS passed_tasks,
+                COALESCE(bool_and(task_gate.passed) FILTER (WHERE revision.id IS NOT NULL), false)
+                  AS completion_evidence_passed
+           FROM features feature
+           LEFT JOIN feature_tasks link
+             ON link.feature_id = feature.id AND link.deleted_at IS NULL
+           LEFT JOIN tasks task
+             ON task.id = link.task_id AND task.deleted_at IS NULL
+           LEFT JOIN task_versions revision
+             ON revision.task_id = task.id AND revision.version = task.version
+           LEFT JOIN task_gates task_gate
+             ON task_gate.task_id = task.id AND revision.id IS NOT NULL
+          WHERE feature.project_id = $1 AND feature.deleted_at IS NULL
+          GROUP BY feature.id
+       )
+       SELECT gate.feature_id, gate.total_tasks, gate.passed_tasks,
+              (
+                gate.total_tasks > 0
+                AND gate.completion_evidence_passed
+                AND NOT EXISTS (
+                  SELECT 1
+                    FROM issues issue
+                    JOIN issue_links link
+                      ON link.issue_id = issue.id AND link.deleted_at IS NULL
+                   WHERE issue.max_severity = ANY(ARRAY['high','critical'])
+                     AND issue.status NOT IN ('verified','closed','wont_fix','duplicate','invalid')
+                     AND (
+                       (link.target_type = 'feature' AND link.target_id = gate.feature_id)
+                       OR
+                       (link.target_type = 'task' AND EXISTS (
+                         SELECT 1 FROM feature_tasks feature_task
+                          WHERE feature_task.feature_id = gate.feature_id
+                            AND feature_task.task_id = link.target_id
+                            AND feature_task.deleted_at IS NULL
+                       ))
+                     )
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                    FROM issues issue
+                    JOIN issue_links link
+                      ON link.issue_id = issue.id AND link.deleted_at IS NULL
+                   WHERE link.target_type = 'feature' AND link.target_id = gate.feature_id
+                     AND link.relation_type = 'stage:acceptance'
+                     AND issue.status NOT IN ('verified','closed','wont_fix','duplicate','invalid')
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM conflicts conflict
+                   WHERE conflict.status = 'open'
+                     AND EXISTS (
+                       SELECT 1 FROM feature_tasks feature_task
+                        WHERE feature_task.feature_id = gate.feature_id
+                          AND feature_task.deleted_at IS NULL
+                          AND conflict.task_ids @> ARRAY[feature_task.task_id]
+                     )
+                )
+              ) AS allowed
+         FROM feature_task_gates gate
+        ORDER BY gate.feature_id`,
+      [projectId],
+    )
+  ).rows;
+  return new Map(rows.map((row) => [
+    String(row.feature_id),
+    {
+      allowed: row.allowed === true,
+      passedTasks: Number(row.passed_tasks),
+      totalTasks: Number(row.total_tasks),
+    },
+  ]));
 }
 
 /** Build the immutable, server-observed evidence payload for one visible workflow stage. */
@@ -748,22 +1031,43 @@ export async function evaluateFeatureStageEvidenceGate(
     const completionGates = objectArray(snapshot.completionGates);
     const issues = objectArray(snapshot.issues);
     const conflicts = objectArray(snapshot.conflicts);
+    const blockingHighCriticalIssues = issues.filter((item) => (
+      ['high', 'critical'].includes(String(item.maxSeverity ?? item.severity))
+      && !['verified', 'closed', 'wont_fix', 'duplicate', 'invalid'].includes(String(item.status))
+    ));
+    const blockedCompletionGates = completionGates.filter((item) => {
+      const gate = item.gate;
+      return !(gate && typeof gate === 'object' && !Array.isArray(gate)
+        && (gate as Record<string, unknown>).passed === true);
+    });
     checks.push(
       { code: 'tasks_present', passed: tasks.length > 0, details: { count: tasks.length } },
       {
         code: 'completion_evidence_passed',
-        passed: tasks.length > 0 && completionGates.length === tasks.length && completionGates.every((item) => {
-          const gate = item.gate;
-          return Boolean(gate && typeof gate === 'object' && !Array.isArray(gate)
-            && (gate as Record<string, unknown>).passed === true);
-        }),
+        passed: tasks.length > 0 && completionGates.length === tasks.length && blockedCompletionGates.length === 0,
+        details: {
+          tasks: blockedCompletionGates.map((item) => {
+            const gate = item.gate as Record<string, unknown> | undefined;
+            return {
+              taskId: item.taskId,
+              taskSeq: item.taskSeq,
+              missingConditions: Array.isArray(gate?.missingConditions) ? gate.missingConditions : [],
+            };
+          }),
+        },
       },
       {
         code: 'high_critical_issues_settled',
-        passed: !issues.some((item) => (
-          ['high', 'critical'].includes(String(item.severity))
-          && !['verified', 'closed', 'wont_fix', 'duplicate', 'invalid'].includes(String(item.status))
-        )),
+        passed: blockingHighCriticalIssues.length === 0,
+        details: {
+          issues: blockingHighCriticalIssues.map((item) => ({
+            issueId: item.issueId,
+            issueSeq: item.issueSeq,
+            status: item.status,
+            severity: item.severity,
+            maxSeverity: item.maxSeverity ?? item.severity,
+          })),
+        },
       },
       { code: 'conflicts_resolved', passed: conflicts.length === 0, details: { conflicts } },
     );

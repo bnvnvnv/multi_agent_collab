@@ -277,9 +277,17 @@ export function getRequirement(id: string): Promise<Requirement> {
 
 export function listTasks(
   projectId: string,
-  filters: { featureId?: string; requirementId?: string; status?: string } = {},
+  filters: {
+    featureId?: string;
+    requirementId?: string;
+    status?: string;
+    page?: number;
+    pageSize?: number;
+  } = {},
 ): Promise<ListResponse<Task>> {
-  return request('/tasks', { query: { projectId, ...filters, pageSize: 100 } });
+  return request('/tasks', {
+    query: { projectId, ...filters, pageSize: filters.pageSize ?? 100 },
+  });
 }
 
 export function listFeatures(projectId: string, requirementId?: string): Promise<ListResponse<Feature>> {

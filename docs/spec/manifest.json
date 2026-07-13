@@ -52,17 +52,17 @@
     },
     {
       "path": "02_architecture/02_DOMAIN_MODEL.md",
-      "size_bytes": 7210,
+      "size_bytes": 7687,
       "type": "md"
     },
     {
       "path": "02_architecture/03_COLLABORATION_GRAPH.md",
-      "size_bytes": 8920,
+      "size_bytes": 13387,
       "type": "md"
     },
     {
       "path": "02_architecture/04_STATUS_MACHINES.md",
-      "size_bytes": 15881,
+      "size_bytes": 16636,
       "type": "md"
     },
     {
@@ -82,7 +82,7 @@
     },
     {
       "path": "02_architecture/08_REALTIME_COLLABORATION_DESIGN.md",
-      "size_bytes": 15590,
+      "size_bytes": 16166,
       "type": "md"
     },
     {
@@ -107,22 +107,22 @@
     },
     {
       "path": "03_backend/02_DATABASE_DESIGN.md",
-      "size_bytes": 3741,
+      "size_bytes": 4900,
       "type": "md"
     },
     {
       "path": "03_backend/03_DATABASE_SCHEMA.sql",
-      "size_bytes": 32315,
+      "size_bytes": 32441,
       "type": "sql"
     },
     {
       "path": "03_backend/04_API_DESIGN.md",
-      "size_bytes": 20219,
+      "size_bytes": 23705,
       "type": "md"
     },
     {
       "path": "03_backend/05_OPENAPI.yaml",
-      "size_bytes": 317983,
+      "size_bytes": 319369,
       "type": "yaml"
     },
     {
@@ -132,7 +132,7 @@
     },
     {
       "path": "03_backend/07_STATE_TRANSITION_RULES.md",
-      "size_bytes": 21355,
+      "size_bytes": 22961,
       "type": "md"
     },
     {
@@ -152,27 +152,27 @@
     },
     {
       "path": "04_frontend/01_FRONTEND_UX_SPEC.md",
-      "size_bytes": 11766,
+      "size_bytes": 14988,
       "type": "md"
     },
     {
       "path": "04_frontend/02_CANVAS_INTERACTION_SPEC.md",
-      "size_bytes": 10948,
+      "size_bytes": 15226,
       "type": "md"
     },
     {
       "path": "04_frontend/03_NODE_VISUAL_SPEC.md",
-      "size_bytes": 10543,
+      "size_bytes": 11425,
       "type": "md"
     },
     {
       "path": "04_frontend/04_FRONTEND_COMPONENTS.md",
-      "size_bytes": 6813,
+      "size_bytes": 8985,
       "type": "md"
     },
     {
       "path": "04_frontend/05_UI_DESIGN_SYSTEM.md",
-      "size_bytes": 13725,
+      "size_bytes": 16533,
       "type": "md"
     },
     {
@@ -247,12 +247,12 @@
     },
     {
       "path": "07_testing_acceptance/01_TEST_STRATEGY.md",
-      "size_bytes": 3473,
+      "size_bytes": 3753,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/02_ACCEPTANCE_CRITERIA.md",
-      "size_bytes": 6384,
+      "size_bytes": 8573,
       "type": "md"
     },
     {
@@ -262,12 +262,12 @@
     },
     {
       "path": "07_testing_acceptance/04_API_TEST_CASES.md",
-      "size_bytes": 4478,
+      "size_bytes": 5629,
       "type": "md"
     },
     {
       "path": "07_testing_acceptance/05_ENGINEERING_ACCEPTANCE_CHECKLIST.md",
-      "size_bytes": 3844,
+      "size_bytes": 5359,
       "type": "md"
     },
     {

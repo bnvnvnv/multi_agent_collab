@@ -14,6 +14,8 @@ import type {
   CanvasWorkflowPhase,
   CanvasWorkflowWorker,
 } from '../../api/types';
+import type { DrawerTarget } from '../../state/canvas';
+import { featureReviewStageForPhase } from '../../utils/stageReview';
 import type { AvatarRole } from '../AgentAvatar/AgentAvatar';
 
 /** 节点 data（type alias 以满足 React Flow 对 Record<string, unknown> 的约束） */
@@ -37,6 +39,8 @@ export type EntityNodeData = {
   metrics?: CanvasWorkflowMetric[];
   workers?: CanvasWorkflowWorker[];
   context?: Record<string, unknown>;
+  /** 当前选中功能点的同分支节点，复用选中描边但不改变真实选中对象。 */
+  branchRelated?: boolean;
   /** 红色脉冲名额（页面内最多 3 处，防"圣诞树"） */
   pulse?: boolean;
 };
@@ -50,7 +54,7 @@ const ENTITY_LABELS: Record<string, string> = {
   changeset: '变更集', change_set: '变更集', test_case: '测试用例', testcase: '测试用例',
   test_run: '测试执行', testrun: '测试执行', review: '评审', issue: '问题',
   change_request: '变更请求', changerequest: '变更请求', decision: '决策',
-  design_phase: '方案设计', development_phase: '编码实现',
+  development_phase: '编码实现',
   verification_phase: '测试用例', acceptance_phase: '完整验收',
 };
 
@@ -62,7 +66,7 @@ export function entityLabel(entityType: string): string {
 export function avatarRoleFor(entityType: string): AvatarRole {
   const t = (entityType ?? '').toLowerCase();
   if (t.startsWith('test') || t === 'verification_phase') return 'test';
-  if (t === 'review' || t === 'acceptance_phase' || t === 'design_phase') return 'review';
+  if (t === 'review' || t === 'acceptance_phase') return 'review';
   return 'dev';
 }
 
@@ -71,7 +75,6 @@ export function nodeSize(entityType: string): { width: number; height: number } 
   switch ((entityType ?? '').toLowerCase()) {
     case 'requirement':
     case 'feature':
-    case 'design_phase':
     case 'acceptance_phase':
       return { width: 240, height: 272 };
     case 'development_phase':
@@ -84,6 +87,10 @@ export function nodeSize(entityType: string): { width: number; height: number } 
 
 /** Synthetic 阶段节点只是一层投影，交互必须落到它指向的事实实体。 */
 export function detailTargetFor(data: EntityNodeData): CanvasDetailTarget {
+  // 产品阶段节点始终展开所属功能点，而不是任选一个底层 Agent 工作项。
+  if (data.phase && data.phase !== 'requirement') {
+    return { entityType: 'feature', entityId: data.entityId };
+  }
   const target = data.detailTarget ?? data.workflow?.detailTarget;
   if (target?.entityType?.trim() && target.entityId?.trim()) {
     return {
@@ -96,6 +103,20 @@ export function detailTargetFor(data: EntityNodeData): CanvasDetailTarget {
     entityType: data.entityType,
     entityId: data.entityId,
     ...(data.taskId ? { taskId: data.taskId } : {}),
+  };
+}
+
+/** 鼠标与键盘共用同一 Drawer 上下文，避免阶段节点交互路径分叉。 */
+export function drawerTargetFor(data: EntityNodeData): DrawerTarget {
+  const target = detailTargetFor(data);
+  const reviewStage = featureReviewStageForPhase(data.phase);
+  const designGates = data.phase === 'requirement' ? data.workflow?.designGates : undefined;
+  return {
+    ...target,
+    label: data.label,
+    status: data.status,
+    ...(reviewStage ? { featureId: data.entityId, reviewStage } : {}),
+    ...(designGates ? { designGates } : {}),
   };
 }
 

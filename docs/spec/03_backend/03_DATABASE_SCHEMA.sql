@@ -1,5 +1,5 @@
 -- PostgreSQL reference schema for Multi-Agent Collaboration System
--- Version: v0.2
+-- Version: v0.3
 -- Note: This is a reference schema. Production implementation may split migrations.
 -- 外键删除策略说明：主表（requirements/features/design_docs/contracts/tasks 等）一律软删除
 -- （置 deleted_at），关联表跟随软删除；因此 FK 不使用 ON DELETE CASCADE，
@@ -688,6 +688,7 @@ CREATE TABLE canvas_nodes (
     entity_id UUID NOT NULL,
     x NUMERIC NOT NULL DEFAULT 0,
     y NUMERIC NOT NULL DEFAULT 0,
+    position_locked BOOLEAN NOT NULL DEFAULT false, -- PATCH/保存布局后锁定；常规投影刷新只重排 false 节点
     width NUMERIC NOT NULL DEFAULT 320,
     height NUMERIC NOT NULL DEFAULT 180,
     collapsed BOOLEAN NOT NULL DEFAULT true,

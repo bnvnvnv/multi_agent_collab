@@ -44,6 +44,16 @@ describe('getFeatureStageReviewSummary', () => {
         approvedReviewRoundId: 'round-2',
         blockers: [],
       },
+      evidenceGate: {
+        featureId: 'feature-a',
+        stage: 'verification',
+        allowed: true,
+        checks: [
+          { code: 'required_test_cases_present', passed: true },
+          { code: 'latest_test_runs_passed', passed: true },
+        ],
+        blockers: [],
+      },
     };
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

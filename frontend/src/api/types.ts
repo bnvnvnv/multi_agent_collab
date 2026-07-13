@@ -219,12 +219,17 @@ export type EntityDetail = BaseDoc & {
 export type CanvasWorkflowPhase =
   | 'requirement'
   | 'feature'
-  | 'design'
   | 'development'
   | 'verification'
   | 'acceptance';
 
-export type FeatureReviewStage = Exclude<CanvasWorkflowPhase, 'requirement'>;
+/** Domain review stages include design even though design is folded into the requirement canvas node. */
+export type FeatureReviewStage =
+  | 'feature'
+  | 'design'
+  | 'development'
+  | 'verification'
+  | 'acceptance';
 
 export interface FeatureStageReviewInvalidReason {
   code: string;
@@ -279,11 +284,26 @@ export interface FeatureStageGate {
   blockers: FeatureStageGateBlocker[];
 }
 
+export interface FeatureStageEvidenceCheck {
+  code: string;
+  passed: boolean;
+  details?: Record<string, unknown>;
+}
+
+export interface FeatureStageEvidenceGate {
+  featureId: string;
+  stage: FeatureReviewStage;
+  allowed: boolean;
+  checks: FeatureStageEvidenceCheck[];
+  blockers: FeatureStageGateBlocker[];
+}
+
 export interface FeatureStageReviewSummaryResponse {
   featureId: string;
   stage: FeatureReviewStage;
   review: FeatureStageReviewSummary;
   entryGate: FeatureStageGate;
+  evidenceGate: FeatureStageEvidenceGate;
 }
 
 export interface FeatureStageReviewContributor {
@@ -331,6 +351,17 @@ export interface CanvasWorkflowWorker {
   state: 'idle' | 'busy' | 'error' | 'celebrate';
 }
 
+export interface CanvasDesignGateSummary {
+  featureId: string;
+  featureSeq: number | null;
+  featureTitle: string;
+  status: string;
+  review: CanvasReviewSummary;
+  designs: number;
+  contracts: number;
+  issues?: Array<{ id: string; seq?: number | null; severity: string; status: string | null }>;
+}
+
 export interface CanvasWorkflowData {
   phase: CanvasWorkflowPhase;
   phaseLabel: string;
@@ -339,6 +370,10 @@ export interface CanvasWorkflowData {
   metrics: CanvasWorkflowMetric[];
   workers: CanvasWorkflowWorker[];
   issues?: Array<{ id: string; seq?: number | null; severity: string; status: string | null }>;
+  /** Per-feature design truth folded into the single requirement/planning node. */
+  designGates?: CanvasDesignGateSummary[];
+  /** The hidden design predecessor for a visible development node. */
+  designReview?: CanvasReviewSummary;
 }
 
 /** 画布节点（GET /canvas 返回形状，UI 设计系统后端富化字段见 canvas.controller enrich） */

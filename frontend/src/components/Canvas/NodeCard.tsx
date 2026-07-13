@@ -1,24 +1,23 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useContext, useEffect, useRef, useState } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import { CircleAlert, ShieldCheck } from 'lucide-react';
 import type { CanvasWorkflowPhase, CanvasWorkflowWorker } from '../../api/types';
-import { useCanvasStore } from '../../state/canvas';
-import { aggregatedTone, avatarStateFor, statusLabel, statusTone } from '../../utils/status';
-import { featureReviewStageForPhase, stageReviewPresentation } from '../../utils/stageReview';
+import { aggregatedTone, avatarStateFor, STATUS_TEXT_COLORS, statusLabel, statusTone } from '../../utils/status';
+import { stageReviewPresentation } from '../../utils/stageReview';
 import EntityIcon from '../EntityIcon';
 import { PrioBadge, RefBadge } from '../RefBadge';
 import StatusBadge from '../StatusBadge/StatusBadge';
 import { entityRef } from '../../utils/refs';
 import OfficeWorkstation, { workerPresentationState } from './OfficeWorkstation';
-import { detailTargetFor, entityLabel, type EntityFlowNode } from './canvasMapping';
+import { CanvasNodeActivationContext, isCanvasNodeActivationKey } from './canvasActivation';
+import { entityLabel, type EntityFlowNode } from './canvasMapping';
 
 const PHASE_STEP: Record<CanvasWorkflowPhase, string> = {
   requirement: '01',
   feature: '02',
-  design: '03',
-  development: '04',
-  verification: '05',
-  acceptance: '06',
+  development: '03',
+  verification: '04',
+  acceptance: '05',
 };
 
 function borderClass(status: string | undefined): string {
@@ -67,9 +66,7 @@ function fallbackWorker(
     ? 'test'
     : phase === 'acceptance'
       ? 'review'
-      : phase === 'design'
-        ? 'design'
-        : phase === 'requirement' || phase === 'feature'
+      : phase === 'requirement' || phase === 'feature'
           ? 'analyst'
           : 'dev';
   return { agentId: null, name: '等待 Agent', role, state };
@@ -101,6 +98,14 @@ export function WorkflowNodeBody({
     .slice(0, 3)
     .map((worker) => ({ ...worker, state: workerPresentationState(worker.state, celebrating) }));
   const reviewStatus = review?.latestStatus ?? null;
+  const designGates = data.workflow?.designGates ?? [];
+  const approvedDesignGates = designGates.filter((gate) => (
+    gate.review.effectiveStatus === 'approved' && gate.review.isCurrent === true
+  )).length;
+  const designReviewTruth = data.workflow?.designReview
+    ? stageReviewPresentation(data.workflow.designReview)
+    : null;
+  const designReviewTone = statusTone(designReviewTruth?.status);
   const reviewTruth = phase === 'requirement'
     ? { status: reviewStatus, validity: 'current' as const, title: '需求当前评审结论' }
     : stageReviewPresentation(review);
@@ -108,9 +113,12 @@ export function WorkflowNodeBody({
   const displayStatus = reviewTruth.validity === 'stale' || reviewTruth.validity === 'unknown'
     ? reviewTruth.status
     : status;
-  const reviewTitle = reviewStatus && reviewTruth.validity !== 'current'
+  const baseReviewTitle = reviewStatus && reviewTruth.validity !== 'current'
     ? `历史结论：${statusLabel(reviewStatus)}。${reviewTruth.title}`
     : reviewTruth.title;
+  const reviewTitle = phase === 'requirement' && designGates.length > 0
+    ? `${baseReviewTitle}；方案评审通过 ${approvedDesignGates}/${designGates.length}`
+    : baseReviewTitle;
   const issueTitle = issues
     .map((issue) => entityRef('issue', issue.seq) ?? issue.id)
     .join('、');
@@ -139,6 +147,28 @@ export function WorkflowNodeBody({
         {review?.latestRound != null && <span className="num">第 {review.latestRound} 轮</span>}
         {reviewTruth.status && (
           <span className="gnode__review-status" data-tone={reviewTone}>{statusLabel(reviewTruth.status)}</span>
+        )}
+        {phase === 'requirement' && designGates.length > 0 && (
+          <span
+            className="gnode__gate"
+            style={{
+              flex: 'none',
+              marginLeft: 'auto',
+              color: STATUS_TEXT_COLORS[approvedDesignGates === designGates.length ? 'green' : 'gray'],
+              fontWeight: 650,
+            }}
+          >
+            方案 <span className="num">{approvedDesignGates}/{designGates.length}</span>
+          </span>
+        )}
+        {phase === 'development' && designReviewTruth && (
+          <span
+            className="gnode__gate"
+            style={{ flex: 'none', marginLeft: 'auto', color: STATUS_TEXT_COLORS[designReviewTone], fontWeight: 650 }}
+            title={`前置方案 Gate：${designReviewTruth.title}`}
+          >
+            方案 {statusLabel(designReviewTruth.status)}
+          </span>
         )}
         {issues.length > 0 && (
           <span className="gnode__issue-count" title={issueTitle}>
@@ -213,9 +243,9 @@ function LegacyNodeBody({ data }: { data: EntityFlowNode['data'] }) {
   );
 }
 
-function NodeCardInner({ data, selected }: NodeProps<EntityFlowNode>) {
-  const { entityType, entityId, label, status, pulse } = data;
-  const openDrawer = useCanvasStore((s) => s.openDrawer);
+function NodeCardInner({ id, data, selected }: NodeProps<EntityFlowNode>) {
+  const { entityType, entityId, label, status, pulse, branchRelated } = data;
+  const activateNode = useContext(CanvasNodeActivationContext);
   const [celebrating, setCelebrating] = useState(false);
   const [doneFlash, setDoneFlash] = useState(false);
   const prevStatusRef = useRef(status);
@@ -252,15 +282,13 @@ function NodeCardInner({ data, selected }: NodeProps<EntityFlowNode>) {
   const displayStatus = reviewTruth.validity === 'stale' || reviewTruth.validity === 'unknown'
     ? reviewTruth.status ?? status
     : status;
-  const target = detailTargetFor(data);
-  const reviewStage = featureReviewStageForPhase(data.phase);
   const classes = [
     'gnode',
     `gnode--${tier}`,
     borderClass(displayStatus),
     pulse ? 'is-pulse' : '',
     doneFlash ? 'is-done-flash' : '',
-    selected ? 'is-selected' : '',
+    selected || branchRelated ? 'is-selected' : '',
   ].filter(Boolean).join(' ');
 
   return (
@@ -272,14 +300,10 @@ function NodeCardInner({ data, selected }: NodeProps<EntityFlowNode>) {
       role="button"
       aria-label={`${data.phaseLabel ?? entityLabel(entityType)}：${label}`}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
+        if (isCanvasNodeActivationKey(event.key)) {
           event.preventDefault();
-          openDrawer({
-            ...target,
-            label,
-            status,
-            ...(reviewStage ? { featureId: entityId, reviewStage } : {}),
-          }, 'view');
+          event.stopPropagation();
+          activateNode?.({ id, data }, 'view');
         }
       }}
     >

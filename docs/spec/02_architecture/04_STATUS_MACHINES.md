@@ -1,6 +1,6 @@
 # 状态机设计
 
-版本：v0.2
+版本：v0.3
 
 > 本文件是全系统状态枚举的唯一真源。其他文档（产品需求、领域模型、API、前端视觉规范等）引用状态时，必须与本文件保持一致。
 
@@ -479,19 +479,30 @@ created
 created -> rejected
 ```
 
+### 10.1 主画布 Feature Stage 派生状态
+
+以下是 Canvas 投影状态，不替代 Feature/Task 的 canonical 状态机。对可见的功能点、编码、测试、验收
+节点，只有 Review `effectiveStatus=approved && isCurrent=true` 才派生 `done`；Evidence Gate 已齐全但
+尚未当前批准时为 `ready`，最新轮次 open 时为 `reviewing`，stale 时为 `context_stale`，打回/拒绝保持
+`changes_requested`/`rejected`。每个阶段只读取自身证据和 Review 真值，下游 done/passed/approved 不得
+回染上游节点。
+
 ## 11. 状态颜色映射
 
 ### 类别映射
 
 | 状态类别 | 颜色 |
 |---|---|
-| draft / ready / 终止类（archived、deprecated、superseded 等） | 灰色 |
+| draft / Task ready / 终止类（archived、deprecated、superseded 等） | 灰色 |
 | reviewing / pending / 等待类 | 蓝色 |
 | in_progress / testing / 执行类 | 黄色 |
 | passed / approved / done | 绿色 |
 | changes_requested / test_failed / review_failed / problem / open（Issue）/ failed 类 | 红色 |
 | context_stale / blocked / conflict / risk / change_pending | 橙色 |
 | cross_requirement / shared | 紫色 |
+
+Canvas Feature Stage 的 `ready` 表示“证据齐全、等待当前评审”，产品投影使用黄色待处理语义；它不同于
+可领取 Task 的 canonical `ready` 灰色状态。
 
 ### 逐状态映射
 

@@ -2,10 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { startEmbeddedPostgres } from './embedded.js';
 import { runMigrations } from './migrate.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const databaseName = `collab_migrate_${process.pid}_${randomUUID().slice(0, 8)}`;
 const pools = new Set<pg.Pool>();
@@ -178,5 +181,32 @@ describe('runMigrations', () => {
     await expect(runMigrations(retryPool, { migrationsDir })).resolves.toEqual(['001_retry.sql']);
     const retried = await retryPool.query('SELECT id FROM retry_probe');
     expect(retried.rows).toEqual([{ id: 1 }]);
+  });
+
+  it('backfills the canvas position lock only for coordinates changed before migration 041', async () => {
+    await writeMigration('001_canvas.sql', `
+      CREATE TABLE canvas_nodes (
+        id UUID PRIMARY KEY,
+        created_at TIMESTAMPTZ NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+      );
+      INSERT INTO canvas_nodes(id, created_at, updated_at) VALUES
+        ('00000000-0000-0000-0000-000000000001', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+        ('00000000-0000-0000-0000-000000000002', '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z');
+    `);
+    const pool = createPool();
+    await runMigrations(pool, { migrationsDir });
+    const positionLockMigration = await fs.readFile(
+      path.resolve(__dirname, '../../migrations/041_canvas_position_lock.sql'),
+      'utf8',
+    );
+    await writeMigration('041_canvas_position_lock.sql', positionLockMigration);
+
+    await expect(runMigrations(pool, { migrationsDir })).resolves.toEqual(['041_canvas_position_lock.sql']);
+    const rows = await pool.query('SELECT id, position_locked FROM canvas_nodes ORDER BY id');
+    expect(rows.rows).toEqual([
+      { id: '00000000-0000-0000-0000-000000000001', position_locked: false },
+      { id: '00000000-0000-0000-0000-000000000002', position_locked: true },
+    ]);
   });
 });

@@ -1,6 +1,6 @@
 # UI 设计系统
 
-版本：v0.4
+版本：v0.6
 状态：正式实现规范
 更新日期：2026-07-12
 
@@ -18,7 +18,7 @@
 ## 2. 核心设计原则
 
 1. **事实优先**：阶段、阻塞原因、责任主体、评审结论和证据比装饰更醒目。
-2. **流程固定**：主画布始终是“需求提出 -> 功能点 -> 方案设计 -> 编码实现 -> 测试用例 -> 完整验收”。
+2. **流程固定**：主画布始终是“需求与方案设计 -> 功能点 -> 编码实现 -> 测试用例 -> 完整验收”。
 3. **对象不混淆**：功能点是需求拆分结果；Agent 工作项是可领取执行单元，两者不能都叫“任务”。
 4. **原位闭环**：评审、失败和打回更新原阶段节点，历史进入详情，不复制节点。
 5. **三通道状态**：重要状态同时使用颜色、文字和形状/图标，不能只依赖颜色。
@@ -32,6 +32,8 @@
 - 需求拆分对象统一称“功能点”，禁止在主面板将其写作“开发任务”；
 - `TaskContract` 在详情和审计视图可称“Agent 工作项”或“任务契约”，并保留 `TASK-n` 短编号；
 - “测试用例”是主流程阶段标题，节点内部可包含多条 TestCase 与多次 TestRun；
+- 方案设计是 Feature 的底层事实与 Gate，在“需求与方案设计”根节点聚合展示，不使用独立
+  `design_phase` 可见节点；
 - 评审失败统一使用“第 N 轮打回/需修改”，不能出现“生成返工节点”等误导文案；
 - 状态、工种和命令文案来自单一映射，页面不得自行翻译。
 
@@ -69,7 +71,12 @@
 画布使用近白/冷灰地面、低对比度网格、功能点泳道和走道留白建立公司办公室感。阶段节点像一排
 真实工位，但仍是可扫描的工程面板：
 
-- 需求节点位于最左，功能点各占一条横向六阶段泳道；
+- “需求与方案设计”根节点位于最左并垂直居中，随后每个功能点各占一条横向四节点分支；
+- 每条分支严格为“功能点 -> 编码实现 -> 测试用例 -> 完整验收”，四个节点共享行基线且不跨
+  功能点复用；
+- 未经用户移动的节点随新增 Feature 自动重排，根节点按全部分支垂直居中；项目总览多个 Requirement
+  根节点按稳定键维持至少一个泳道节距，理想中点相同也不得重叠。已拖拽或保存布局的节点保持锁定，
+  实时投影刷新不得移动；
 - 每个阶段节点内含评审摘要、证据计数和一至三个完整迷你工位；
 - 每个工位包含坐着的 Q 版人物、电脑、键盘、桌子和椅子；
 - 不使用独立头像、漂浮人物、圆形人头或“人物图标 + PC 图标”替代工位；
@@ -80,6 +87,11 @@
 
 - 固定页签为概览、Agent 工作项、对抗评审、证据、问题、时间线；
 - 阶段投影节点按 `detailTarget` 打开事实对象，不编辑合成阶段本身；
+- Requirement Drawer 逐 Feature 展示 Design Gate 和真实 design Review 入口；功能点及后三个阶段统一
+  打开 Feature 聚合详情，列出全部 Agent 工作项和证据，再由用户选择具体 Task 下钻；
+- Feature Agent 工作项使用服务端分页，明确显示“已加载 X / 共 Y”、加载更多、错误与重试；当前页不完整
+  时不得假装全量或用于本地推导阶段状态；
+- 禁止用首个 Task 代表整个阶段，也不能把一个 Task 的失败或通过详情伪装为 Feature 全量证据；
 - 文档编辑、版本、软锁协作者、Contract Baseline、Issue 验证和完成依据结构化呈现；
 - 桌面抽屉不抢占整个画布；移动端使用全屏抽屉；
 - 打开时焦点落在关闭按钮，Escape 关闭并归还触发元素，Modal 约束 Tab 焦点。
@@ -193,7 +205,10 @@ acceptance 摘要 current/approved 后才展示逐 Task 最终完成工作，禁
 
 - 所有表单控件有 label；列表选择使用正确的 listbox/option 或原生语义；
 - 搜索键盘 active option 自动滚入视口；
-- 节点可聚焦，Enter/Space 打开详情，焦点样式不覆盖状态；
+- 节点可聚焦，Enter/Space 复用鼠标单击的 activation handler 打开同一详情并保留完整 Feature 分支，
+  焦点样式不覆盖状态；
+- 分支聚焦使用描边或结构高亮；状态筛选使用保持文字对比度的去色/结构表达，禁止 ancestor opacity
+  让非目标节点文本低于 WCAG 对比度；
 - 工位具有包含 Agent 名称、工种和状态的可访问名称；装饰部件对读屏隐藏；
 - 1280x800 与 390x844 不得出现文本逐字换行、控件重叠或页面级横向溢出；
 - 发布门禁要求 axe serious/critical violation 为 0。
@@ -202,6 +217,8 @@ acceptance 摘要 current/approved 后才展示逐 Task 最终完成工作，禁
 
 - `work-queue` 提供统一 Agent 工种队列与原子 `claim-next`，前端不本地推导可领取状态；
 - 阶段 `status`、`aggregatedStatus`、`review`、`metrics`、`workers` 和 `issues` 来自服务端投影；
+- 功能点、编码、测试和验收只在 `effectiveStatus=approved && isCurrent=true` 时完成；证据齐全未评审为
+  `ready`，open 为 `reviewing`，stale/打回 fail closed，且任何下游状态都不得回染当前节点；
 - 投影节点通过 `detailTarget` 指向事实对象，前端不得对 synthetic phase 执行 CRUD；
 - 问题标记来自结构化 `issue_links` 与可信证据，不从状态字符串猜原因；
 - 完成对象只能用 workflow command 重新打开，旧证据按服务端规则 supersede；
@@ -215,10 +232,21 @@ acceptance 摘要 current/approved 后才展示逐 Task 最终完成工作，禁
 1. Frontend unit、typecheck 和 production build 通过。
 2. Vite manifest 中业务路由保持动态入口，ELK 保持独立 Web Worker，bundle budget 通过。
 3. Planning、Collaboration、Canvas Scale 和 UI Quality Playwright 场景串行通过。
-4. 主流程严格为六阶段；每功能点只有一个测试用例和完整验收节点。
+4. 主流程严格为五个可见阶段；N 个功能点必须得到 `1 + 4N` 个节点和 `4N` 条 `workflow_next`，且每个
+   功能点只有一个编码、测试和验收节点，不得出现 `design_phase`。
 5. 新增 TestCase、TestRun、Review、Issue 或 ChangeSet 不增加主流程节点数。
 6. 多轮评审和打回更新原节点轮次、状态与原因，节点坐标和身份保持不变。
 7. 1280x800、1440x900 和 390x844 截图经人工复核，Canvas 非空且无重叠/溢出。
 8. 截图可清楚辨认每个工位的人物坐姿、电脑、键盘、桌面和椅子；单头像实现直接判定失败。
 9. idle/busy/error/celebrate 四态、完成态动作与持久反馈分离、reduced motion 和离屏暂停均有自动化验证。
 10. axe serious/critical 为 0，键盘与焦点流程通过。
+11. 阶段真值覆盖 ready/open/stale/打回/current-approved，并验证下游 done/approved 不把上游节点改绿。
+12. Requirement Drawer 可逐 Feature 进入真实 design Review；每个阶段 Drawer 完整列出 Feature 的全部
+    Agent 工作项和证据，不选择首个 Task。
+13. 新增 Feature 后未锁定节点自动形成对齐泳道且根节点居中；节点 PATCH 和保存布局建立位置锁，后续
+    投影刷新保留锁定坐标。
+14. 分支选中态和任一非“全部”筛选态分别执行 axe，serious/critical 均为 0。
+15. 项目总览多个 Requirement 的理想根中点相同或分支交叉时，根节点仍稳定间隔至少一个泳道节距；
+    重复物化无坐标抖动。
+16. 鼠标、Enter 和 Space 激活 Feature 得到相同 Drawer、阶段轨道和完整分支高亮；Agent 工作项超过一页
+    时显示准确 X/Y、可继续加载、跨页无重复且阶段 Gate 不受局部分页影响。

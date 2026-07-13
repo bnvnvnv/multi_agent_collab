@@ -1,8 +1,8 @@
 # 当前工程验收报告
 
-版本：可信控制面改造计划<br>
-状态：Phase 0-5 仓库级验收通过<br>
-更新日期：2026-07-12
+版本：Phase 16 五阶段层级画布收口<br>
+状态：Phase 0-5 全功能基线与五阶段主画布改造通过<br>
+更新日期：2026-07-13
 
 ## 结论
 
@@ -11,8 +11,46 @@
 - [ ] 不通过
 
 旧报告把 API 元数据测试、模拟测试环境和未经过浏览器的前端能力判定为通过，已废弃。
-本报告只记录本轮 Phase 0-5 改造后实际执行过的验证；当前结论表示仓库实现和发布门禁通过，不替代
-正式环境的容量、TLS、Secret Manager、告警、备份调度和恢复值班验收。
+本轮已在同一工作区重新执行 Backend、Frontend、API E2E、Browser、Skill、OpenAPI、文档、迁移、
+加密备份恢复和生产核对。“需求与方案设计 -> 功能点 -> 编码实现 -> 测试用例 -> 完整验收”层级拓扑
+及其多轮对抗评审、原节点打回、当前证据口径和位置锁均通过。该结论仍不替代正式环境的容量、Secret
+Manager、告警、备份调度、PITR 和多副本恢复值班验收。
+
+## 当前拓扑变更
+
+- 每个 Requirement 只显示一个“需求与方案设计”根节点；
+- 每个 Requirement 可拆出 N 个 Feature，每个 Feature 与编码、测试、验收节点严格一对一；
+- 单需求可见节点数为 `1 + 4N`，`workflow_next` 边数为 `4N`；
+- `design` Stage、DesignDoc、Contract、Revision、ReviewRound 和 Gate 继续作为 canonical facts，并聚合
+  在根节点及编码前置 Gate 中；主画布不显示 `design_phase`；
+- 功能点、编码、测试和验收节点仅以 `effectiveStatus=approved && isCurrent=true` 为完成；证据齐全未评审
+  为 `ready`，open 为 `reviewing`，stale/打回原位 fail closed，且下游状态不得回染上游节点；
+- Requirement Drawer 必须逐 Feature 显示 Design Gate 和真实 design Review 入口；各阶段 Drawer 必须以
+  Feature 聚合全部 Agent 工作项/证据，禁止任意首个 Task 代表阶段；
+- 普通 Requirement Review Issue 只进入真实 Requirement 根节点，普通 DesignDoc/Contract Review Issue
+  只进入关联 Feature 的 design Gate；不得经 Task 聚合上下文广播到同需求其他 Feature；
+- Acceptance `ready` 逐 Task 重算完整 Completion Gate，并同时检查 Feature/Task high/critical Issue、
+  `stage:acceptance` Issue 和 Feature 下 open Conflict；Task done、历史回执或已加载分页子集均不能替代；
+- `canvas_nodes.position_locked` 区分自动与用户坐标：未锁定节点随新增 Feature 自动重排并保持根居中，
+  多 Requirement 根节点强制稳定泳道间距；PATCH/保存布局后锁定，常规投影刷新保留锁定坐标；
+- 鼠标和 Enter/Space 复用节点激活语义并保持完整 Feature 分支；Feature Agent 工作项分页显示准确 X/Y，
+  支持加载更多/重试且局部分页不参与 Gate；当前 `CANVAS_PROJECTION_VERSION=3`；
+- 下文标记为“上一版”的 6 节点、5 条边、六阶段截图和测试数字不得作为当前拓扑验收证据。
+
+### 本轮复验门禁
+
+- [x] 状态投影覆盖 ready/open/current-approved/stale/changes_requested/rejected，并对下游回染做负向测试；
+- [x] Requirement Design Gate 逐项入口和多 Task Feature 聚合 Drawer 通过单元与 Browser 验证；
+- [x] 当前非 superseded ChangeSet、active required TestCase 和当前 ChangeSet 最新 TestRun 与阶段 Gate 口径一致；
+- [x] Review/Test/CI/Stage Issue 精确留在原阶段，Design Issue 进入对应 Gate，不生成或污染其他节点；
+- [x] Requirement/DesignDoc/Contract 普通 Review Issue 按不可变 Review 目标精确归属，不经 Task 上下文扩散；
+- [x] Acceptance readiness 复用完整 Task Completion 口径并覆盖 Feature 级 Issue/Conflict，任一条件缺失均
+      fail closed；
+- [x] `041_canvas_position_lock.sql` 在新库与存量库完成迁移，验证 `updated_at > created_at` 的保守历史
+      视图回填，并让自动重排、根居中、PATCH/批量布局锁定和刷新保留分别通过数据库/API 测试；
+- [x] Backend、Frontend、API E2E、Browser、Skill、OpenAPI 和文档门禁完成同一工作区的全量回归；
+- [x] 多 Requirement 根节点稳定间距、鼠标/键盘 Feature 分支一致和 Agent 工作项分页完成专项回归；
+- [x] 生产迁移、健康检查、真实多 Feature 拓扑、桌面与 390px 截图完成发布后核对。
 
 ## 阶段状态
 
@@ -22,7 +60,7 @@
 | Phase 1 可信底座 | 通过 | 可信 Principal/RBAC、Human Session、审计、并发幂等、可靠事件、OpenAPI 146/146 |
 | Phase 2 工作流证据 | 通过 | 不可变 Revision、Review Round、Contract Baseline、集中 Gate |
 | Phase 3 外部证据 | 通过 | Git Verifier、可信 Runner、真实 TestEnv、Issue 验证闭环 |
-| Phase 4 产品闭环 | 通过 | 完整 Web 工作台、统一图谱投影、软锁、草稿恢复和三方合并 |
+| Phase 4 产品闭环 | 通过 | 完整 Web 工作台、五阶段层级投影、聚合 Drawer、软锁、草稿恢复和三方合并 |
 | Phase 5 发布硬化 | 通过 | 安全启动、HA/限流、可观测性、搜索/图谱规模、前端发布、灾备与 CI 总回归 |
 
 ## Phase 0 验收
@@ -234,16 +272,17 @@ GET /api/v1/livez  -> 200，0.002s
 8. CI 扩展为 Backend、OpenAPI/文档、Frontend、API E2E、Browser、Skill、Backup/Restore 和 Compose
    Smoke 八个并行 Job；文档 manifest/checksum 确定性生成并进入门禁。Skill 删除旧 direct-approve、
    可变 Contract 引用和伪造 Git 证据示例，补齐可信 Agent Identity、绑定 Key 和项目 Agent Role 客户端。
-9. 主画布收敛为固定六阶段：需求提出、功能点、方案设计、编码实现、测试用例、完整验收。TestCase、Review、
-   Issue、打回和 Agent assignment 均作为阶段节点内的事实、计数与状态展示，不再扩张为干扰主链路的节点。
+9. 上一版主画布曾收敛为“需求提出、功能点、方案设计、编码实现、测试用例、完整验收”六个可见阶段。
+   当前规范已将需求和方案设计合并为唯一根节点，并删除可见 `design_phase`；TestCase、Review、Issue、
+   打回和 Agent assignment 继续作为节点内事实、计数与状态展示，不扩张为干扰主链路的节点。
 10. Feature 是需求拆出的业务功能点；Task 是功能点下的开发工作项；Agent 领取的测试、阶段收口、验收和完成
    assignment 是执行工作。API、工作池、Skill、提示词和 UI 已统一这三层语义。
 11. Feature 的 feature/design/development/verification/acceptance 五个阶段都使用不可变证据快照和独立 Review
    Round。Human 抽屉支持首次提交、独立 Reviewer 通过/打回及后续轮次；历史批准失效时不再展示为当前通过。
-12. 六阶段节点使用完整 Q 版人物、椅子、电脑和桌面工位，并置于连续办公室窗格、隔断与会议区背景中；
-   idle/busy/error/celebrate 四态、桌面/移动可读缩放和 axe 对比度均进入自动化门禁。
+12. 五阶段节点继续使用完整 Q 版人物、椅子、电脑和桌面工位，并置于连续办公室窗格、隔断与会议区
+   背景中；idle/busy/error/celebrate 四态、桌面/移动可读缩放、分支选中与筛选状态的 axe 对比度均已复验。
 
-### 已执行的专项证据
+### 历史专项证据（五阶段主画布改造前）
 
 | 验证 | 结果 |
 |---|---|
@@ -258,10 +297,27 @@ GET /api/v1/livez  -> 200，0.002s
 | 空卷 Compose smoke | 通过；测试 project/volume/image 自动清理 |
 | 非空备份恢复脚本演练 | `BACKUP_RESTORE_SCRIPT_TEST_OK=1`；篡改拒绝、危险恢复门禁和临时数据库清理通过 |
 
-### 最终同版本总回归
+### 本轮五阶段同版本总回归
 
-应用、数据库、前端、Agent Skill 和运维门禁在对应实现冻结后执行。严格六阶段迁移后重新执行了 Backend、
-Frontend、API E2E、Browser、Skill、文档和 OpenAPI 门禁；浏览器场景按单 worker 串行执行：
+| 门禁 | 最终结果 |
+|---|---|
+| Backend 全量测试 | 50 files / 348 tests 通过；含层级投影负向回归、Issue 精确归属、Acceptance 完整 Gate、状态机、权限、幂等、限流、事件和迁移 |
+| TypeScript | Backend、Frontend、E2E typecheck 全部通过 |
+| OpenAPI | runtime / documented / operationIds = 165 / 165 / 165 |
+| API E2E | 9/9 scenarios 通过 |
+| Browser release suite | 5/5 通过；Planning、Collaboration、Canvas scale、1280 桌面和 390 移动 UI quality |
+| Frontend | 22 files / 92 tests、production build 和全部 bundle budget 通过 |
+| Bundle budget | 7 lazy routes；初始 JS gzip 127.2 KiB、最大异步 53.2 KiB、Worker 426.8 KiB、CSS 13.3 KiB |
+| Skill | Python unittest 111/111 通过 |
+| Canvas 专项 | Canvas 14/14、Graph 7/7、Task Gate 3/3；Issue 投影 4 files / 26 tests，通过 `1 + 4N`、current evidence、精确 Issue、完整 Gate、聚合 Drawer、分页、键盘分支和 position lock |
+| Backup / Restore | 生产 pre-041 加密备份完成恢复演练；document version errors=0、business link errors=0，临时库已清理 |
+| Compose / 生产 | 最终 Backend/Frontend 镜像构建、预算、滚动替换和健康等待通过；Readiness Head=`041_canvas_position_lock.sql` |
+| 文档与仓库 | manifest/checksum、Markdown 链接、OpenAPI 和 `git diff --check` 通过 |
+
+### 上一版历史总回归
+
+以下结果在上一版六阶段实现冻结后执行，浏览器场景按单 worker 串行。它们证明当时的发布基线，不代表
+当前五阶段拓扑的验收数字：
 
 | 门禁 | 最终结果 |
 |---|---|
@@ -289,7 +345,7 @@ Frontend、API E2E、Browser、Skill、文档和 OpenAPI 门禁；浏览器场�
 | 外部证据 | Git Verification、Trusted Runner、真实 TestEnv、Issue resolve/verify/close 证据约束已收口 | 隔离生产 Provider 权限和 Runner 密钥托管 |
 | HA 与稳定性 | PostgreSQL Presence/Outbox/lease/限流、SSE 补偿、readiness、优雅关闭和双实例限流已验证 | 发布拓扑的多副本故障演练与 SLO |
 | 规模与性能 | 服务端搜索、300-2,000 Canvas 窗口、固定批量投影、lazy route、Worker 和 bundle budget 已收口 | 发布环境容量/SLO 基线 |
-| 易用性、UI、移动与无障碍 | Planning/图谱/Drawer、Q 版状态、1280/390 响应式、焦点管理和 axe 已通过四场景浏览器回归 | 目标团队可用性走查 |
+| 易用性、UI、移动与无障碍 | Planning/图谱/Drawer、Q 版状态、1280/390 响应式、焦点管理和 axe 已通过五项浏览器回归 | 目标团队可用性走查 |
 | 运维与灾备 | 安全 Compose、内部 metrics、结构化脱敏日志、Manifest v2 和真实恢复演练已收口 | 定时备份/WAL、告警和值班演练落地 |
 
 原六份阶段性评审报告中的有效发现、方案和验证证据已归并到本报告及正式规范；这些临时报告已删除，
@@ -297,20 +353,25 @@ Frontend、API E2E、Browser、Skill、文档和 OpenAPI 门禁；浏览器场�
 
 ## 生产部署边界
 
-当前生产部署已运行 `040_canvas_projection_version.sql`。公开 `/api/v1/livez` 和 `/api/v1/readyz` 均已
-验证通过，Readiness 明确报告 database / migrations / workers 全部为 `ok`、pending migration 为 0。
-039 发布后的线上图谱核对曾发现：投影代码变更未改变缓存判定所使用的 project revision，旧 Canvas
-物化缓存因此未失效。040 增加独立 `projection_version`，与业务 `materialized_revision` 共同判定缓存；
-真实需求视图已自动重物化为 projection version 1，业务 revision 与物化 revision 同为 174。
+生产 `https://agents.gamejoy.life` 已运行最终 Backend/Frontend 镜像和
+`041_canvas_position_lock.sql`。公开 `/api/v1/livez`、`/api/v1/readyz`、`/api/v1/health` 及首页均通过；
+Readiness 明确报告 database / migrations / workers 全部为 `ok`、latestLocal=latestApplied=`041`、
+pending migration=0。生产切换前已创建加密备份
+`agents-gamejoy-life-pre041_20260712T160719Z_3280332.dump.age`，恢复演练的文档版本和业务关系错误均为 0。
 
-真实 E2E 需求线上核对为恰好 6 个流程节点、5 条 `workflow_next`，六个完成阶段均显示“已完成 / celebrate”；
-五个功能点阶段评审的 `latestReviewRoundId`、当前 approved 结论和 Runner Attestation 上下文投影均已验证。
-1440 桌面与 390 移动端逐阶段点击、无遮挡、无横向溢出和 axe serious/critical=0 均通过，并生成最终截图。
-试运行使用的 2 个 Runner、13 个 Agent Key 和 2 个 Runner Key 已通过正式 API 撤销，历史 CI/Attestation
-仍为 verified；临时 `/e2e-git` 已显式返回 404，本地 Runner 私钥、Agent Key 和隔离测试数据库已清理。
+专用生产 Requirement `74f39e0f-381f-4a58-88d8-95bf3e166efa` 包含 3 个 Feature。最终 API 核对为恰好
+13 个节点、12 条且仅有 `workflow_next` 的边：Requirement=1，Feature/Development/Verification/Acceptance
+各 3，`design_phase=0`。12 个端点元组严格组成三条互不串线的
+`Requirement -> Feature -> Development -> Verification -> Acceptance` 分支；Design Gate 顺序为
+`FEAT-1 -> FEAT-2 -> FEAT-3`，Canvas 已重物化为 `projection_version=3`，二次读取节点、坐标和边身份稳定。
 
-Phase 0-5 的仓库目标和自动化发布门禁已签发通过。该结论允许进入受控 staging 和真实团队试运行，
-但不表示任意环境可直接承载生产事实源。正式上线前仍必须：
+最终生产 Browser 在 1280 x 800 与 390 x 844 均确认 fit 后 13 个节点、碰撞=0、画布越界=0、页面横向
+溢出=0。Feature B 从编码到测试、验收始终保持同一分支；分支选中态和非全部筛选态 axe
+serious/critical=0。Requirement 深链真实 reload 后自动恢复 FEAT-1..3，FEAT-2 可进入真实
+`feature + design` Review。最终截图保存在宿主机 `/tmp/phase16-production-final`，不进入仓库制品。
+
+Phase 0-5 与本轮五阶段制品已通过仓库和当前单机生产核对，但这不表示任意环境可直接承载生产事实源。
+扩大正式生产负载前仍必须：
 
 1. 配置 TLS、可信代理、Secure Cookie、Secret Manager、最小权限 PostgreSQL 和隔离 TestEnv Worker；
 2. 落地 Prometheus 指标、告警路由、日志留存、容量压测与明确的 SLO；

@@ -545,7 +545,9 @@ taskRouter.get(
     }
     const total = (await getPool().query(`SELECT count(*)::int AS n FROM tasks t WHERE ${where}`, params)).rows[0].n;
     const rows = await getPool().query(
-      `SELECT t.* FROM tasks t WHERE ${where} ORDER BY t.created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      `SELECT t.* FROM tasks t WHERE ${where}
+       ORDER BY t.created_at DESC, t.id DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, p.pageSize, p.offset],
     );
     res.json(listResponse(rows.rows.map(toTask), total, p));

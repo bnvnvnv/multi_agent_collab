@@ -14,6 +14,9 @@ import {
 import {
   registerMember,
   prepareFeatureDesignApproved,
+  createRequirement,
+  approveRequirement,
+  createFeature,
   createTask,
   approveTask,
   submitChangeset,
@@ -53,6 +56,15 @@ interface CanvasNode {
   detailTarget?: { entityType: string; entityId: string; taskId?: string };
   metrics?: Array<{ key: string; label: string; value: number; total?: number }>;
   workers?: Array<{ agentId: string | null; name: string; role: string; state: string }>;
+  workflow?: {
+    designGates?: Array<{
+      featureId: string;
+      review: { effectiveStatus?: string | null; isCurrent?: boolean };
+      designs: number;
+      contracts: number;
+    }>;
+    designReview?: { effectiveStatus?: string | null; isCurrent?: boolean };
+  };
 }
 
 describe('GET /canvas（自动投影）', () => {
@@ -72,40 +84,52 @@ describe('GET /canvas（自动投影）', () => {
 
     const reqNode = nodes.find((n) => n.entityType === 'requirement' && n.entityId === requirementId);
     const featureNode = nodes.find((n) => n.entityType === 'feature' && n.entityId === featureId);
-    const designNode = nodes.find((n) => n.entityType === 'design_phase' && n.entityId === featureId);
     const developmentNode = nodes.find((n) => n.entityType === 'development_phase' && n.entityId === featureId);
     const verificationNode = nodes.find((n) => n.entityType === 'verification_phase' && n.entityId === featureId);
     const acceptanceNode = nodes.find((n) => n.entityType === 'acceptance_phase' && n.entityId === featureId);
     expect(reqNode).toBeTruthy();
     expect(featureNode).toBeTruthy();
-    expect(designNode).toBeTruthy();
+    expect(nodes.some((n) => n.entityType === 'design_phase')).toBe(false);
     expect(developmentNode).toBeTruthy();
     expect(verificationNode).toBeTruthy();
     expect(acceptanceNode).toBeTruthy();
     // 产品画布按需求和功能点阶段排列，Agent 工作项与证据聚合在阶段节点内。
     expect(typeof reqNode!.position.x).toBe('number');
+    expect(reqNode?.phaseLabel).toBe('需求与方案设计');
+    expect(reqNode?.workflow?.designGates).toEqual([
+      expect.objectContaining({
+        featureId,
+        featureTitle: 'canvas-功能点',
+        designs: 1,
+        contracts: 1,
+        review: expect.objectContaining({ effectiveStatus: 'approved', isCurrent: true }),
+      }),
+    ]);
     expect(featureNode!.position.x - reqNode!.position.x).toBe(330);
     expect(developmentNode!.position.x).toBeGreaterThan(featureNode!.position.x);
+    expect(developmentNode!.position.y).toBe(featureNode!.position.y);
+    expect(verificationNode!.position.y).toBe(featureNode!.position.y);
+    expect(acceptanceNode!.position.y).toBe(featureNode!.position.y);
     expect(developmentNode).toMatchObject({
       status: 'draft',
       aggregatedStatus: 'gray',
       label: 'canvas-功能点',
-      taskId,
+      taskId: null,
       phase: 'development',
       phaseLabel: '编码实现',
-      detailTarget: { entityType: 'task', entityId: taskId, taskId },
-      context: { projectId, entityType: 'development_phase', entityId: featureId, taskId },
+      detailTarget: { entityType: 'feature', entityId: featureId },
+      context: { projectId, entityType: 'development_phase', entityId: featureId },
     });
     expect(developmentNode!.metrics).toEqual(expect.arrayContaining([
       expect.objectContaining({ key: 'agentTasks', value: 1 }),
     ]));
+    expect(developmentNode?.workflow?.designReview).toMatchObject({ effectiveStatus: 'approved', isCurrent: true });
     expect(nodes.some((node) => node.entityType === 'task' || node.entityType === 'impact_area')).toBe(false);
     // 只保留清晰的主流程边，不把 Agent 工作项铺成业务节点。
     expect(
       edges.some((e) => e.relationType === 'workflow_next' && e.sourceNodeId === reqNode!.id && e.targetNodeId === featureNode!.id),
     ).toBe(true);
-    expect(edges.some((e) => e.relationType === 'workflow_next' && e.sourceNodeId === featureNode!.id && e.targetNodeId === designNode!.id)).toBe(true);
-    expect(edges.some((e) => e.relationType === 'workflow_next' && e.sourceNodeId === designNode!.id && e.targetNodeId === developmentNode!.id)).toBe(true);
+    expect(edges.some((e) => e.relationType === 'workflow_next' && e.sourceNodeId === featureNode!.id && e.targetNodeId === developmentNode!.id)).toBe(true);
     expect(edges.some((e) => e.relationType === 'workflow_next' && e.sourceNodeId === developmentNode!.id && e.targetNodeId === verificationNode!.id)).toBe(true);
     expect(edges.some((e) => e.relationType === 'workflow_next' && e.sourceNodeId === verificationNode!.id && e.targetNodeId === acceptanceNode!.id)).toBe(true);
 
@@ -130,11 +154,11 @@ describe('GET /canvas（自动投影）', () => {
     const filteredDevelopment = (filtered.body.nodes as CanvasNode[]).find(
       (node) => node.entityType === 'development_phase' && node.entityId === featureId,
     )!;
-    expect(filteredDevelopment.detailTarget).toMatchObject({ entityType: 'task', entityId: taskId });
+    expect(filteredDevelopment.detailTarget).toMatchObject({ entityType: 'feature', entityId: featureId });
     expect(filteredDevelopment.id).not.toBe(developmentNode!.id);
   });
 
-  it('投影算法版本变化会重算持久化视图，且不伪造业务图 revision 或移动节点', async () => {
+  it('布局语义版本变化会重算持久化视图、清除旧列坐标，且不伪造业务图 revision', async () => {
     const before = await request(app)
       .get('/api/v1/canvas')
       .query({ projectId, requirementId })
@@ -147,7 +171,8 @@ describe('GET /canvas（自动投影）', () => {
 
     await getPool().query(
       `UPDATE canvas_nodes
-          SET projection_data = jsonb_set(projection_data, '{workers}', $2::jsonb)
+          SET x = 9999, y = 8888,
+              projection_data = jsonb_set(projection_data, '{workers}', $2::jsonb)
         WHERE id = $1`,
       [
         featureNode.id,
@@ -170,7 +195,7 @@ describe('GET /canvas（自动投影）', () => {
     )!;
     expect(refreshedFeature.position).toEqual(featureNode.position);
     expect(refreshedFeature.workers).toEqual([
-      { agentId: null, name: '待领取', role: 'analyst', state: 'idle' },
+      { agentId: null, name: '已完成', role: 'analyst', state: 'celebrate' },
     ]);
     const view = (
       await getPool().query(
@@ -196,25 +221,25 @@ describe('GET /canvas（自动投影）', () => {
     expect(after.body.projectionRevision).toBeGreaterThan(before.body.projectionRevision);
     const nodes = after.body.nodes as CanvasNode[];
     const edges = after.body.edges as Array<{ sourceNodeId: string; targetNodeId: string; relationType: string }>;
-    // 一个需求和一个功能点生成：需求 + 功能点 + 设计/开发/测试/验收，共 6 个主流程节点。
-    expect(nodes.length).toBe(beforeNodes.length + 6);
+    // 一个需求和一个功能点生成：需求与方案 + 功能点 + 开发/测试/验收，共 5 个主流程节点。
+    expect(nodes.length).toBe(beforeNodes.length + 5);
     const newReqNode = nodes.find((n) => n.entityType === 'requirement' && n.entityId === requirement.id);
     const newFeatureNode = nodes.find((n) => n.entityType === 'feature' && n.entityId === feature.id);
     const newDevelopmentNode = nodes.find((n) => n.entityType === 'development_phase' && n.entityId === feature.id);
     expect(newReqNode).toBeTruthy();
     expect(newFeatureNode).toBeTruthy();
     expect(newDevelopmentNode).toMatchObject({
-      taskId: task.id,
-      detailTarget: { entityType: 'task', entityId: task.id, taskId: task.id },
+      taskId: null,
+      detailTarget: { entityType: 'feature', entityId: feature.id },
     });
-    expect(nodes.filter((node) => node.entityId === feature.id)).toHaveLength(5);
+    expect(nodes.filter((node) => node.entityId === feature.id)).toHaveLength(4);
     expect(
       edges.some((e) => e.sourceNodeId === newReqNode!.id && e.targetNodeId === newFeatureNode!.id),
     ).toBe(true);
     expect(
       edges.some((e) => e.sourceNodeId === newFeatureNode!.id && e.relationType === 'workflow_next'),
     ).toBe(true);
-    // 增量投影不得改动已有节点的坐标
+    // 新需求追加在后方时，已有分支的自动坐标保持稳定。
     const oldDevelopmentBefore = beforeNodes.find(
       (n) => n.entityType === 'development_phase' && n.entityId === featureId,
     )!;
@@ -222,6 +247,187 @@ describe('GET /canvas（自动投影）', () => {
       (n) => n.entityType === 'development_phase' && n.entityId === featureId,
     )!;
     expect(oldDevelopmentAfter.position).toEqual(oldDevelopmentBefore.position);
+  });
+
+  it('新视图将多个功能点及其开发/测试/验收排成同行分支，并让需求根节点垂直居中', async () => {
+    const rootId = randomUUID();
+    const featureIds = [randomUUID(), randomUUID()];
+    const makeNode = (type: string, id: string, sortKey: string): ProjectionNode => ({
+      id,
+      type,
+      label: `${type}-${id}`,
+      status: 'draft',
+      aggregatedStatus: 'gray',
+      taskId: null,
+      context: { projectId, entityType: type, entityId: id },
+      sortKey,
+      data: { id, status: 'draft' },
+    });
+    const nodes: ProjectionNode[] = [makeNode('requirement', rootId, '01:root')];
+    const edges: GraphProjection['edges'] = [];
+    for (const [index, featureId] of featureIds.entries()) {
+      const branch = ['feature', 'development_phase', 'verification_phase', 'acceptance_phase'];
+      for (const [stageIndex, type] of branch.entries()) {
+        nodes.push(makeNode(type, featureId, `0${stageIndex + 2}:${index}:${featureId}`));
+      }
+      edges.push({
+        id: `root-${featureId}`,
+        sourceType: 'requirement', source: rootId,
+        targetType: 'feature', target: featureId,
+        relationType: 'workflow_next',
+      });
+      for (let stageIndex = 0; stageIndex < branch.length - 1; stageIndex += 1) {
+        edges.push({
+          id: `${featureId}-${stageIndex}`,
+          sourceType: branch[stageIndex], source: featureId,
+          targetType: branch[stageIndex + 1], target: featureId,
+          relationType: 'workflow_next',
+        });
+      }
+    }
+    const projection: GraphProjection = { projectId, nodes, edges };
+    const viewId = (
+      await getPool().query(
+        `INSERT INTO canvas_views (project_id, name, view_type, layout_type)
+         VALUES ($1, $2, 'workflow-layout-test', 'layered') RETURNING id`,
+        [projectId, `workflow-layout-${randomUUID()}`],
+      )
+    ).rows[0].id as string;
+    await materializeGraphProjection(getPool(), projectId, viewId, projection, {
+      revision: await graphRevision(),
+      projectionVersion: CANVAS_PROJECTION_VERSION,
+      projectProjection: projection,
+    });
+    const rows = (
+      await getPool().query(
+        `SELECT entity_type, entity_id, x::float8 AS x, y::float8 AS y
+           FROM canvas_nodes WHERE canvas_view_id = $1`,
+        [viewId],
+      )
+    ).rows as Array<{ entity_type: string; entity_id: string; x: number; y: number }>;
+    const position = (type: string, id: string) => rows.find((row) => row.entity_type === type && row.entity_id === id)!;
+    expect(position('requirement', rootId)).toMatchObject({ x: 450, y: 248 });
+    for (const [index, featureId] of featureIds.entries()) {
+      const expectedY = 100 + index * 296;
+      expect(position('feature', featureId)).toMatchObject({ x: 780, y: expectedY });
+      expect(position('development_phase', featureId)).toMatchObject({ x: 1110, y: expectedY });
+      expect(position('verification_phase', featureId)).toMatchObject({ x: 1440, y: expectedY });
+      expect(position('acceptance_phase', featureId)).toMatchObject({ x: 1770, y: expectedY });
+    }
+  });
+
+  it('项目视图在交叉功能点归属产生相同中点时分离需求根节点', async () => {
+    const requirementIds = [randomUUID(), randomUUID()];
+    const featureIds = [randomUUID(), randomUUID(), randomUUID()];
+    const makeNode = (type: string, id: string, sortKey: string): ProjectionNode => ({
+      id,
+      type,
+      label: `${type}-${id}`,
+      status: 'draft',
+      aggregatedStatus: 'gray',
+      taskId: null,
+      context: { projectId, entityType: type, entityId: id },
+      sortKey,
+      data: { id, status: 'draft' },
+    });
+    const nodes: ProjectionNode[] = requirementIds.map((id, index) => (
+      makeNode('requirement', id, `01:${index}:${id}`)
+    ));
+    const edges: GraphProjection['edges'] = [];
+    for (const [index, featureId] of featureIds.entries()) {
+      for (const [stageIndex, type] of [
+        'feature', 'development_phase', 'verification_phase', 'acceptance_phase',
+      ].entries()) {
+        nodes.push(makeNode(type, featureId, `0${stageIndex + 2}:${index}:${featureId}`));
+      }
+    }
+    // R1 owns lanes A/C and R2 owns lane B, so both ideal root positions are y=396.
+    for (const [requirementId, ownedFeatures] of [
+      [requirementIds[0], [featureIds[0], featureIds[2]]],
+      [requirementIds[1], [featureIds[1]]],
+    ] as const) {
+      for (const featureId of ownedFeatures) {
+        edges.push({
+          id: `${requirementId}-${featureId}`,
+          sourceType: 'requirement', source: requirementId,
+          targetType: 'feature', target: featureId,
+          relationType: 'workflow_next',
+        });
+      }
+    }
+    const projection: GraphProjection = { projectId, nodes, edges };
+    const viewId = (
+      await getPool().query(
+        `INSERT INTO canvas_views (project_id, name, view_type, layout_type)
+         VALUES ($1, $2, 'workflow-root-overlap-test', 'layered') RETURNING id`,
+        [projectId, `workflow-root-overlap-${randomUUID()}`],
+      )
+    ).rows[0].id as string;
+    await materializeGraphProjection(getPool(), projectId, viewId, projection, {
+      revision: await graphRevision(),
+      projectionVersion: CANVAS_PROJECTION_VERSION,
+      projectProjection: projection,
+    });
+    const roots = (
+      await getPool().query(
+        `SELECT entity_id, y::float8 AS y
+           FROM canvas_nodes
+          WHERE canvas_view_id = $1 AND entity_type = 'requirement'
+          ORDER BY y`,
+        [viewId],
+      )
+    ).rows as Array<{ entity_id: string; y: number }>;
+
+    expect(roots).toHaveLength(2);
+    expect(roots[1].y - roots[0].y).toBeGreaterThanOrEqual(296);
+    expect((roots[0].y + roots[1].y) / 2).toBe(396);
+    expect(roots.map((root) => root.y)).toEqual([248, 544]);
+  });
+
+  it('新增功能点会重排未锁定泳道并重新居中根节点，人工拖拽后则保留坐标', async () => {
+    const requirement = await createRequirement(app, projectId, 'canvas-动态泳道需求');
+    await approveRequirement(app, reviewer, requirement.id);
+    const firstFeature = await createFeature(app, projectId, [requirement.id], 'canvas-动态泳道-A');
+
+    const first = await request(app)
+      .get('/api/v1/canvas')
+      .query({ projectId, requirementId: requirement.id })
+      .set(DEV_AUTH);
+    expect(first.status).toBe(200);
+    const firstRoot = (first.body.nodes as CanvasNode[]).find(
+      (node) => node.entityType === 'requirement' && node.entityId === requirement.id,
+    )!;
+    expect(firstRoot.position.y).toBe(100);
+
+    const secondFeature = await createFeature(app, projectId, [requirement.id], 'canvas-动态泳道-B');
+    const expanded = await request(app)
+      .get('/api/v1/canvas')
+      .query({ projectId, requirementId: requirement.id })
+      .set(DEV_AUTH);
+    const expandedNodes = expanded.body.nodes as CanvasNode[];
+    const expandedRoot = expandedNodes.find((node) => node.id === firstRoot.id)!;
+    expect(expandedRoot.position.y).toBe(248);
+    const branchRows = [firstFeature.id, secondFeature.id].map((id) => {
+      const stages = expandedNodes.filter((node) => node.entityId === id && node.phase !== 'requirement');
+      expect(new Set(stages.map((node) => node.position.y)).size).toBe(1);
+      return stages[0].position.y;
+    });
+    expect(branchRows).toEqual([100, 396]);
+
+    const moved = await request(app)
+      .patch(`/api/v1/canvas/nodes/${expandedRoot.id}`)
+      .set(DEV_AUTH)
+      .send({ x: 777, y: 555 });
+    expect(moved.status).toBe(200);
+    await createFeature(app, projectId, [requirement.id], 'canvas-动态泳道-C');
+    const locked = await request(app)
+      .get('/api/v1/canvas')
+      .query({ projectId, requirementId: requirement.id })
+      .set(DEV_AUTH);
+    expect((locked.body.nodes as CanvasNode[]).find((node) => node.id === expandedRoot.id)?.position).toEqual({
+      x: 777,
+      y: 555,
+    });
   });
 });
 
@@ -320,7 +526,7 @@ describe('图谱 revision 失效边界', () => {
       (node) => node.entityType === 'requirement' && node.entityId === requirementId,
     )!;
     expect(releasedRequirement.workers).toEqual([
-      { agentId: null, name: '待领取', role: 'analyst', state: 'idle' },
+      { agentId: null, name: '已完成', role: 'analyst', state: 'celebrate' },
     ]);
 
     const expiringAssignment = (
@@ -538,7 +744,10 @@ describe('2k 规模画布', () => {
         [scaleViewId, largeProjection.nodes[0].id],
       )
     ).rows[0].id;
-    await getPool().query(`UPDATE canvas_nodes SET x = 987, y = 654 WHERE id = $1`, [firstNodeId]);
+    await getPool().query(
+      `UPDATE canvas_nodes SET x = 987, y = 654, position_locked = true WHERE id = $1`,
+      [firstNodeId],
+    );
     const reduced: GraphProjection = {
       projectId,
       nodes: largeProjection.nodes.slice(0, 1_500),
@@ -588,11 +797,13 @@ describe('2k 规模画布', () => {
       });
     expect(moved.status).toBe(200);
     const movedRows = (
-      await getPool().query(`SELECT id, x::int, y::int FROM canvas_nodes WHERE id = ANY($1::uuid[]) ORDER BY id`, [
+      await getPool().query(
+        `SELECT id, x::int, y::int, position_locked FROM canvas_nodes WHERE id = ANY($1::uuid[]) ORDER BY id`, [
         layoutNodes.map((node) => node.id),
       ])
     ).rows;
     expect(new Set(movedRows.map((row) => `${row.x}:${row.y}`))).toEqual(new Set(['11:22', '33:44']));
+    expect(movedRows.every((row) => row.position_locked === true)).toBe(true);
 
     const beforeRollback = movedRows.find((row) => row.id === layoutNodes[0].id)!;
     const rejected = await request(app)
@@ -717,6 +928,9 @@ describe('PATCH /canvas/nodes/{id}（位置保存）', () => {
       .send({ x: 111, y: 222 });
     expect(moved.status).toBe(200);
     expect(moved.body.position).toEqual({ x: 111, y: 222 });
+    expect((await getPool().query(`SELECT position_locked FROM canvas_nodes WHERE id = $1`, [node.id])).rows[0]).toEqual({
+      position_locked: true,
+    });
 
     const outbox = (
       await getPool().query(

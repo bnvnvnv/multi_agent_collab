@@ -5,6 +5,7 @@ import type { FeatureReviewStage } from '../review/feature-stage-review.js';
 
 type ReviewSummary = {
   rounds: number;
+  latestReviewRoundId?: string | null;
   latestRound: number | null;
   latestStatus: string | null;
   effectiveStatus?: string | null;
@@ -13,6 +14,7 @@ type ReviewSummary = {
 };
 type WorkflowMetric = { key: string; label: string; value: number; total?: number };
 type DetailTarget = { entityType: string; entityId: string; taskId?: string };
+type IssueSummary = { id: string; seq: unknown; severity: unknown; status: string | null };
 
 type WorkerSummary = {
   agentId: string | null;
@@ -24,13 +26,24 @@ type WorkerSummary = {
 type WorkerRole = WorkerSummary['role'];
 
 type WorkflowData = {
-  phase: 'requirement' | 'feature' | 'design' | 'development' | 'verification' | 'acceptance';
+  phase: 'requirement' | 'feature' | 'development' | 'verification' | 'acceptance';
   phaseLabel: string;
   detailTarget: DetailTarget;
   review: ReviewSummary;
   metrics: WorkflowMetric[];
   workers: WorkerSummary[];
-  issues?: Array<{ id: string; seq: unknown; severity: unknown; status: string | null }>;
+  issues?: IssueSummary[];
+  designGates?: Array<{
+    featureId: string;
+    featureSeq: unknown;
+    featureTitle: string;
+    status: string;
+    review: ReviewSummary;
+    designs: number;
+    contracts: number;
+    issues: IssueSummary[];
+  }>;
+  designReview?: ReviewSummary;
 };
 
 const SETTLED_ISSUE_STATUSES = new Set(['closed', 'wont_fix', 'duplicate', 'invalid', 'verified']);
@@ -38,14 +51,33 @@ const FAILURE_STATUSES = new Set([
   'test_failed', 'review_failed', 'changes_requested', 'rejected', 'problem', 'blocked', 'context_stale', 'ci_failed',
 ]);
 const BUSY_STATUSES = new Set([
-  'submitted_for_review', 'reviewing', 'designing', 'task_splitting', 'claimed', 'in_progress', 'changeset_submitted',
+  'submitted_for_review', 'reviewing', 'ready', 'ready_for_design', 'ready_for_dev',
+  'designing', 'task_splitting', 'claimed', 'in_progress', 'changeset_submitted',
   'ci_running', 'code_reviewing', 'testing', 'verifying', 'developing',
 ]);
-const DONE_STATUSES = new Set(['approved', 'frozen', 'ready', 'passed', 'done', 'design_approved']);
+const DONE_STATUSES = new Set(['approved', 'frozen', 'passed', 'done', 'design_approved']);
 const COLOR_WEIGHT: Record<ColorCategory, number> = { red: 5, orange: 4, yellow: 3, gray: 2, green: 1 };
 
 function nodeKey(type: string, id: string): string {
   return `${type}:${id}`;
+}
+
+function compareFeatureNodes(left: ProjectionNode, right: ProjectionNode): number {
+  const leftSeq = Number(left.data.seq);
+  const rightSeq = Number(right.data.seq);
+  if (Number.isSafeInteger(leftSeq) && Number.isSafeInteger(rightSeq) && leftSeq !== rightSeq) {
+    return leftSeq - rightSeq;
+  }
+  return left.sortKey.localeCompare(right.sortKey) || left.id.localeCompare(right.id);
+}
+
+function compareFactTime(left: ProjectionNode, right: ProjectionNode, field: string): number {
+  const leftTime = new Date(String(left.data[field] ?? '')).getTime();
+  const rightTime = new Date(String(right.data[field] ?? '')).getTime();
+  if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) {
+    return leftTime - rightTime;
+  }
+  return left.id.localeCompare(right.id);
 }
 
 function stageColor(status: string): ColorCategory {
@@ -59,6 +91,24 @@ function worstColor(colors: Iterable<ColorCategory>, fallback: ColorCategory = '
   let result = fallback;
   for (const color of colors) if (COLOR_WEIGHT[color] > COLOR_WEIGHT[result]) result = color;
   return result;
+}
+
+function mergeIssues(...groups: IssueSummary[][]): IssueSummary[] {
+  return [...new Map(groups.flat().map((issue) => [issue.id, issue])).values()];
+}
+
+function appendIssue(
+  index: Map<string, IssueSummary[]>,
+  key: string,
+  issue: IssueSummary,
+): void {
+  index.set(key, mergeIssues(index.get(key) ?? [], [issue]));
+}
+
+function defaultIssueStage(issue: ProjectionNode): Exclude<FeatureReviewStage, 'feature' | 'design'> {
+  if (issue.data.source_type === 'test_run') return 'verification';
+  if (issue.data.source_type === 'escalation') return 'acceptance';
+  return 'development';
 }
 
 function unclaimedWorker(status: string, role: WorkerRole): WorkerSummary {
@@ -128,7 +178,12 @@ function reviewsFor(
   const rounds = new Set(matching.map((review) => String(review.data.review_round_id ?? review.id)));
   const latest = matching.at(-1);
   const round = Number(latest?.data.round_number ?? 0);
-  return { rounds: rounds.size, latestRound: round > 0 ? round : null, latestStatus: latest?.status ?? null };
+  return {
+    rounds: rounds.size,
+    latestReviewRoundId: latest ? String(latest.data.review_round_id ?? latest.id) : null,
+    latestRound: round > 0 ? round : null,
+    latestStatus: latest?.status ?? null,
+  };
 }
 
 function stageReviewFor(feature: ProjectionNode, stage: FeatureReviewStage): ReviewSummary {
@@ -145,6 +200,7 @@ function stageReviewFor(feature: ProjectionNode, stage: FeatureReviewStage): Rev
   const latestRound = Number(value.latestRound ?? 0);
   return {
     rounds: Number.isSafeInteger(rounds) && rounds > 0 ? rounds : 0,
+    latestReviewRoundId: typeof value.latestReviewRoundId === 'string' ? value.latestReviewRoundId : null,
     latestRound: Number.isSafeInteger(latestRound) && latestRound > 0 ? latestRound : null,
     latestStatus: typeof value.latestStatus === 'string' ? value.latestStatus : null,
     effectiveStatus: typeof value.effectiveStatus === 'string' ? value.effectiveStatus : null,
@@ -155,12 +211,24 @@ function stageReviewFor(feature: ProjectionNode, stage: FeatureReviewStage): Rev
   };
 }
 
-function reviewAwareStatus(status: string, review: ReviewSummary): string {
+const REQUIREMENT_POST_REVIEW_STATUSES = new Set([
+  'ready_for_design', 'designing', 'ready_for_dev', 'developing', 'verifying', 'done',
+]);
+
+function requirementPlanningStatus(status: string, review: ReviewSummary): string {
+  if (review.latestStatus === 'open') return 'reviewing';
+  if (review.latestStatus === 'changes_requested' || review.latestStatus === 'rejected') return review.latestStatus;
+  return REQUIREMENT_POST_REVIEW_STATUSES.has(status) ? 'done' : status;
+}
+
+function reviewGatedStatus(evidenceStatus: string, review: ReviewSummary): string {
+  if (review.effectiveStatus === 'approved' && review.isCurrent === true) return 'done';
   if (review.effectiveStatus === 'stale') return 'context_stale';
   if (review.effectiveStatus === 'changes_requested' || review.effectiveStatus === 'rejected') {
     return review.effectiveStatus;
   }
-  return status;
+  if (review.latestStatus === 'open') return 'reviewing';
+  return DONE_STATUSES.has(evidenceStatus) ? 'ready' : evidenceStatus;
 }
 
 function phaseStatus(statuses: Array<string | null>, empty = 'draft'): string {
@@ -237,9 +305,11 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
   const testCases = nodesByType.get('test_case') ?? [];
   const testRuns = nodesByType.get('test_run') ?? [];
   const reviews = nodesByType.get('review') ?? [];
+  const reviewsById = new Map(reviews.map((review) => [review.id, review]));
   const issues = nodesByType.get('issue') ?? [];
 
   const featureIdsByRequirement = new Map<string, Set<string>>();
+  const requirementIdsByFeature = new Map<string, Set<string>>();
   const designIdsByFeature = new Map<string, Set<string>>();
   const featureIdsByDesign = new Map<string, Set<string>>();
   const contractIdsByDesign = new Map<string, Set<string>>();
@@ -252,7 +322,10 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
       set.add(target);
       map.set(source, set);
     };
-    if (relation.relationType === 'requirement_has_feature') add(featureIdsByRequirement, relation.source, relation.target);
+    if (relation.relationType === 'requirement_has_feature') {
+      add(featureIdsByRequirement, relation.source, relation.target);
+      add(requirementIdsByFeature, relation.target, relation.source);
+    }
     if (relation.relationType === 'feature_has_design') {
       add(designIdsByFeature, relation.source, relation.target);
       add(featureIdsByDesign, relation.target, relation.source);
@@ -276,6 +349,14 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
     values.push(changeset);
     changesetsByTask.set(taskId, values);
   }
+  const currentChangesetByTask = new Map<string, ProjectionNode>();
+  for (const [taskId, values] of changesetsByTask) {
+    const current = values
+      .filter((changeset) => changeset.status !== 'superseded')
+      .sort((left, right) => compareFactTime(left, right, 'submitted_at'))
+      .at(-1);
+    if (current) currentChangesetByTask.set(taskId, current);
+  }
   const commitsByChangeset = new Map<string, ProjectionNode[]>();
   for (const commit of commits) {
     const changesetId = String(commit.data.changeset_id);
@@ -298,13 +379,79 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
     values.push(run);
     runsByCase.set(caseId, values);
   }
-  const issuesByTask = new Map<string, Array<{ id: string; seq: unknown; severity: unknown; status: string | null }>>();
+  const issueById = new Map(issues.map((issue) => [issue.id, issue]));
+  const stageIssueIds = new Set<string>();
+  const issuesByFeatureStage = new Map<string, IssueSummary[]>();
+  const issuesByRequirement = new Map<string, IssueSummary[]>();
+  for (const relation of canonical.edges) {
+    if (
+      relation.relationType !== 'issue_relates_to'
+      || relation.sourceType !== 'issue'
+      || relation.targetType !== 'feature'
+      || !relation.label?.startsWith('stage:')
+    ) continue;
+    const stage = relation.label.slice('stage:'.length) as FeatureReviewStage;
+    if (!['feature', 'design', 'development', 'verification', 'acceptance'].includes(stage)) continue;
+    const issue = issueById.get(relation.source);
+    if (!issue || SETTLED_ISSUE_STATUSES.has(issue.status ?? '')) continue;
+    stageIssueIds.add(issue.id);
+    const key = nodeKey(stage, relation.target);
+    appendIssue(issuesByFeatureStage, key, {
+      id: issue.id,
+      seq: issue.data.seq ?? null,
+      severity: issue.data.severity,
+      status: issue.status,
+    });
+  }
+  const directlyLinkedFeatureIdsByIssue = new Map<string, Set<string>>();
+  for (const relation of canonical.edges) {
+    if (
+      relation.relationType !== 'issue_relates_to'
+      || relation.sourceType !== 'issue'
+      || relation.targetType !== 'feature'
+    ) continue;
+    const featureIds = directlyLinkedFeatureIdsByIssue.get(relation.source) ?? new Set<string>();
+    featureIds.add(relation.target);
+    directlyLinkedFeatureIdsByIssue.set(relation.source, featureIds);
+  }
   for (const issue of issues) {
-    if (SETTLED_ISSUE_STATUSES.has(issue.status ?? '')) continue;
+    if (SETTLED_ISSUE_STATUSES.has(issue.status ?? '') || stageIssueIds.has(issue.id)) continue;
+    const summary = { id: issue.id, seq: issue.data.seq ?? null, severity: issue.data.severity, status: issue.status };
+
+    // A Review Issue follows the immutable Review target. Task-derived context is intentionally
+    // ignored for planning/design targets because it is an aggregate lookup and can span every
+    // Feature under a Requirement. Explicit stage:* links were handled above and remain stronger.
+    if (issue.data.source_type === 'review') {
+      const review = reviewsById.get(String(issue.data.source_id ?? ''));
+      const targetType = String(review?.data.target_type ?? '');
+      const targetId = String(review?.data.target_id ?? '');
+      if (targetType === 'requirement' && targetId) {
+        appendIssue(issuesByRequirement, targetId, summary);
+        continue;
+      }
+      if (targetType === 'design_doc' && targetId) {
+        for (const featureId of featureIdsByDesign.get(targetId) ?? []) {
+          appendIssue(issuesByFeatureStage, nodeKey('design', featureId), summary);
+        }
+        continue;
+      }
+      if (targetType === 'contract' && targetId) {
+        const designId = designIdByContract.get(targetId);
+        for (const featureId of designId ? featureIdsByDesign.get(designId) ?? [] : []) {
+          appendIssue(issuesByFeatureStage, nodeKey('design', featureId), summary);
+        }
+        continue;
+      }
+    }
+
+    const stage = defaultIssueStage(issue);
+    const featureIds = new Set(directlyLinkedFeatureIdsByIssue.get(issue.id) ?? []);
     for (const taskId of issue.context.taskIds ?? []) {
-      const values = issuesByTask.get(taskId) ?? [];
-      values.push({ id: issue.id, seq: issue.data.seq ?? null, severity: issue.data.severity, status: issue.status });
-      issuesByTask.set(taskId, values);
+      for (const featureId of featureIdsByTask.get(taskId) ?? []) featureIds.add(featureId);
+    }
+    for (const featureId of featureIds) {
+      const key = nodeKey(stage, featureId);
+      appendIssue(issuesByFeatureStage, key, summary);
     }
   }
 
@@ -328,6 +475,13 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
   const addFeatureClaim = (stageType: string, targetType: string, targetId: string, claim: ActiveWorkerClaim) => {
     for (const featureId of featureIdsForTarget(targetType, targetId)) addClaim(stageType, featureId, claim);
   };
+  const addRequirementClaimForTarget = (targetType: string, targetId: string, claim: ActiveWorkerClaim) => {
+    for (const featureId of featureIdsForTarget(targetType, targetId)) {
+      for (const requirementId of requirementIdsByFeature.get(featureId) ?? []) {
+        addClaim('requirement', requirementId, claim);
+      }
+    }
+  };
 
   for (const claim of canonical.activeWorkerClaims ?? []) {
     if (claim.workType === 'analysis' && claim.targetType === 'requirement') {
@@ -335,7 +489,7 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
       continue;
     }
     if (claim.workType === 'design') {
-      addFeatureClaim('design_phase', claim.targetType, claim.targetId, claim);
+      addRequirementClaimForTarget(claim.targetType, claim.targetId, claim);
       continue;
     }
     if (claim.workType === 'split' || claim.workType === 'dev') {
@@ -359,24 +513,25 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
       continue;
     }
     if (targetType === 'feature') {
-      const reviewStageType = claim.reviewTargetStage === 'design'
-        ? 'design_phase'
-        : claim.reviewTargetStage === 'development'
-          ? 'development_phase'
-          : claim.reviewTargetStage === 'verification'
-            ? 'verification_phase'
-            : claim.reviewTargetStage === 'acceptance'
-              ? 'acceptance_phase'
-              : 'feature';
+      if (claim.reviewTargetStage === 'design') {
+        addRequirementClaimForTarget(targetType, targetId, claim);
+        continue;
+      }
+      const reviewStageType = claim.reviewTargetStage === 'development'
+        ? 'development_phase'
+        : claim.reviewTargetStage === 'verification'
+          ? 'verification_phase'
+          : claim.reviewTargetStage === 'acceptance'
+            ? 'acceptance_phase'
+            : 'feature';
       addClaim(reviewStageType, targetId, claim);
       continue;
     }
-    addFeatureClaim(
-      targetType === 'design_doc' || targetType === 'contract' ? 'design_phase' : 'development_phase',
-      targetType,
-      targetId,
-      claim,
-    );
+    if (targetType === 'design_doc' || targetType === 'contract') {
+      addRequirementClaimForTarget(targetType, targetId, claim);
+    } else {
+      addFeatureClaim('development_phase', targetType, targetId, claim);
+    }
   }
 
   const projectedNodes = new Map<string, ProjectionNode>();
@@ -385,6 +540,14 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
   const addEdge = (edge: ProjectionEdge) => projectedEdges.set(edge.id, edge);
 
   const featureAcceptance = new Map<string, string>();
+  const featureDesignGates = new Map<string, {
+    review: ReviewSummary;
+    status: string;
+    color: ColorCategory;
+    designs: number;
+    contracts: number;
+    issues: IssueSummary[];
+  }>();
   for (const feature of features.values()) {
     const featureTaskIds = taskIdsByFeature.get(feature.id) ?? new Set<string>();
     const featureTasks = [...featureTaskIds].map((id) => tasks.get(id)).filter((item): item is ProjectionNode => Boolean(item));
@@ -395,18 +558,23 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
       for (const contractId of contractIdsByDesign.get(designId) ?? []) featureContractIds.add(contractId);
     }
     const featureContracts = [...featureContractIds].map((id) => contracts.get(id)).filter((item): item is ProjectionNode => Boolean(item));
-    const featureChangesets = featureTasks.flatMap((task) => changesetsByTask.get(task.id) ?? []);
-    const featureCases = featureTasks.flatMap((task) => casesByTask.get(task.id) ?? []);
-    const featureIssues = featureTasks.flatMap((task) => issuesByTask.get(task.id) ?? []);
+    const featureChangesets = featureTasks.flatMap((task) => {
+      const current = currentChangesetByTask.get(task.id);
+      return current ? [current] : [];
+    });
+    const featureCases = featureTasks.flatMap((task) => (
+      casesByTask.get(task.id) ?? []
+    )).filter((testCase) => testCase.data.is_required === true && testCase.status === 'active');
+    const stageIssues = (stage: FeatureReviewStage) => issuesByFeatureStage.get(nodeKey(stage, feature.id)) ?? [];
 
     const featureReview = stageReviewFor(feature, 'feature');
-    const featureStatus = reviewAwareStatus(feature.status ?? 'draft', featureReview);
+    const featureStatus = reviewGatedStatus(feature.status ?? 'draft', featureReview);
     addNode(phaseNode({
       id: feature.id,
       type: 'feature',
       label: feature.label,
       status: featureStatus,
-      color: feature.aggregatedStatus,
+      color: stageColor(featureStatus),
       sortKey: `02:${feature.sortKey}`,
       projectId: canonical.projectId,
       sourceData: feature.data,
@@ -417,100 +585,104 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
         review: featureReview,
         metrics: [{ key: 'agentTasks', label: 'Agent 工作项', value: featureTasks.length }],
         workers: workersForStage(claimsByStage.get(nodeKey('feature', feature.id)) ?? [], 'analyst', featureStatus),
-        issues: featureIssues,
+        issues: stageIssues('feature'),
       },
     }));
 
     const designItems = [...featureDesigns, ...featureContracts];
     const designReview = stageReviewFor(feature, 'design');
-    const designStatus = reviewAwareStatus(phaseStatus(designItems.map((item) => item.status)), designReview);
-    addNode(phaseNode({
-      id: feature.id,
-      type: 'design_phase',
-      label: feature.label,
+    const designStatus = reviewGatedStatus(phaseStatus(designItems.map((item) => item.status)), designReview);
+    featureDesignGates.set(feature.id, {
+      review: designReview,
       status: designStatus,
-      color: designItems.length ? worstColor(designItems.map((item) => item.aggregatedStatus)) : stageColor(designStatus),
-      sortKey: `03:${feature.sortKey}`,
-      projectId: canonical.projectId,
-      workflow: {
-        phase: 'design',
-        phaseLabel: '方案设计',
-        detailTarget: featureDesigns[0]
-          ? { entityType: 'design_doc', entityId: featureDesigns[0].id }
-          : { entityType: 'feature', entityId: feature.id },
-        review: designReview,
-        metrics: [
-          { key: 'designs', label: '设计', value: featureDesigns.length },
-          { key: 'contracts', label: '契约', value: featureContracts.length },
-        ],
-        workers: workersForStage(claimsByStage.get(nodeKey('design_phase', feature.id)) ?? [], 'design', designStatus),
-      },
-    }));
+      color: designItems.length
+        ? worstColor(designItems.map((item) => item.aggregatedStatus), stageColor(designStatus))
+        : stageColor(designStatus),
+      designs: featureDesigns.length,
+      contracts: featureContracts.length,
+      issues: stageIssues('design'),
+    });
 
     const developmentReview = stageReviewFor(feature, 'development');
-    const developmentStatus = reviewAwareStatus(phaseStatus([
-      ...featureTasks.map((task) => task.status),
-      ...featureChangesets.map((changeset) => changeset.status),
-    ]), developmentReview);
     const commitCount = featureChangesets.reduce((sum, changeset) => sum + (commitsByChangeset.get(changeset.id)?.length ?? 0), 0);
-    const detailTask = featureTasks[0];
+    const developmentEvidenceStatus = featureTasks.length > 0
+      && featureChangesets.length === featureTasks.length
+      && featureChangesets.every((changeset) => (
+        changeset.status === 'approved' && (commitsByChangeset.get(changeset.id)?.length ?? 0) > 0
+      ))
+      ? 'passed'
+      : phaseStatus([
+          ...featureTasks.map((task) => task.status),
+          ...featureChangesets.map((changeset) => changeset.status),
+        ]);
+    const developmentStatus = reviewGatedStatus(developmentEvidenceStatus, developmentReview);
     addNode(phaseNode({
       id: feature.id,
       type: 'development_phase',
       label: feature.label,
       status: developmentStatus,
-      color: worstColor(featureTasks.map((task) => task.aggregatedStatus), stageColor(developmentStatus)),
-      sortKey: `04:${feature.sortKey}`,
+      color: stageColor(developmentStatus),
+      sortKey: `03:${feature.sortKey}`,
       projectId: canonical.projectId,
       workflow: {
         phase: 'development',
         phaseLabel: '编码实现',
-        detailTarget: detailTask
-          ? { entityType: 'task', entityId: detailTask.id, taskId: detailTask.id }
-          : { entityType: 'feature', entityId: feature.id },
+        detailTarget: { entityType: 'feature', entityId: feature.id },
         review: developmentReview,
+        designReview,
         metrics: [
           { key: 'agentTasks', label: '开发工作项', value: featureTasks.length },
           { key: 'changesets', label: '变更集', value: featureChangesets.length },
           { key: 'commits', label: '提交', value: commitCount },
         ],
         workers: workersForStage(claimsByStage.get(nodeKey('development_phase', feature.id)) ?? [], 'dev', developmentStatus),
-        issues: featureIssues,
+        issues: stageIssues('development'),
       },
     }));
 
     let passedCases = 0;
     let failedCases = 0;
     let runCount = 0;
+    const casesByFeatureTask = new Map<string, ProjectionNode[]>();
     for (const testCase of featureCases) {
-      const runs = [...(runsByCase.get(testCase.id) ?? [])].sort((left, right) => left.sortKey.localeCompare(right.sortKey));
-      runCount += runs.length;
+      const taskId = testCase.context.taskId ?? String(testCase.data.task_id ?? '');
+      if (!taskId) continue;
+      const taskCases = casesByFeatureTask.get(taskId) ?? [];
+      taskCases.push(testCase);
+      casesByFeatureTask.set(taskId, taskCases);
+      const currentChangeset = currentChangesetByTask.get(taskId);
+      const runs = currentChangeset
+        ? [...(runsByCase.get(testCase.id) ?? [])]
+            .filter((run) => String(run.data.changeset_id ?? '') === currentChangeset.id)
+            .sort((left, right) => compareFactTime(left, right, 'executed_at'))
+        : [];
       const latest = runs.at(-1);
+      if (latest) runCount += 1;
       if (latest?.status === 'passed') passedCases += 1;
       if (latest?.status === 'failed' || latest?.status === 'blocked') failedCases += 1;
     }
     const verificationReview = stageReviewFor(feature, 'verification');
+    const everyTaskHasRequiredCase = featureTasks.length > 0
+      && featureTasks.every((task) => (casesByFeatureTask.get(task.id)?.length ?? 0) > 0);
     const verificationEvidenceStatus = failedCases > 0
       ? 'test_failed'
-      : featureCases.length > 0 && passedCases === featureCases.length
+      : everyTaskHasRequiredCase && featureCases.length > 0 && passedCases === featureCases.length
         ? 'passed'
         : runCount > 0
           ? 'testing'
           : 'draft';
-    const verificationStatus = reviewAwareStatus(verificationEvidenceStatus, verificationReview);
+    const verificationStatus = reviewGatedStatus(verificationEvidenceStatus, verificationReview);
     addNode(phaseNode({
       id: feature.id,
       type: 'verification_phase',
       label: feature.label,
       status: verificationStatus,
-      sortKey: `05:${feature.sortKey}`,
+      sortKey: `04:${feature.sortKey}`,
       projectId: canonical.projectId,
       workflow: {
         phase: 'verification',
         phaseLabel: '测试用例',
-        detailTarget: detailTask
-          ? { entityType: 'task', entityId: detailTask.id, taskId: detailTask.id }
-          : { entityType: 'feature', entityId: feature.id },
+        detailTarget: { entityType: 'feature', entityId: feature.id },
         review: verificationReview,
         metrics: [
           { key: 'testCases', label: '用例', value: featureCases.length },
@@ -518,73 +690,121 @@ export function workflowCanvasProjection(canonical: GraphProjection): GraphProje
           { key: 'testRuns', label: '执行', value: runCount },
         ],
         workers: workersForStage(claimsByStage.get(nodeKey('verification_phase', feature.id)) ?? [], 'test', verificationStatus),
-        issues: featureIssues,
+        issues: stageIssues('verification'),
       },
     }));
 
     const completedTasks = featureTasks.filter((task) => task.status === 'done').length;
     const acceptanceReview = stageReviewFor(feature, 'acceptance');
-    const acceptanceStatus = acceptanceReview.effectiveStatus === 'stale'
-      ? 'context_stale'
-      : acceptanceReview.effectiveStatus === 'approved'
-      && featureTasks.length > 0 && completedTasks === featureTasks.length
-      ? 'done'
-      : acceptanceReview.effectiveStatus === 'changes_requested' || acceptanceReview.effectiveStatus === 'rejected'
-        ? acceptanceReview.effectiveStatus
-      : featureTasks.some((task) => FAILURE_STATUSES.has(task.status ?? ''))
+    const hasAcceptanceEvidenceTruth = typeof feature.data.acceptance_evidence_ready === 'boolean';
+    const acceptanceEvidenceReady = hasAcceptanceEvidenceTruth
+      ? feature.data.acceptance_evidence_ready === true
+      : featureTasks.length > 0 && completedTasks === featureTasks.length;
+    const acceptanceEvidenceStatus = acceptanceEvidenceReady
+      ? 'passed'
+      : hasAcceptanceEvidenceTruth && featureTasks.length > 0 && completedTasks === featureTasks.length
         ? 'problem'
-        : featureTasks.some((task) => BUSY_STATUSES.has(task.status ?? ''))
-          ? 'verifying'
-          : 'draft';
+        : featureTasks.some((task) => FAILURE_STATUSES.has(task.status ?? ''))
+          ? 'problem'
+          : featureTasks.some((task) => BUSY_STATUSES.has(task.status ?? ''))
+            ? 'verifying'
+            : 'draft';
+    const acceptanceStatus = reviewGatedStatus(acceptanceEvidenceStatus, acceptanceReview);
     featureAcceptance.set(feature.id, acceptanceStatus);
     addNode(phaseNode({
       id: feature.id,
       type: 'acceptance_phase',
       label: feature.label,
       status: acceptanceStatus,
-      sortKey: `06:${feature.sortKey}`,
+      sortKey: `05:${feature.sortKey}`,
       projectId: canonical.projectId,
       workflow: {
         phase: 'acceptance',
         phaseLabel: '完整验收',
-        detailTarget: detailTask
-          ? { entityType: 'task', entityId: detailTask.id, taskId: detailTask.id }
-          : { entityType: 'feature', entityId: feature.id },
+        detailTarget: { entityType: 'feature', entityId: feature.id },
         review: acceptanceReview,
-        metrics: [{ key: 'tasks', label: '工作项通过', value: completedTasks, total: featureTasks.length }],
+        metrics: [{
+          key: 'tasks',
+          label: '工作项通过',
+          value: hasAcceptanceEvidenceTruth
+            ? Number(feature.data.acceptance_evidence_passed_tasks ?? 0)
+            : completedTasks,
+          total: hasAcceptanceEvidenceTruth
+            ? Number(feature.data.acceptance_evidence_total_tasks ?? featureTasks.length)
+            : featureTasks.length,
+        }],
         workers: workersForStage(claimsByStage.get(nodeKey('acceptance_phase', feature.id)) ?? [], 'review', acceptanceStatus),
-        issues: featureIssues,
+        issues: stageIssues('acceptance'),
       },
     }));
 
-    addEdge(workflowEdge('feature', feature.id, 'design_phase', feature.id));
-    addEdge(workflowEdge('design_phase', feature.id, 'development_phase', feature.id));
+    addEdge(workflowEdge('feature', feature.id, 'development_phase', feature.id));
     addEdge(workflowEdge('development_phase', feature.id, 'verification_phase', feature.id));
     addEdge(workflowEdge('verification_phase', feature.id, 'acceptance_phase', feature.id));
   }
 
   for (const requirement of requirements) {
-    const featureIds = [...(featureIdsByRequirement.get(requirement.id) ?? [])].filter((id) => features.has(id));
+    const featureIds = [...(featureIdsByRequirement.get(requirement.id) ?? [])]
+      .filter((id) => features.has(id))
+      .sort((left, right) => compareFeatureNodes(features.get(left)!, features.get(right)!));
     const accepted = featureIds.filter((id) => featureAcceptance.get(id) === 'done').length;
+    const designGates = featureIds.flatMap((featureId) => {
+      const gate = featureDesignGates.get(featureId);
+      const feature = features.get(featureId);
+      return gate && feature ? [{
+        featureId,
+        featureSeq: feature.data.seq ?? null,
+        featureTitle: feature.label,
+        status: gate.status,
+        review: gate.review,
+        designs: gate.designs,
+        contracts: gate.contracts,
+        issues: gate.issues,
+      }] : [];
+    });
+    const requirementReview = reviewsFor(reviews, [{ type: 'requirement', id: requirement.id }]);
+    const designStatuses = featureIds.map((featureId) => featureDesignGates.get(featureId)?.status ?? 'draft');
+    const combinedStatus = phaseStatus([
+      requirementPlanningStatus(requirement.status ?? 'draft', requirementReview),
+      ...designStatuses,
+    ]);
+    const approvedDesigns = designGates.filter((gate) => (
+      gate.review.effectiveStatus === 'approved' && gate.review.isCurrent === true
+    )).length;
+    const designCount = designGates.reduce((total, gate) => total + gate.designs, 0);
+    const contractCount = designGates.reduce((total, gate) => total + gate.contracts, 0);
     addNode(phaseNode({
       id: requirement.id,
       type: 'requirement',
       label: requirement.label,
-      status: requirement.status ?? 'draft',
-      color: requirement.aggregatedStatus,
+      status: combinedStatus,
+      color: worstColor(
+        featureIds.map((id) => featureDesignGates.get(id)?.color ?? 'gray'),
+        stageColor(combinedStatus),
+      ),
       sortKey: `01:${requirement.sortKey}`,
       projectId: canonical.projectId,
       sourceData: requirement.data,
       workflow: {
         phase: 'requirement',
-        phaseLabel: '需求提出',
+        phaseLabel: '需求与方案设计',
         detailTarget: { entityType: 'requirement', entityId: requirement.id },
-        review: reviewsFor(reviews, [{ type: 'requirement', id: requirement.id }]),
-        metrics: [{ key: 'features', label: '功能点通过', value: accepted, total: featureIds.length }],
+        review: requirementReview,
+        metrics: [
+          { key: 'designGates', label: '方案通过', value: approvedDesigns, total: featureIds.length },
+          { key: 'designs', label: '设计', value: designCount },
+          { key: 'contracts', label: '契约', value: contractCount },
+          { key: 'features', label: '功能点验收', value: accepted, total: featureIds.length },
+        ],
+        designGates,
+        issues: mergeIssues(
+          issuesByRequirement.get(requirement.id) ?? [],
+          ...designGates.map((gate) => gate.issues),
+        ),
         workers: workersForStage(
           claimsByStage.get(nodeKey('requirement', requirement.id)) ?? [],
           'analyst',
-          requirement.status ?? 'draft',
+          combinedStatus,
         ),
       },
     }));

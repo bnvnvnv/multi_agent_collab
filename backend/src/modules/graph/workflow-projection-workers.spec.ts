@@ -100,8 +100,6 @@ describe('workflow canvas active workers', () => {
     )?.data.workflow as { workers: Array<Record<string, unknown>> }).workers);
     expect(requirementWorkers).toEqual([
       { agentId: 'agent-analysis', name: '需求分析', role: 'analyst', state: 'busy' },
-    ]);
-    expect(workers(workflow, 'design_phase')).toEqual([
       { agentId: 'agent-design', name: '方案设计', role: 'design', state: 'busy' },
     ]);
     expect(workers(workflow, 'development_phase')).toEqual([
@@ -119,7 +117,6 @@ describe('workflow canvas active workers', () => {
 
     for (const worker of [
       ...requirementWorkers,
-      ...workers(workflow, 'design_phase'),
       ...workers(workflow, 'development_phase'),
       ...workers(workflow, 'verification_phase'),
       ...workers(workflow, 'acceptance_phase'),
@@ -128,7 +125,7 @@ describe('workflow canvas active workers', () => {
     }
   });
 
-  it('keeps settled unclaimed stages visibly complete and leaves future stages claimable', () => {
+  it('keeps unreviewed evidence ready and leaves every gated stage claimable', () => {
     const workflow = workflowCanvasProjection({
       projectId,
       nodes: [node('requirement', requirementId, 'done'), node('feature', featureId, 'done')],
@@ -140,10 +137,11 @@ describe('workflow canvas active workers', () => {
     });
 
     expect(workers(workflow, 'feature')).toEqual([
-      { agentId: null, name: '已完成', role: 'analyst', state: 'celebrate' },
+      { agentId: null, name: '待领取', role: 'analyst', state: 'idle' },
     ]);
 
-    for (const type of ['design_phase', 'development_phase', 'verification_phase', 'acceptance_phase']) {
+    expect(workflow.nodes.some((node) => node.type === 'design_phase')).toBe(false);
+    for (const type of ['development_phase', 'verification_phase', 'acceptance_phase']) {
       const stageWorkers = workers(workflow, type);
       expect(stageWorkers).toHaveLength(1);
       expect(stageWorkers[0]).toMatchObject({ agentId: null, name: '待领取', state: 'idle' });
@@ -153,7 +151,7 @@ describe('workflow canvas active workers', () => {
       (candidate) => candidate.type === 'requirement' && candidate.id === requirementId,
     );
     expect((requirement?.data.workflow as { workers: Array<Record<string, unknown>> }).workers).toEqual([
-      { agentId: null, name: '已完成', role: 'analyst', state: 'celebrate' },
+      { agentId: null, name: '待领取', role: 'analyst', state: 'idle' },
     ]);
   });
 });

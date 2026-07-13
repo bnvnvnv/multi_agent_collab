@@ -9,6 +9,7 @@ import {
   FEATURE_REVIEW_STAGES,
   assertFeatureStageEntryAllowed,
   declareFeatureStageIssueRemediation,
+  evaluateFeatureStageEvidenceGate,
   evaluateFeatureStageEntryGate,
   getFeatureStageReviewSummary,
   getFeatureStageReviewContext,
@@ -72,11 +73,12 @@ featureStageReviewRouter.get(
     const stage = stageParam(pathParam(req, 'stage'));
     const projectId = await featureProject(featureId);
     await assertProjectRole(getPool(), req.auth, projectId, 'read');
-    const [review, gate] = await Promise.all([
+    const [review, entryGate, evidenceGate] = await Promise.all([
       getFeatureStageReviewSummary(getPool(), featureId, stage),
       evaluateFeatureStageEntryGate(getPool(), featureId, stage),
+      evaluateFeatureStageEvidenceGate(getPool(), featureId, stage),
     ]);
-    res.json({ featureId, stage, review, entryGate: gate });
+    res.json({ featureId, stage, review, entryGate, evidenceGate });
   }),
 );
 

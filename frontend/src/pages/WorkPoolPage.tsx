@@ -504,6 +504,8 @@ export default function WorkPoolPage() {
           taskId={selected.taskId}
           featureId={selected.featureId}
           reviewStage={selected.reviewStage}
+          designGates={selected.designGates}
+          initialTaskTab={selected.taskTab}
           onClose={closeDrawer}
         />
       )}

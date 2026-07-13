@@ -1,6 +1,6 @@
 # 研发协作图谱设计
 
-版本：v0.4
+版本：v0.6
 日期：2026-07-12
 
 ## 1. 设计目标
@@ -106,32 +106,71 @@ TaskContract；设计、开发、测试、评审、验收、分诊和拆分等�
 默认产品画布固定展示：
 
 ```text
-需求提出 -> 功能点 -> 方案设计 -> 编码实现 -> 测试用例 -> 完整验收
+需求与方案设计 -> 功能点 -> 编码实现 -> 测试用例 -> 完整验收
 ```
 
 投影规则：
 
-- 每个 Requirement 生成一个“需求提出”节点；
-- 每个 Feature 生成一条横向泳道，包含 Feature 和四个合成阶段节点；
-- 合成节点类型为 `design_phase`、`development_phase`、`verification_phase`、`acceptance_phase`；
+- 每个 Requirement 只生成一个“需求与方案设计”根节点；该节点聚合 Requirement 分析/评审和所属
+  Feature 的方案设计 Gate，不把每份 DesignDoc 或每轮 design Review 展开为主流程节点；
+- 每个 Feature 生成一条横向泳道，包含 Feature 和三个合成交付阶段节点；
+- 合成节点类型只包括 `development_phase`、`verification_phase`、`acceptance_phase`；`design_phase`
+  不再物化为可见节点，底层 `design` Stage、DesignDoc、Contract、Revision、ReviewRound 和 Gate 仍是
+  canonical facts；
+- 对含 N 个 Feature 的单需求画布，可见节点数必须为 `1 + 4N`，`workflow_next` 边数必须为 `4N`；
+- 每个 Feature 与自己的编码、测试、验收节点严格一对一，禁止跨 Feature 共用交付节点；
 - 每个功能点恰好一个“测试用例”阶段节点，该节点可聚合任意数量 TestCase 和 TestRun；
 - TaskContract、ImpactArea、Contract、ChangeSet、Commit、TestCase、TestRun、Review、Issue、
   ChangeRequest 和 Decision 不独立出现在主流程画布；
-- 每个阶段节点携带 `detailTarget`、评审轮次摘要、关键计数、Agent 工位摘要和未关闭 Issue 摘要；
+- 每个阶段节点携带 `detailTarget`、评审轮次摘要、关键计数、Agent 工位摘要和未关闭 Issue 摘要；根节点
+  详情必须能查看各 Feature 的 design Gate，编码节点必须能说明其前置 design Gate 是否满足；
 - 阶段状态由服务端基于完整 canonical facts 聚合，前端不得依据懒加载子集计算；
+- `feature`、`development_phase`、`verification_phase` 和 `acceptance_phase` 只有在本阶段 Review
+  `effectiveStatus=approved` 且 `isCurrent=true` 时才能投影为 `done`/green；本阶段证据齐全但尚无当前
+  有效批准时投影为 `ready`，最新轮次 open 时为 `reviewing`，批准失效时为 `context_stale`，打回或拒绝
+  时为 `changes_requested`/`rejected`；
+- 每个节点只由自己的阶段证据和 Review 真值决定完成状态。Task 已 done、测试已通过或下游阶段已批准，
+  都不得把尚未当前批准的上游节点回染为 `done`/green；
 - 评审打回、测试失败和返工只更新原阶段的聚合状态与时间线，不创建“打回”或“返工”节点；
+- `issue_links.relation_type=stage:{stage}` 必须原样进入 canonical edge，并按 `Feature + stage` 精确投影：
+  design Issue 进入根节点对应 design Gate，其他阶段 Issue 只进入原阶段。普通 `test_run`、`review`、
+  `ci_run` 和 `escalation` Issue 同样按来源落在测试、编码或验收阶段，不得散布到同一 Feature 的其他节点；
+- 普通 Review Issue 必须跟随其不可变 Review 目标：Requirement Review Issue 只进入该 Requirement 根节点，
+  DesignDoc/Contract Review Issue 只进入其关联 Feature 的 design Gate；不得通过 Task 聚合上下文把这两类
+  Issue 广播到 Requirement 下全部 Feature。显式 `stage:*` 链接优先于普通来源推断；
 - 多轮对抗评审始终绑定不可变版本：Requirement 使用 Requirement Revision；Feature 的各主流程阶段使用
   `feature_stage_revisions` 的服务端事实快照。阶段 ReviewRound 目标固定为真实
   `target_type=feature + target_id=Feature.id + target_stage`，历史轮次在原节点详情内展示；
-- 所有功能点的完整验收通过后，Requirement 才能完成。
+- acceptance 的 Evidence Gate 必须逐 Task 重算完整 Task Completion Gate，不得用 `task.status=done` 或
+  局部已加载 Task 替代。至少覆盖当前有效 ChangeSet、可信 Git Verification、绑定当前 ChangeSet 的批准
+  代码 Review、required TestCase 最新执行、项目 CI/机器验收策略、当前 Context Snapshot、硬依赖、
+  high/critical Issue、冲突和活动 Contract Baseline；同时检查 Feature/Task high/critical Issue、
+  `stage:acceptance` Issue 与 Feature 下任一 open Conflict。全部通过但尚无 current acceptance approval 时
+  才投影为 `ready`；所有功能点的完整验收当前批准有效后，Requirement 才能完成。
 
 合成阶段只具有投影身份，不是新的领域事实，也不能成为 Review、Issue 或 workflow command 的伪目标。
 阶段评审的事实身份来自 Feature、`target_stage` 和不可变 FeatureStageRevision，而不是 synthetic phase id。
-交互必须落到服务端返回的 `detailTarget`。CanvasNode 可以保存其坐标和折叠状态，但不能替代任何业务边。
+方案设计虽然折叠进 Requirement 根节点展示，其 ReviewRound 仍绑定真实
+`target_type=feature + target_id=Feature.id + target_stage=design`，不得改绑到 Requirement 或根节点。
+Requirement 根节点的 `detailTarget` 指向真实 Requirement，并在 Drawer 中列出逐 Feature design Gate；每条
+Feature 分支的功能点、编码、测试和验收节点都以真实 Feature 为聚合 `detailTarget`，Drawer 必须列出该
+Feature 的全部 Agent 工作项和证据链。禁止选择 `featureTasks[0]` 或任意首个 Task 作为阶段详情代理；只有
+用户从聚合列表明确选择某个 Task 后，才进入该 Task 的独立证据详情。CanvasNode 可以保存其坐标和折叠
+状态，但不能替代任何业务边。
 
 持久化 Canvas 投影的缓存身份是 `(project_graph_revision, projection_version)` 二元组：业务事实变化只推进
 项目图 revision，投影算法语义变化只推进代码级 projection version。任一不匹配都必须在读取时加锁重物化，
-并保留已有节点坐标；不得为了刷新展示缓存伪造业务事实变化，也不得让部署后的旧物化结果无限存活。
+并保留锁定节点的已有坐标；当投影版本删除或合并阶段列时，只能自动迁移或重新计算未锁定坐标，不能
+留下废弃空列。已锁定坐标如确需迁移，必须由用户显式保存新布局或由有审计记录的专用迁移执行，不得在
+常规投影刷新中静默解锁。不得为了刷新展示缓存伪造业务事实变化，也不得让部署后的旧物化结果无限存活。
+当前五阶段层级、Issue 精确归属、完整 acceptance Gate 和多 Requirement 根节点布局语义对应
+`CANVAS_PROJECTION_VERSION=3`；部署后旧版本 Canvas 必须在首次读取时重物化为 v3。
+
+CanvasNode 使用 `position_locked` 区分自动坐标与用户坐标。未拖拽节点保持 `false`，新增 Feature 或投影
+刷新时按完整泳道自动重排并让未锁定 Requirement 根节点垂直居中；节点坐标 PATCH 或保存整张布局后置为
+`true`，后续常规投影刷新必须原样保留。位置锁只保护视图坐标，不影响业务事实、状态或边。
+项目总览存在多个 Requirement 时，各未锁定根节点先以所属分支的理想中点为目标，再按稳定顺序执行带
+一个泳道节距最小间隔的单调投影；即使多个需求的理想中点相同也不得重叠，重复物化必须得到相同坐标。
 
 ### 5.2 问题视图
 

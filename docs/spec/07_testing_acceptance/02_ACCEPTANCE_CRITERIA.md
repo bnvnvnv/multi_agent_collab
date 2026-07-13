@@ -1,6 +1,6 @@
 # 工程化验收标准
 
-版本：v0.3
+版本：v0.4
 
 > 声明：本系统一次交付完整端到端系统，全部 AC（AC-001 ~ AC-108）均为交付必测项。P0/P1 标签仅表示测试执行的优先顺序，不表示任何验收项可选、可裁剪或可后置。
 
@@ -130,11 +130,30 @@
 
 验收条件：
 
-- 单需求画布能展示需求、功能点、设计、任务、ChangeSet、测试、评审；
-- 节点颜色正确；
+- N 个 Feature 的单需求主画布严格展示 `1 + 4N` 个节点和 `4N` 条 `workflow_next`，不显示
+  `design_phase`、Task、ChangeSet、TestCase 或 Review 独立主节点；
+- 功能点、编码、测试、验收节点只有 `effectiveStatus=approved && isCurrent=true` 时完成；ready、open、
+  stale、changes_requested/rejected 及下游不得回染上游均有正反向断言；
+- 验收节点 `ready` 必须来自服务端逐 Task 重算完整 Completion Gate，并同时检查 Feature/Task
+  high/critical Issue、`stage:acceptance` Issue 和 Feature 下 open Conflict；不得以 Task done、历史回执或
+  已加载分页子集替代。任一 Git/Review/Test/CI/机器验收/Context/依赖/Issue/Conflict/Baseline 条件失败均
+  fail closed；
+- Requirement Drawer 逐 Feature 展示 Design Gate 并可进入真实 design Review；各阶段 Drawer 以 Feature
+  聚合全部 Agent 工作项和证据，不选择首个 Task；工作项超过一页时显示准确“已加载 X / 共 Y”，可重试
+  与继续加载，跨页无重复且局部分页不影响服务端阶段 Gate；
+- 侧栏详情和浏览器 reload 后的 Requirement 深链均能恢复同一 Design Gate 列表；
+- stage Issue、TestRun Issue、代码 Review/CI Issue 和验收 Issue 只出现在其原阶段；普通 Requirement
+  Review Issue 只进入真实根节点，普通 DesignDoc/Contract Review Issue 只进入关联 Feature design Gate，
+  且不得经 Task 上下文广播到其他 Feature；
+- 功能点分支选中态和非全部筛选态均保持文字对比度，axe serious/critical 为 0；
+- 鼠标单击、Enter 和 Space 激活同一 Feature 时，选中节点、阶段轨道、Drawer 和“Requirement 根 +
+  Feature 四节点”分支高亮完全一致；
 - 红色节点可查看失败 Issue；
 - 节点可展开/收起；
-- 节点可查看时间线。
+- 节点可查看时间线；
+- 新增 Feature 后未锁定节点自动重排且未锁定根节点居中；项目总览多个 Requirement 即使理想中点相同也
+  保持至少一个泳道节距且重复物化坐标稳定；节点 PATCH/保存布局后锁定，常规投影刷新保留；
+- 投影语义版本为 `CANVAS_PROJECTION_VERSION=3`，旧物化版本首次读取后重建为 v3。
 
 ### AC-014 时间线
 
@@ -180,9 +199,9 @@
 
 验收条件：
 
-- 任务进入 in_progress 后，画布上对应任务节点的 Q 版小人显示 busy 动画；
-- 任务进入 test_failed 或 review_failed 后，对应节点小人显示 error 动画；
-- 任务变为 done 的瞬间，对应节点小人播放 celebrate 动画，随后回到 idle；
+- Agent 开始阶段工作后，画布上所属 Feature 阶段节点的 Q 版工位显示 busy 动画；
+- 测试或评审失败后，原 Feature 阶段节点工位显示 error 动画，不新增失败节点；
+- 阶段首次满足 current approved 时播放 celebrate，刷新不重播；ready/open/stale 不得 celebrate；
 - 节点处于视口外时，小人动画暂停。
 
 ### AC-106 人类多人实时协作（必测，执行优先级 P1）
@@ -193,6 +212,7 @@
 - A 开始编辑某设计文档时，B 端对应节点显示软锁头像/名称徽标；
 - A 保存文档后，B 收到更新；
 - A 拖拽某节点后，B 端在 2 秒内同步该节点位置（last-write-wins）；
+- 拖拽 PATCH 后节点位置锁定，后续投影刷新不覆盖；未拖拽节点仍可随新增 Feature 自动重排；
 - 浏览器端 SSE 订阅使用一次性短时 stream token 鉴权，API Key 与会话凭证不出现在 SSE URL 中。
 
 ### AC-107 测试环境子系统（必测，执行优先级 P1）

@@ -111,7 +111,7 @@ describe('场景 1：正常开发完成', () => {
       expect(tl, `缺少时间线事件 ${evt}`).toContain(evt);
     }
 
-    // 期望：画布只投影清晰的六阶段节点；Task 聚合在阶段详情，不再单独铺成流程节点。
+    // 单功能点严格为：需求与方案 -> 功能点 -> 编码 -> 测试 -> 验收。
     const canvas = ok(
       await call('GET', `/canvas?projectId=${ctx.projectId}&requirementId=${requirement.id}`, { actor: ctx.dev }),
       200, '需求画布',
@@ -121,8 +121,11 @@ describe('场景 1：正常开发完成', () => {
     );
     expect(acceptanceNode).toBeTruthy();
     expect(acceptanceNode.aggregatedStatus).toBe('green');
-    expect(acceptanceNode.workflow.detailTarget).toMatchObject({ entityType: 'task', entityId: task.id });
+    expect(acceptanceNode.workflow.detailTarget).toMatchObject({ entityType: 'feature', entityId: feature.id });
     expect(canvas.nodes.some((n: any) => n.entityType === 'task')).toBe(false);
+    expect(canvas.nodes.some((n: any) => n.entityType === 'design_phase')).toBe(false);
+    expect(canvas.nodes).toHaveLength(5);
+    expect(canvas.edges.filter((e: any) => e.relationType === 'workflow_next')).toHaveLength(4);
     const reqNode = canvas.nodes.find(
       (n: any) => n.entityType === 'requirement' && n.entityId === requirement.id,
     );

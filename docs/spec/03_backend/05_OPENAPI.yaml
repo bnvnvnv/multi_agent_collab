@@ -646,12 +646,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [featureId, stage, review, entryGate]
+                required: [featureId, stage, review, entryGate, evidenceGate]
                 properties:
                   featureId: { type: string, format: uuid }
                   stage: { $ref: '#/components/schemas/FeatureReviewStage' }
                   review: { $ref: '#/components/schemas/FeatureStageReviewSummary' }
                   entryGate: { $ref: '#/components/schemas/FeatureStageGate' }
+                  evidenceGate: { $ref: '#/components/schemas/FeatureStageEvidenceGate' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -2869,6 +2870,7 @@ paths:
     patch:
       tags: [Canvas]
       summary: 更新画布视图布局（布局类型与批量节点位置）
+      description: 批量提交的每个节点坐标都会在服务端标记为用户锁定，后续常规投影刷新不得覆盖。
       operationId: updateCanvasViewLayout
       parameters:
         - $ref: '#/components/parameters/CanvasViewId'
@@ -2895,6 +2897,7 @@ paths:
     patch:
       tags: [Canvas]
       summary: 更新画布节点（保存位置、尺寸、折叠状态）
+      description: 请求包含 x 或 y 时服务端锁定该节点坐标；仅更新尺寸、折叠或 zIndex 不改变位置锁。
       operationId: updateCanvasNode
       parameters:
         - $ref: '#/components/parameters/CanvasNodeId'
@@ -6003,6 +6006,31 @@ components:
               code: { type: string }
               message: { type: string }
               details: { type: object, additionalProperties: true }
+    FeatureStageEvidenceGate:
+      type: object
+      required: [featureId, stage, allowed, checks, blockers]
+      properties:
+        featureId: { type: string, format: uuid }
+        stage: { $ref: '#/components/schemas/FeatureReviewStage' }
+        allowed: { type: boolean }
+        checks:
+          type: array
+          items:
+            type: object
+            required: [code, passed]
+            properties:
+              code: { type: string }
+              passed: { type: boolean }
+              details: { type: object, additionalProperties: true }
+        blockers:
+          type: array
+          items:
+            type: object
+            required: [code, message]
+            properties:
+              code: { type: string }
+              message: { type: string }
+              details: { type: object, additionalProperties: true }
     FeatureStageReviewSummary:
       type: object
       required:
@@ -6888,7 +6916,7 @@ components:
         layoutType: { type: string }
         nodes:
           type: array
-          description: 批量更新节点位置
+          description: 批量更新并锁定节点位置；常规投影刷新保留这些坐标。
           items:
             type: object
             required: [nodeId]
@@ -6898,6 +6926,7 @@ components:
               y: { type: number }
     UpdateCanvasNodeRequest:
       type: object
+      description: x/y 由服务端解释为显式用户位置，任一出现即把该节点位置锁定。
       properties:
         x: { type: number }
         y: { type: number }

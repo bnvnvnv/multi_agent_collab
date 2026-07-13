@@ -1,10 +1,10 @@
 # 服务端状态流转规则
 
-> 版本：v0.3
+> 版本：v0.4
 
 ## 1. 原则
 
-状态必须由服务端根据动作和证据计算。禁止客户端直接设置核心状态为 done、approved、frozen 等终态。所有状态取值使用 canonical 枚举（真源：`02_architecture/04_STATUS_MACHINES.md` v0.2）。
+状态必须由服务端根据动作和证据计算。禁止客户端直接设置核心状态为 done、approved、frozen 等终态。所有状态取值使用 canonical 枚举（真源：`02_architecture/04_STATUS_MACHINES.md` v0.3）。
 
 ## 2. 需求状态计算
 
@@ -80,6 +80,33 @@ else:
 ```
 
 说明：设计已冻结、任务尚未全部 ready 时定案为 `task_splitting`（v0.1 中 "task_splitting or ready_for_dev" 的二义性在 v0.2 定案为 task_splitting）。
+
+### 3.1 主画布阶段投影状态
+
+Canonical Feature/Task 状态与主画布阶段状态是不同口径。对可见的 `feature`、`development`、
+`verification`、`acceptance` 四个 Feature Stage，服务端按本阶段 Evidence Gate 与 Review Summary 计算：
+
+```text
+if review.effectiveStatus == approved and review.isCurrent == true:
+    canvas stage status = done
+else if review.effectiveStatus == stale:
+    canvas stage status = context_stale
+else if review.effectiveStatus in [changes_requested, rejected]:
+    canvas stage status = review.effectiveStatus
+else if review.latestStatus == open:
+    canvas stage status = reviewing
+else if this stage evidence gate is complete:
+    canvas stage status = ready
+else:
+    canvas stage status = status derived from this stage evidence only
+```
+
+- `latestStatus=approved` 只是历史记录，不能替代 `effectiveStatus=approved && isCurrent=true`；
+- `ready` 表示证据齐全、等待提交或完成独立评审，不是完成态，不能使用 green/celebrate；
+- `context_stale`、`changes_requested` 和 `rejected` 均 fail closed，并在原节点展示失效或打回原因；
+- 某阶段不得读取后续阶段或上层 canonical 状态来推导自身完成。Task done、测试 passed、acceptance
+  approved 等下游事实不能把尚无当前有效批准的 Feature/development/verification 节点回染为完成；
+- `aggregatedStatus` 必须由上述阶段状态映射，不能再叠加下游 Task/ChangeSet 的历史绿色状态覆盖 Review 真值。
 
 ## 4. Revision、Review Round 与冻结规则
 
@@ -287,13 +314,13 @@ Issue 主链路：open → fixing → resolved → verified → closed。
 
 - 更新目标状态；
 - 写 TimelineEvent；
-- 更新 CanvasNode visual_status；
+- 按 3.1 的 Evidence + 当前 Review 真值更新 CanvasNode visual_status，不使用下游状态回染；
 - 发布事件；
 - 重新计算上游对象状态。
 
 ## 14. 状态转移总表（状态 × 触发命令 × 前置条件 × 目标状态）
 
-本表与 `02_architecture/04_STATUS_MACHINES.md` v0.2 一致，并以该文档为真源；不一致时以状态机文档为准。
+本表与 `02_architecture/04_STATUS_MACHINES.md` v0.3 一致，并以该文档为真源；不一致时以状态机文档为准。
 
 ### 14.1 需求（Requirement）
 

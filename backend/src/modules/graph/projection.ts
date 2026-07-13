@@ -6,7 +6,10 @@ import {
   type ProjectEntities,
 } from './aggregate.js';
 import { statusColor, type ColorCategory } from './status-color.js';
-import { loadProjectFeatureStageReviewSummaries } from '../review/feature-stage-review.js';
+import {
+  loadProjectFeatureAcceptanceEvidenceReadiness,
+  loadProjectFeatureStageReviewSummaries,
+} from '../review/feature-stage-review.js';
 
 export interface ProjectionContext extends Record<string, unknown> {
   projectId: string;
@@ -154,9 +157,17 @@ function contextFor(
 export async function buildGraphProjection(db: Queryable, projectId: string): Promise<GraphProjection> {
   const entities = await loadProjectEntities(db, projectId);
   const featureStageReviews = await loadProjectFeatureStageReviewSummaries(db, projectId);
+  const featureAcceptanceReadiness = await loadProjectFeatureAcceptanceEvidenceReadiness(db, projectId);
   for (const [featureId, summaries] of featureStageReviews) {
     const feature = entities.features.get(featureId);
     if (feature) feature.stage_review_summaries = summaries;
+  }
+  for (const [featureId, readiness] of featureAcceptanceReadiness) {
+    const feature = entities.features.get(featureId);
+    if (!feature) continue;
+    feature.acceptance_evidence_ready = readiness.allowed;
+    feature.acceptance_evidence_passed_tasks = readiness.passedTasks;
+    feature.acceptance_evidence_total_tasks = readiness.totalTasks;
   }
   const repositories = toMap(
     (
@@ -180,7 +191,7 @@ export async function buildGraphProjection(db: Queryable, projectId: string): Pr
   const testCases = toMap(
     (
       await db.query(
-        `SELECT id, task_id, requirement_id, feature_id, title, status, priority, created_at
+        `SELECT id, task_id, requirement_id, feature_id, title, status, priority, is_required, created_at
          FROM test_cases WHERE project_id = $1`,
         [projectId],
       )
@@ -569,6 +580,7 @@ export async function buildGraphProjection(db: Queryable, projectId: string): Pr
       sourceType: 'issue', source: link.issueId,
       targetType: canonicalType(link.targetType), target: link.targetId,
       relationType: 'issue_relates_to',
+      label: link.relationType,
     });
   }
   for (const link of changeRequestLinks) {
@@ -729,14 +741,94 @@ const LANE: Record<string, number> = {
   review: 6,
   issue: 7,
   change_request: 7,
-  design_phase: 3,
-  development_phase: 4,
-  verification_phase: 5,
-  acceptance_phase: 6,
+  development_phase: 3,
+  verification_phase: 4,
+  acceptance_phase: 5,
 };
 
 function initialPositions(projection: GraphProjection): Map<string, { x: number; y: number }> {
   const positions = new Map<string, { x: number; y: number }>();
+  const branchTypes = new Set(['feature', 'development_phase', 'verification_phase', 'acceptance_phase']);
+  const workflowFeatures = projection.nodes
+    .filter((node) => node.type === 'feature')
+    .sort((left, right) => {
+      const leftSeq = Number(left.data.seq);
+      const rightSeq = Number(right.data.seq);
+      if (Number.isSafeInteger(leftSeq) && Number.isSafeInteger(rightSeq) && leftSeq !== rightSeq) {
+        return leftSeq - rightSeq;
+      }
+      return left.sortKey.localeCompare(right.sortKey) || left.id.localeCompare(right.id);
+    });
+  const isWorkflow = workflowFeatures.length > 0 && projection.edges.some((edge) => edge.relationType === 'workflow_next');
+  if (isWorkflow) {
+    const branchY = new Map(workflowFeatures.map((feature, index) => [feature.id, 100 + index * 296]));
+    const featuresByRequirement = new Map<string, string[]>();
+    for (const edge of projection.edges) {
+      if (edge.relationType !== 'workflow_next' || edge.sourceType !== 'requirement' || edge.targetType !== 'feature') continue;
+      const ids = featuresByRequirement.get(edge.source) ?? [];
+      ids.push(edge.target);
+      featuresByRequirement.set(edge.source, ids);
+    }
+    let orphanRequirementIndex = workflowFeatures.length;
+    const requirements = projection.nodes
+      .filter((node) => node.type === 'requirement')
+      .map((node) => {
+        const rows = (featuresByRequirement.get(node.id) ?? [])
+          .map((featureId) => branchY.get(featureId))
+          .filter((y): y is number => y !== undefined)
+          .sort((left, right) => left - right);
+        return {
+          node,
+          desiredY: rows.length > 0
+            ? (rows[0] + rows[rows.length - 1]) / 2
+            : 100 + orphanRequirementIndex++ * 296,
+        };
+      })
+      .sort((left, right) => (
+        left.desiredY - right.desiredY
+        || left.node.sortKey.localeCompare(right.node.sortKey)
+        || left.node.id.localeCompare(right.node.id)
+      ));
+    const blocks: Array<{ start: number; end: number; sum: number; count: number }> = [];
+    // Isotonic projection keeps roots closest to their ideal branch centers while enforcing one lane pitch.
+    for (const [index, requirement] of requirements.entries()) {
+      blocks.push({ start: index, end: index, sum: requirement.desiredY - index * 296, count: 1 });
+      while (blocks.length > 1) {
+        const right = blocks.at(-1)!;
+        const left = blocks.at(-2)!;
+        if (left.sum / left.count <= right.sum / right.count) break;
+        blocks.splice(-2, 2, {
+          start: left.start,
+          end: right.end,
+          sum: left.sum + right.sum,
+          count: left.count + right.count,
+        });
+      }
+    }
+    const requirementY = new Map<string, number>();
+    for (const block of blocks) {
+      const offset = Math.max(100, block.sum / block.count);
+      for (let index = block.start; index <= block.end; index += 1) {
+        requirementY.set(requirements[index].node.id, offset + index * 296);
+      }
+    }
+    for (const node of projection.nodes) {
+      const lane = LANE[node.type] ?? 8;
+      if (branchTypes.has(node.type)) {
+        positions.set(nodeKey(node.type, node.id), { x: 120 + lane * 330, y: branchY.get(node.id) ?? 100 });
+        continue;
+      }
+      if (node.type === 'requirement') {
+        positions.set(nodeKey(node.type, node.id), {
+          x: 120 + lane * 330,
+          y: requirementY.get(node.id) ?? 100,
+        });
+        continue;
+      }
+      positions.set(nodeKey(node.type, node.id), { x: 120 + lane * 330, y: 100 });
+    }
+    return positions;
+  }
   const perLane = new Map<number, number>();
   for (const node of projection.nodes) {
     const lane = LANE[node.type] ?? 8;
@@ -849,7 +941,7 @@ export interface MaterializationResult {
 }
 
 /** Increment whenever projection semantics change in a way that must refresh persisted views. */
-export const CANVAS_PROJECTION_VERSION = 1;
+export const CANVAS_PROJECTION_VERSION = 3;
 
 export interface MaterializationOptions {
   revision: string | number;
@@ -857,7 +949,7 @@ export interface MaterializationOptions {
   projectProjection?: GraphProjection;
 }
 
-/** Incrementally materialize a projection into exactly one canvas view. Existing positions survive. */
+/** Incrementally materialize one view. Auto positions track topology; explicitly moved nodes stay locked. */
 export async function materializeGraphProjection(
   db: Queryable,
   projectId: string,
@@ -896,7 +988,9 @@ export async function materializeGraphProjection(
               style_json, projection_data, projection_sort_key
        FROM input
        ON CONFLICT (canvas_view_id, entity_type, entity_id)
-       DO UPDATE SET visual_status = EXCLUDED.visual_status,
+       DO UPDATE SET x = CASE WHEN NOT canvas_nodes.position_locked THEN EXCLUDED.x ELSE canvas_nodes.x END,
+                     y = CASE WHEN NOT canvas_nodes.position_locked THEN EXCLUDED.y ELSE canvas_nodes.y END,
+                     visual_status = EXCLUDED.visual_status,
                      style_json = EXCLUDED.style_json,
                      projection_data = EXCLUDED.projection_data,
                      projection_sort_key = EXCLUDED.projection_sort_key

@@ -1,6 +1,6 @@
 # 领域模型设计
 
-版本：v0.3
+版本：v0.4
 
 ## 1. 核心领域对象
 
@@ -274,6 +274,25 @@ created_by_account_id
 ```
 
 用于保存/切换"单需求视图、问题视图、任务依赖视图"等投影视图（见 03_COLLABORATION_GRAPH.md）。
+
+### CanvasNode
+
+CanvasNode 保存投影实体在单个 CanvasView 中的显示状态：
+
+```text
+canvas_view_id
+entity_type + entity_id
+x + y
+position_locked
+width + height
+collapsed
+visual_status
+z_index
+style_json
+```
+
+`position_locked=false` 表示坐标归自动投影所有，可在新增 Feature 时随完整泳道重排；节点拖拽 PATCH 或
+保存布局后置为 `true`，后续常规投影刷新保留坐标。该字段不改变实体、业务边或阶段 Gate。
 
 ## 10. 测试数据与环境对象
 
