@@ -12,9 +12,9 @@ export type AvatarRole = 'dev' | 'test' | 'review';
 
 /** 角色配色（身体/安全帽），用颜色+帽子区分 dev/test/review 三款小人 */
 const ROLE_COLORS: Record<AvatarRole, { body: string; hat: string }> = {
-  dev: { body: '#5B8DEF', hat: '#F5B940' },
-  test: { body: '#4CAF7D', hat: '#5B8DEF' },
-  review: { body: '#8B6FC9', hat: '#F08A3C' },
+  dev: { body: 'var(--primary)', hat: 'var(--c-yellow)' },
+  test: { body: 'var(--c-green)', hat: 'var(--primary)' },
+  review: { body: 'var(--c-purple)', hat: 'var(--c-orange)' },
 };
 
 interface AgentAvatarProps {
@@ -71,32 +71,32 @@ export default function AgentAvatar({
       <svg viewBox="0 0 48 48" width="100%" height="100%">
         <g className="qa-figure">
           {/* 阴影 */}
-          <ellipse cx="24" cy="44" rx="10" ry="2" fill="rgba(31,41,55,.12)" />
+          <ellipse cx="24" cy="44" rx="10" ry="2" fill="var(--c-gray-soft)" />
           {/* 腿 */}
-          <rect x="19" y="38" width="4" height="6" rx="2" fill="#6B7280" />
-          <rect x="25" y="38" width="4" height="6" rx="2" fill="#6B7280" />
+          <rect x="19" y="38" width="4" height="6" rx="2" fill="var(--office-pants)" />
+          <rect x="25" y="38" width="4" height="6" rx="2" fill="var(--office-pants)" />
           {/* 身体 */}
           <rect className="qa-body" x="16" y="26" width="16" height="14" rx="7" fill={colors.body} />
           {/* 左右手臂（busy 时敲键盘循环，celebrate 时举起） */}
           <g className="qa-arm qa-arm-l">
             <rect x="11" y="28" width="6" height="4" rx="2" fill={colors.body} />
-            <circle cx="11.5" cy="30" r="2" fill="#FFE0C7" />
+            <circle cx="11.5" cy="30" r="2" fill="var(--office-skin)" />
           </g>
           <g className="qa-arm qa-arm-r">
             <rect x="31" y="28" width="6" height="4" rx="2" fill={colors.body} />
-            <circle cx="36.5" cy="30" r="2" fill="#FFE0C7" />
+            <circle cx="36.5" cy="30" r="2" fill="var(--office-skin)" />
           </g>
           {/* busy 态的迷你键盘 */}
-          <rect className="qa-keyboard" x="15" y="33" width="18" height="4" rx="1.5" fill="#3B4252" />
+          <rect className="qa-keyboard" x="15" y="33" width="18" height="4" rx="1.5" fill="var(--office-monitor)" />
           {/* 头部（busy 时轻微点头） */}
           <g className="qa-head-group">
-            <circle className="qa-head" cx="24" cy="15" r="10" fill="#FFE0C7" />
+            <circle className="qa-head" cx="24" cy="15" r="10" fill="var(--office-skin)" />
             {helmet && (
               <path
                 className="qa-helmet"
                 d="M14.5 13.5 a9.5 8 0 0 1 19 0 l0 1 l-19 0 z"
                 fill={colors.hat}
-                stroke="rgba(31,41,55,.15)"
+                stroke="var(--border-strong)"
                 strokeWidth="0.5"
               />
             )}
@@ -107,8 +107,8 @@ export default function AgentAvatar({
             <path className="qa-mouth qa-mouth-sad" d="M21 22.5 q3 -2.2 6 0" stroke="#2A2F3A" strokeWidth="1.2" fill="none" strokeLinecap="round" />
           </g>
           {/* error 态：头顶汗滴 + 红色感叹号 */}
-          <path className="qa-sweat" d="M35 8 q2.4 3.2 0 4.6 q-2.4 -1.4 0 -4.6 z" fill="#5BB3EF" />
-          <text className="qa-exclaim" x="10" y="10" fontSize="9" fontWeight="bold" fill="#F0564A">!</text>
+          <path className="qa-sweat" d="M35 8 q2.4 3.2 0 4.6 q-2.4 -1.4 0 -4.6 z" fill="var(--primary)" />
+          <text className="qa-exclaim" x="10" y="10" fontSize="9" fontWeight="bold" fill="var(--c-red)">!</text>
         </g>
       </svg>
     </span>

@@ -51,57 +51,50 @@ export default function OfficeWorkstation({
         aria-hidden="true"
         focusable="false"
       >
-        <ellipse cx="61" cy="84" rx="53" ry="3" fill="var(--c-gray-soft)" />
+        <ellipse cx="54" cy="83" rx="48" ry="3" fill="var(--c-gray-soft)" />
 
         <g className="office-seat__chair">
-          <rect x="5" y="27" width="31" height="39" rx="9" fill="var(--office-chair)" stroke="var(--office-monitor)" strokeWidth="1.5" />
-          <rect x="16" y="59" width="33" height="8" rx="4" fill="var(--office-chair)" stroke="var(--office-monitor)" strokeWidth="1.5" />
-          <path d="M27 66v12m-11 6 11-6 12 6M27 78l-1 6" fill="none" stroke="var(--office-chair)" strokeLinecap="round" strokeWidth="4" />
-          <circle cx="15" cy="84" r="2" fill="var(--office-chair)" />
-          <circle cx="39" cy="84" r="2" fill="var(--office-chair)" />
+          <rect x="13" y="27" width="17" height="30" rx="8" fill="var(--office-chair)" />
+          <rect x="18" y="52" width="26" height="7" rx="3.5" fill="var(--office-chair)" />
+          <path d="M31 59v11m-8 10 8-10 9 10" fill="none" stroke="var(--office-chair)" strokeLinecap="round" strokeWidth="3.5" />
         </g>
 
         <g className="office-seat__person">
           <g className="office-seat__legs">
-            <path d="M31 56c7 2 16 4 24 9l3 13" fill="none" stroke="var(--office-pants)" strokeLinecap="round" strokeWidth="9" />
-            <path d="M38 55c8 0 15 2 22 7l12 12" fill="none" stroke="var(--office-pants)" strokeLinecap="round" strokeWidth="9" />
-            <path d="M52 80h13c2 0 3 2 1 3H53z" fill="var(--office-hair)" />
-            <path d="M69 75h13c2 1 2 3 0 4H70z" fill="var(--office-hair)" />
+            <path d="M33 57c6 1 12 3 19 6" fill="none" stroke="var(--office-pants)" strokeLinecap="round" strokeWidth="8" />
           </g>
-          <path d="M25 36c3-5 15-6 20-1 5 6 7 15 7 25H27c-3-8-5-17-2-24z" fill="var(--worker-shirt)" stroke="var(--worker-shirt)" />
+          <path d="M23 63c-2-13 3-24 12-24s13 11 12 24z" fill="var(--worker-shirt)" />
           <g className="office-seat__head">
-            <circle cx="35" cy="24" r="13" fill="var(--office-skin)" />
-            <path d="M23 25c-2-9 4-16 13-16 8 0 13 5 13 12-5-4-12-4-17-1-2 2-4 4-9 5z" fill="var(--office-hair)" />
-            <circle cx="42" cy="24" r="1.5" fill="var(--office-hair)" />
-            <path d="M42 29q3 2 5-1" fill="none" stroke="var(--office-hair)" strokeLinecap="round" strokeWidth="1.4" />
-            <path className="office-seat__sweat" d="M50 12c5 6 2 9-1 8-3-2-1-5 1-8z" fill="var(--primary)" />
+            <circle cx="35" cy="30" r="9.5" fill="var(--office-skin)" />
+            <path d="M25 30c-1-9 5-14 11-14 6 0 11 5 10 11-4-4-8-4-12-2-3 2-6 3-9 5z" fill="var(--office-hair)" />
+            <circle cx="41" cy="30" r="1.4" fill="var(--office-hair)" />
+            <path className="office-seat__sweat" d="M47 21c3 4 1 6-1 5-2-1-1-3 1-5z" fill="var(--primary)" />
           </g>
         </g>
 
         <g className="office-seat__desk">
-          <rect className="office-seat__desktop" x="51" y="59" width="67" height="9" rx="2" fill="var(--office-desk)" stroke="var(--office-desk-edge)" strokeWidth="1.5" />
-          <rect x="57" y="67" width="6" height="18" rx="2" fill="var(--office-desk-edge)" />
-          <rect x="108" y="67" width="6" height="18" rx="2" fill="var(--office-desk-edge)" />
+          <rect className="office-seat__desktop" x="50" y="60" width="66" height="8" rx="2" fill="var(--office-desk)" stroke="var(--office-desk-edge)" strokeWidth="1.2" />
+          <rect x="55" y="68" width="5" height="16" rx="1.5" fill="var(--office-desk-edge)" />
+          <rect x="106" y="68" width="5" height="16" rx="1.5" fill="var(--office-desk-edge)" />
         </g>
 
         <g className="office-seat__computer">
-          <rect className="office-seat__monitor" x="78" y="12" width="38" height="33" rx="4" fill="var(--office-monitor)" />
-          <rect className="office-seat__screen" x="82" y="16" width="30" height="23" rx="2" fill="var(--office-screen)" />
-          <path className="office-seat__screen-code" d="M86 21h17m-17 5h12m-12 5h20" fill="none" stroke="var(--primary)" strokeLinecap="round" strokeWidth="2" />
-          <path d="M97 45v9m-9 3h18" fill="none" stroke="var(--office-monitor)" strokeLinecap="round" strokeWidth="4" />
-          <path className="office-seat__keyboard" d="M57 52h31l5 7H54z" fill="var(--surface-2)" stroke="var(--office-monitor)" strokeWidth="2" />
-          <path d="M61 55h23m-20 2h24" fill="none" stroke="var(--office-monitor)" />
+          <path d="M97 44v11m-7 5h14" fill="none" stroke="var(--office-monitor)" strokeLinecap="round" strokeWidth="3.5" />
+          <rect className="office-seat__monitor" x="80" y="15" width="34" height="30" rx="4" fill="var(--office-monitor)" />
+          <rect className="office-seat__screen" x="84" y="19" width="26" height="22" rx="2" fill="var(--office-screen)" />
+          <path className="office-seat__screen-code" d="M88 25h15m-15 5h9m-9 5h17" fill="none" stroke="var(--primary)" strokeLinecap="round" strokeWidth="2" />
+          <path className="office-seat__keyboard" d="M54 54h27l4 6H50z" fill="var(--surface-2)" stroke="var(--office-monitor)" strokeWidth="1.4" />
         </g>
 
         <g className="office-seat__arms">
-          <path className="office-seat__arm office-seat__arm--back" d="M39 41c8 5 13 10 21 15" fill="none" stroke="var(--worker-shirt)" strokeLinecap="round" strokeWidth="8" />
-          <path className="office-seat__arm office-seat__arm--front" d="M44 43c8 7 15 11 25 13" fill="none" stroke="var(--worker-shirt)" strokeLinecap="round" strokeWidth="8" />
-          <circle cx="60" cy="56" r="3.5" fill="var(--office-skin)" />
-          <circle cx="69" cy="56" r="3.5" fill="var(--office-skin)" />
+          <path className="office-seat__arm office-seat__arm--back" d="M40 45c9 3 16 6 23 11" fill="none" stroke="var(--worker-shirt)" strokeLinecap="round" strokeWidth="7" />
+          <path className="office-seat__arm office-seat__arm--front" d="M42 49c9 3 16 6 23 9" fill="none" stroke="var(--worker-shirt)" strokeLinecap="round" strokeWidth="7" />
+          <circle cx="64" cy="57" r="3.2" fill="var(--office-skin)" />
+          <circle cx="66" cy="57" r="3.2" fill="var(--office-skin)" />
         </g>
 
         <g className="office-seat__celebration" fill="var(--c-yellow)">
-          <path d="M18 16l2 4 4 1-4 2-2 4-2-4-4-2 4-1zM62 9l2 3 3 1-3 2-2 3-2-3-3-2 3-1z" />
+          <path d="M16 15l1.6 3.2 3.4.6-2.6 2.3.7 3.4-3-1.8-3 1.8.7-3.4-2.6-2.3 3.4-.6zM59 9l1.3 2.6 2.9.5-2.2 2 .6 2.9-2.6-1.5-2.6 1.5.6-2.9-2.2-2 2.9-.5z" />
         </g>
       </svg>
       <span className="office-seat__name" title={worker.name}>{worker.name}</span>

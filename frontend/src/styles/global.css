@@ -8,125 +8,125 @@
 
 :root {
   /* ---- 中性（蓝倾向灰，明主题） ---- */
-  --bg: #F4F6FA;
-  --surface: #FFFFFF;
-  --surface-2: #EDF0F6;
-  --text: #1C2433;
-  --text-sub: #5A6474;
-  --text-faint: #8B95A6;
-  --border: #E2E6EE;
-  --border-strong: #C9D0DC;
+  --bg:#F5F7FA;
+  --surface:#FFFFFF;
+  --surface-2:#EEF1F7;
+  --text:#101726;
+  --text-sub:#4A5568;
+  --text-faint:#96A0B2;
+  --border:#E7EBF2;
+  --border-strong:#D2D8E3;
 
   /* ---- 主色（操作/链接/选中，不承担状态语义） ---- */
-  --primary: #3B5BD9;
-  --primary-hover: #3150BE;
-  --primary-ink: #FFFFFF;
-  --primary-soft: rgba(59, 91, 217, 0.10);
-  --primary-soft-2: rgba(59, 91, 217, 0.16);
+  --primary:#4A5AF0;
+  --primary-hover:#3A48D8;
+  --primary-ink:#FFFFFF;
+  --primary-soft:rgba(74, 90, 240, 0.09);
+  --primary-soft-2:rgba(74, 90, 240, 0.15);
 
   /* ---- 六色状态 token（utils/status.ts 经 var() 引用，禁止在 TS 写死色值） ---- */
-  --c-red: #E5484D;
-  --c-yellow: #D9A514;
-  --c-green: #3FA871;
-  --c-gray: #8A94A6;
-  --c-orange: #E8863A;
-  --c-purple: #8B6FC9;
+  --c-red:#E5484D;
+  --c-yellow:#D9A514;
+  --c-green:#3FA871;
+  --c-gray:#8A94A6;
+  --c-orange:#E8863A;
+  --c-purple:#8B6FC9;
   /* 状态文字色（浅底可读加深档） */
-  --c-red-text: #B0383C;
-  --c-yellow-text: #8A6A0D;
-  --c-green-text: #2E7D57;
-  --c-gray-text: #626C7D;
-  --c-orange-text: #AE6329;
-  --c-purple-text: #6C55A0;
+  --c-red-text:#B0383C;
+  --c-yellow-text:#8A6A0D;
+  --c-green-text:#2E7D57;
+  --c-gray-text:#626C7D;
+  --c-orange-text:#AE6329;
+  --c-purple-text:#6C55A0;
   /* 状态弱底（徽章/行高亮） */
-  --c-red-soft: rgba(229, 72, 77, 0.10);
-  --c-yellow-soft: rgba(217, 165, 20, 0.12);
-  --c-green-soft: rgba(63, 168, 113, 0.12);
-  --c-gray-soft: rgba(138, 148, 166, 0.12);
-  --c-orange-soft: rgba(232, 134, 58, 0.12);
-  --c-purple-soft: rgba(139, 111, 201, 0.12);
+  --c-red-soft:rgba(229, 72, 77, 0.10);
+  --c-yellow-soft:rgba(217, 165, 20, 0.12);
+  --c-green-soft:rgba(63, 168, 113, 0.12);
+  --c-gray-soft:rgba(138, 148, 166, 0.12);
+  --c-orange-soft:rgba(232, 134, 58, 0.12);
+  --c-purple-soft:rgba(139, 111, 201, 0.12);
 
   /* ---- 形状 / 阴影 / 字体 ---- */
-  --radius-sm: 6px;  /* chip / 输入 */
-  --radius: 8px;     /* 按钮 / 小卡 */
-  --radius-lg: 8px;  /* 面板 / 大卡 */
-  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.06);
-  --shadow: 0 4px 12px rgba(16, 24, 40, 0.10);
-  --shadow-lg: 0 12px 32px rgba(16, 24, 40, 0.16);
-  --font: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+  --radius-sm:8px;   /* chip / 输入 */
+  --radius:10px;     /* 按钮 / 小卡 */
+  --radius-lg:12px;  /* 面板 / 大卡 */
+  --shadow-sm:0 1px 2px rgba(16, 24, 40, 0.06);
+  --shadow:0 4px 14px -4px rgba(16, 24, 40, 0.13);
+  --shadow-lg:0 18px 40px -12px rgba(16, 24, 40, 0.22);
+  --font:system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono:ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
 
   /* ---- 画布 ---- */
-  --canvas-bg: #F8F9FC;
-  --canvas-dot: #E4E8EF;
-  --edge-own: #C2C8D0;
-  --edge-muted: #D5DAE1;
-  --office-desk: #B9824E;
-  --office-desk-edge: #815B38;
-  --office-monitor: #354052;
-  --office-chair: #68768B;
-  --office-screen: #E5F0FF;
-  --office-skin: #FFD7BD;
-  --office-hair: #3F4858;
-  --office-pants: #56647A;
+  --canvas-bg:#F6F8FC;
+  --canvas-dot:#E1E6EF;
+  --edge-own:#BEC6D3;
+  --edge-muted:#D6DCE6;
+  --office-desk:#C7CEDB;
+  --office-desk-edge:#AAB4C4;
+  --office-monitor:#303A4E;
+  --office-chair:#8B97AD;
+  --office-screen:#EAF0FF;
+  --office-skin:#F0C9A8;
+  --office-hair:#414C61;
+  --office-pants:#5A657B;
 
   color-scheme: light;
 }
 
 [data-theme="dark"] {
-  --bg: #12151C;
-  --surface: #1A1F2B;
-  --surface-2: #222836;
-  --text: #E7EAF2;
-  --text-sub: #9BA5B7;
-  --text-faint: #6B7688;
-  --border: #2A3142;
-  --border-strong: #3A4356;
+  --bg:#0F1218;
+  --surface:#191E29;
+  --surface-2:#212736;
+  --text:#E8EBF3;
+  --text-sub:#9AA4B6;
+  --text-faint:#6A7587;
+  --border:#29303F;
+  --border-strong:#3A4355;
 
-  --primary: #6E8BFF;
-  --primary-hover: #8AA1FF;
-  --primary-ink: #0E1220;
-  --primary-soft: rgba(110, 139, 255, 0.14);
-  --primary-soft-2: rgba(110, 139, 255, 0.22);
+  --primary:#8A97FF;
+  --primary-hover:#A3AEFF;
+  --primary-ink:#0F1220;
+  --primary-soft:rgba(138, 151, 255, 0.14);
+  --primary-soft-2:rgba(138, 151, 255, 0.22);
 
   /* 暗主题状态色整体提亮一档（深底同等显著度） */
-  --c-red: #F2555A;
-  --c-yellow: #E7B62A;
-  --c-green: #4FC088;
-  --c-gray: #7E899C;
-  --c-orange: #F09550;
-  --c-purple: #A58BE0;
+  --c-red:#F2555A;
+  --c-yellow:#E7B62A;
+  --c-green:#4FC088;
+  --c-gray:#7E899C;
+  --c-orange:#F09550;
+  --c-purple:#A58BE0;
   /* 暗底上文字直接用亮色档 */
-  --c-red-text: #FF8A8D;
-  --c-yellow-text: #EFC85B;
-  --c-green-text: #74D4A4;
-  --c-gray-text: #A6B0C0;
-  --c-orange-text: #F5B181;
-  --c-purple-text: #C3B0EC;
-  --c-red-soft: rgba(242, 85, 90, 0.16);
-  --c-yellow-soft: rgba(231, 182, 42, 0.14);
-  --c-green-soft: rgba(79, 192, 136, 0.14);
-  --c-gray-soft: rgba(126, 137, 156, 0.16);
-  --c-orange-soft: rgba(240, 149, 80, 0.16);
-  --c-purple-soft: rgba(165, 139, 224, 0.16);
+  --c-red-text:#FF8A8D;
+  --c-yellow-text:#EFC85B;
+  --c-green-text:#74D4A4;
+  --c-gray-text:#A6B0C0;
+  --c-orange-text:#F5B181;
+  --c-purple-text:#C3B0EC;
+  --c-red-soft:rgba(242, 85, 90, 0.16);
+  --c-yellow-soft:rgba(231, 182, 42, 0.14);
+  --c-green-soft:rgba(79, 192, 136, 0.14);
+  --c-gray-soft:rgba(126, 137, 156, 0.16);
+  --c-orange-soft:rgba(240, 149, 80, 0.16);
+  --c-purple-soft:rgba(165, 139, 224, 0.16);
 
   /* 暗主题阴影减淡，以描边代体积 */
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30);
-  --shadow: 0 4px 12px rgba(0, 0, 0, 0.36);
-  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --shadow-sm:0 1px 2px rgba(0, 0, 0, 0.30);
+  --shadow:0 4px 12px rgba(0, 0, 0, 0.36);
+  --shadow-lg:0 12px 32px rgba(0, 0, 0, 0.48);
 
-  --canvas-bg: #11151C;
-  --canvas-dot: #222A37;
-  --edge-own: #3A4356;
-  --edge-muted: #2E3547;
-  --office-desk: #8E6948;
-  --office-desk-edge: #B68A60;
-  --office-monitor: #7D899C;
-  --office-chair: #5F6A7D;
-  --office-screen: #26354A;
-  --office-skin: #E8BFA8;
-  --office-hair: #C0C8D5;
-  --office-pants: #697891;
+  --canvas-bg:#0E121A;
+  --canvas-dot:#222B3B;
+  --edge-own:#3C465B;
+  --edge-muted:#2E3546;
+  --office-desk:#3E4657;
+  --office-desk-edge:#515C71;
+  --office-monitor:#8A94A8;
+  --office-chair:#59647B;
+  --office-screen:#22304A;
+  --office-skin:#D9B393;
+  --office-hair:#C4CBD8;
+  --office-pants:#66728A;
 
   color-scheme: dark;
 }
@@ -159,26 +159,27 @@ code, pre { font-family: var(--font-mono); }
 .btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 6px 14px;
-  border: 1px solid var(--border);
+  gap: 6px;
+  padding: 7px 15px;
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--surface);
   color: var(--text);
   font-size: 13px;
+  font-weight: 500;
   font-family: var(--font);
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
+  transition: background 0.15s, border-color 0.15s, box-shadow 0.15s, color 0.15s;
 }
-.btn:hover:not(:disabled) { border-color: var(--primary); box-shadow: var(--shadow-sm); }
+.btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface-2); box-shadow: var(--shadow-sm); }
 .btn:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
-.btn--primary { background: var(--primary); border-color: var(--primary); color: var(--primary-ink); }
-.btn--primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
-.btn--danger { color: var(--c-red-text); border-color: var(--c-red-soft); }
+.btn--primary { background: var(--primary); border-color: var(--primary); color: var(--primary-ink); box-shadow: var(--shadow-sm); }
+.btn--primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); box-shadow: var(--shadow); }
+.btn--danger { color: var(--c-red-text); border-color: var(--border-strong); }
 .btn--sm { padding: 3px 10px; font-size: 12px; border-radius: 8px; }
 .btn--active { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
 .btn .lucide { width: 14px; height: 14px; }
@@ -201,7 +202,7 @@ code, pre { font-family: var(--font-mono); }
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-sm);
-  padding: 16px;
+  padding: 18px;
 }
 
 .chip {
@@ -277,13 +278,21 @@ code, pre { font-family: var(--font-mono); }
   display: flex;
   align-items: center;
   gap: 12px;
-  height: 52px;
-  padding: 0 16px;
+  height: 56px;
+  padding: 0 18px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   flex: none;
 }
-.topbar__brand { flex: none; font-weight: 700; font-size: 15px; display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.topbar__brand { flex: none; font-weight: 700; font-size: 15px; display: inline-flex; align-items: center; gap: 9px; white-space: nowrap; letter-spacing: -0.01em; }
+.topbar__brand::before {
+  content: '';
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  flex: none;
+  background: linear-gradient(140deg, var(--primary), #8A93FF);
+}
 .topbar__project { width: 190px; }
 .topbar__nav { display: flex; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .topbar__nav::-webkit-scrollbar { display: none; }
@@ -311,6 +320,7 @@ code, pre { font-family: var(--font-mono); }
 .page--wide { max-width: 1440px; }
 .page__head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
 .page-hint { padding: 32px; text-align: center; color: var(--text-sub); }
+
 .page section.card { margin-bottom: 16px; }
 
 /* ------------------------------ 登录页 ------------------------------ */
@@ -355,18 +365,15 @@ code, pre { font-family: var(--font-mono); }
 }
 .status-badge--small { padding: 1px 8px; font-size: 11px; }
 .status-badge__dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--c-gray); }
-.status-badge[data-tone="red"] { border-color: var(--c-red); color: var(--c-red-text); }
-.status-badge[data-tone="red"] .status-badge__dot { background: var(--c-red); }
-.status-badge[data-tone="yellow"] { border-color: var(--c-yellow); color: var(--c-yellow-text); }
-.status-badge[data-tone="yellow"] .status-badge__dot { background: var(--c-yellow); }
-.status-badge[data-tone="green"] { border-color: var(--c-green); color: var(--c-green-text); }
-.status-badge[data-tone="green"] .status-badge__dot { background: var(--c-green); }
-.status-badge[data-tone="gray"] { border-color: var(--border-strong); color: var(--c-gray-text); }
-.status-badge[data-tone="gray"] .status-badge__dot { background: var(--c-gray); }
-.status-badge[data-tone="orange"] { border-color: var(--c-orange); color: var(--c-orange-text); }
-.status-badge[data-tone="orange"] .status-badge__dot { background: var(--c-orange); }
-.status-badge[data-tone="purple"] { border-color: var(--c-purple); color: var(--c-purple-text); }
-.status-badge[data-tone="purple"] .status-badge__dot { background: var(--c-purple); }
+/* 单一真源：每个色调只声明 --tone/--tone-ink，边框/文字/圆点统一取用（灰色边框特判加深档） */
+.status-badge[data-tone] { border-color: var(--tone); color: var(--tone-ink); }
+.status-badge[data-tone] .status-badge__dot { background: var(--tone); }
+.status-badge[data-tone="red"] { --tone: var(--c-red); --tone-ink: var(--c-red-text); }
+.status-badge[data-tone="yellow"] { --tone: var(--c-yellow); --tone-ink: var(--c-yellow-text); }
+.status-badge[data-tone="green"] { --tone: var(--c-green); --tone-ink: var(--c-green-text); }
+.status-badge[data-tone="orange"] { --tone: var(--c-orange); --tone-ink: var(--c-orange-text); }
+.status-badge[data-tone="purple"] { --tone: var(--c-purple); --tone-ink: var(--c-purple-text); }
+.status-badge[data-tone="gray"] { --tone: var(--c-gray); --tone-ink: var(--c-gray-text); border-color: var(--border-strong); }
 
 /* ------------------------------ 驾驶舱（新首页） ------------------------------ */
 
@@ -376,7 +383,7 @@ code, pre { font-family: var(--font-mono); }
 .dash__topline .chip { margin-left: auto; }
 
 /* 健康度条：5 枚大数字章，点击=跳图谱过滤 */
-.dash__tiles { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+.dash__tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 14px; }
 .stat-tile {
   display: flex;
   flex-direction: column;
@@ -574,7 +581,6 @@ code, pre { font-family: var(--font-mono); }
 .gnode__bar[data-tone="green"] { background: var(--c-green); }
 .gnode__bar[data-tone="orange"] { background: var(--c-orange); }
 .gnode__bar[data-tone="purple"] { background: var(--c-purple); }
-.gnode__bar[data-tone="gray"] { background: var(--c-gray); }
 
 .gnode__head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .gnode__head .lucide { width: 14px; height: 14px; flex: none; color: var(--text-sub); }

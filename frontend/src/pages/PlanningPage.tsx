@@ -8,9 +8,11 @@ import {
   PenTool,
   Plus,
   Puzzle,
+  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import * as api from '../api/client';
 import type {
   Contract,
@@ -509,6 +511,41 @@ export function TaskForm({
   );
 }
 
+/**
+ * 编辑区占位：把「阶段未解锁 / 先选一项」变成填满面板、说明清楚下一步的空状态。
+ * 样式内联而非进 global.css —— 仅本路由使用，随 PlanningPage 懒加载分块走，避免占用全站 CSS 预算。
+ */
+const EMPTY_STYLES: Record<string, React.CSSProperties> = {
+  root: {
+    display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
+    gap: 10, minHeight: '100%', padding: '44px 24px', textAlign: 'center',
+  },
+  icon: {
+    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+    width: 52, height: 52, marginBottom: 2, borderRadius: 14,
+    background: 'var(--surface-2)', color: 'var(--text-faint)',
+  },
+  title: { fontSize: 15, fontWeight: 600, color: 'var(--text)' },
+  desc: { maxWidth: 360, fontSize: 13, lineHeight: 1.6, color: 'var(--text-sub)' },
+  actions: { display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 6 },
+};
+
+function EditorEmpty({ icon: Icon, title, desc, action }: {
+  icon: LucideIcon;
+  title: string;
+  desc?: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div style={EMPTY_STYLES.root}>
+      <span style={EMPTY_STYLES.icon}><Icon /></span>
+      <div style={EMPTY_STYLES.title}>{title}</div>
+      {desc && <div style={EMPTY_STYLES.desc}>{desc}</div>}
+      {action && <div style={EMPTY_STYLES.actions}>{action}</div>}
+    </div>
+  );
+}
+
 export default function PlanningPage() {
   const projectId = useSessionStore((state) => state.projectId);
   const route = useHashRoute();
@@ -712,13 +749,18 @@ export default function PlanningPage() {
 
         <section className="planning-editor">
           {!artifactEntryAllowed ? (
-            <div className="page-hint">
-              <button className="btn btn--primary" onClick={() => navigate(
-                `/graph?e=${encodeURIComponent(`requirement:${requirementId}`)}&ws=${requiredWorkflowStage}`,
-              )}>
-                <ExternalLink /> 打开{requiredWorkflowLabel}
-              </button>
-            </div>
+            <EditorEmpty
+              icon={ShieldCheck}
+              title={`先通过${requiredWorkflowLabel}评审`}
+              desc={`这一阶段的产物要等「${requiredWorkflowLabel}」在图谱里完成对抗评审并通过后才能录入。去图谱推进评审，通过后这里会自动解锁。`}
+              action={(
+                <button className="btn btn--primary" onClick={() => navigate(
+                  `/graph?e=${encodeURIComponent(`requirement:${requirementId}`)}&ws=${requiredWorkflowStage}`,
+                )}>
+                  <ExternalLink /> 打开{requiredWorkflowLabel}
+                </button>
+              )}
+            />
           ) : (
             <>
               {stage === 'feature' && requirementId && (
@@ -728,11 +770,11 @@ export default function PlanningPage() {
               {stage === 'design' && (featureId ? (
                 <DesignForm projectId={projectId} featureId={featureId}
                   onCreated={(design) => { void refresh('design').then(() => setDesignDocId(design.id)); }} />
-              ) : <div className="page-hint">先创建并选择功能点</div>)}
+              ) : <EditorEmpty icon={Puzzle} title="先选择一个功能点" desc="在左侧选中或新建功能点后，这里会显示对应的设计录入表单。" />)}
               {stage === 'contract' && (designDocId ? (
                 <ContractForm projectId={projectId} designDocId={designDocId}
                   onCreated={() => void refresh('contract')} />
-              ) : <div className="page-hint">先创建并选择设计</div>)}
+              ) : <EditorEmpty icon={PenTool} title="先选择一个设计" desc="在左侧选中或新建设计文档后，这里会显示契约录入表单。" />)}
               {stage === 'task' && (featureId ? (
                 <>
                   {designDocId && (
@@ -769,7 +811,7 @@ export default function PlanningPage() {
                     }}
                   />
                 </>
-              ) : <div className="page-hint">先创建并选择功能点</div>)}
+              ) : <EditorEmpty icon={Puzzle} title="先选择一个功能点" desc="在左侧选中或新建功能点后，这里会显示任务拆分与录入表单。" />)}
             </>
           )}
         </section>
